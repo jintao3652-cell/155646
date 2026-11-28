@@ -14,11 +14,14 @@
      *   2. 驾驶舱视角共形投影：读用户机位置/姿态 SimVar，把 AI 经纬度投影
      *      到屏幕坐标，绘制琥珀色呼号（与 XP 侧样式一致：无描边）。
      *
-     * v1 限制（真机校准后迭代）：
-     *   - 仅驾驶舱视角（CAMERA STATE=2）绘制，外部视角隐藏；
-     *   - 假设相机位于用户机基准点（忽略视点偏移，远距离误差可忽略）；
+     * v2 视角支持（真机校准后迭代）：
+     *   - 驾驶舱（CAMERA STATE=2）：机头姿态即相机姿态，座舱视点偏移忽略；
+     *   - 外部（CAMERA STATE=3，锁定追机位）：相机位置/朝向 SimVar 读不到，
+     *     用"基准点在屏幕中心 + 机头航向 + 固定俯角 + 无横滚"近似；
+     *   - 其余视角（Drone/固定机身/环境/Showcase/RTC/回放…）相机不注视
+     *     用户机基准点，无法近似 → 不绘制；
      *   - 驾驶舱自由视点（鼠标环视）不补偿，环视时标签会漂移；
-     *   - FOV 用 COCKPIT_CAMERA_ZOOM 百分比近似换算，基准值可调。
+     *   - FOV 用 COCKPIT/CHASE CAMERA ZOOM 百分比近似换算，基准值可调。
      */
 
     if (window.__XFLY_LABELS_LOADED__) return;
@@ -32,6 +35,12 @@
     const STALE_MS      = 10000;  // 快照超时：MConnect 断开后标签保留时长
     const FOV_BASE_DEG  = 60;     // COCKPIT_CAMERA_ZOOM=ZOOM_REF 时假设的垂直 FOV
     const ZOOM_REF      = 50;     // zoom 百分比基准（MSFS 默认 50）
+    /* 外部视角（CAMERA STATE=3，锁定追机位）近似参数。SimVar 不暴露外部
+     * 相机的位置/朝向，只能近似：追机相机始终注视用户机基准点 → 基准点
+     * 在屏幕中心；相机航向 ≈ 机头航向；俯角/FOV 用下面两个常量近似。
+     * 远距离目标（>1km）误差 <3°；自由环绕/飞越视角会漂移，属已知限制。 */
+    const EXT_FOV_BASE_DEG = 55;  // 外部视角基准垂直 FOV（cameras.cfg 各机不同）
+    const EXT_PITCH_DEG    = 12;  // 外部相机俯角近似（追机位从上向下看）
     const COLOR         = '#ffb000';
     const FONT          = '13px/16px Consolas, "Courier New", monospace';
 
@@ -136,6 +145,16 @@
                * 180 / Math.PI;
     }
 
+    /* 外部视角 FOV：CHASE_CAMERA_ZOOM 与座舱 zoom 同为百分比修饰
+     * （默认 50，偏大 = 拉近 = FOV 变窄），基数用 EXT_FOV_BASE_DEG 近似。 */
+    function externalFov() {
+        let zoom = ZOOM_REF;
+        try { zoom = SimVar.GetSimVarValue('CHASE CAMERA ZOOM', 'percent'); } catch (e) { }
+        if (!zoom || zoom < 1) zoom = ZOOM_REF;
+        return 2 * Math.atan(Math.tan(EXT_FOV_BASE_DEG * Math.PI / 360) * ZOOM_REF / zoom)
+               * 180 / Math.PI;
+    }
+
     /* ---------------- 渲染循环 ---------------- */
 
     function render() {
@@ -143,8 +162,16 @@
         let state = 2;
         try { state = SimVar.GetSimVarValue('CAMERA STATE', 'number'); } catch (e) { }
 
+        /* 视角门控（CAMERA STATE 枚举，官方 Camera Variables 文档）：
+         *   2 = Cockpit    —— 用座舱投影（机头姿态即相机姿态）
+         *   3 = External   —— 用外部近似投影（锁定追机位，见 EXT_* 参数）
+         * 其余（4=Drone 5=固定机身 6=环境 9=Showcase 12=世界地图 16=RTC
+         * 17=Replay 25=跟随机队…）相机不注视用户机基准点，投影无锚点，
+         * 一律隐藏 —— 近似不可靠时宁可不出。 */
+        const cockpitView = state === 2;
+        const externalView = state === 3;
         const fresh = roster && (now - rosterTs) < STALE_MS;
-        const show = !!(fresh && roster.labels_on && state === 2);
+        const show = !!(fresh && roster.labels_on && (cockpitView || externalView));
         if (!show) { hideAll(); return; }
 
         let lat, lon, alt, pitch, bank, hdg, w = window.innerWidth, h = window.innerHeight;
@@ -158,7 +185,13 @@
         } catch (e) { hideAll(); return; }
         if (!isFinite(lat) || !isFinite(lon)) { hideAll(); return; }
 
-        const fov = cockpitFov();
+        /* 外部视角：相机不在机体上、朝向也不等于机头姿态，SimVar 读不到。
+         * 锁定追机位始终注视基准点（基准点在屏幕中心），用"相机位于基准点、
+         * 航向 = 机头航向、俯角 = EXT_PITCH_DEG、横滚 = 0"近似 —— 远距离
+         * 误差小，近距离与环绕视角会偏。 */
+        const camPitch = cockpitView ? pitch : -EXT_PITCH_DEG;
+        const camBank = cockpitView ? bank : 0.0;
+        const fov = cockpitView ? cockpitFov() : externalFov();
         const maxDist = MAX_DIST_KM * 1000;
         const players = roster.players || [];
         const hits = [];
@@ -166,7 +199,7 @@
         for (let i = 0; i < players.length && hits.length <= MAX_LABELS; i++) {
             const p = players[i];
             if (!p || !p.callsign || p.lat === undefined) continue;
-            const pt = project(lat, lon, alt, pitch, bank, hdg,
+            const pt = project(lat, lon, alt, camPitch, camBank, hdg,
                                p.lat, p.lon, p.alt, fov, w, h);
             if (!pt || pt.dist > maxDist) continue;
             hits.push({ cs: p.callsign, pt: pt });

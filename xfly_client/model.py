@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -112,6 +113,29 @@ _FACILITY_NAMES = {1: "FSS", 2: "DEL", 3: "GND", 4: "TWR", 5: "APP", 6: "CTR"}
 
 def facility_name(facility: int) -> str:
     return _FACILITY_NAMES.get(facility, "OBS")
+
+
+# 呼号白名单：FSD 呼号是字母数字 + 下划线（管制席位如 ZGGG_TWR），真实最长 12。
+# 超过 16 或含其它字符的一律视为伪造/污染 —— 这类字符串会进 roster JSON，
+# 插件按定长缓冲解析，超长值会把整份 roster 撑到 64 KB 行上限之外。
+_CALLSIGN_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+
+
+def _valid_callsign(callsign: str) -> bool:
+    return bool(_CALLSIGN_RE.match(callsign or ""))
+
+
+def _clean_family(raw: str) -> str:
+    """机型族/CSL 包名：只留字母数字，最长 8（对端可控，必须截断）。"""
+    s = "".join(ch for ch in (raw or "").upper() if ch.isalnum())
+    return s[:8]
+
+
+def _clean_text(raw: str, limit: int = 64) -> str:
+    """对端可控的自由文本（真实姓名等）：去控制字符、截断。"""
+    s = "".join(ch for ch in (raw or "")
+                if ch.isprintable() and ch not in "\r\n\t").strip()
+    return s[:limit]
 
 
 def _clean_plan_aircraft(raw: str) -> str:
@@ -389,7 +413,12 @@ class NetworkModel:
             self._players.clear()
             self._atc_last_seen.clear()
             self._pl_last_seen.clear()
+            # 首见时间/机型请求节流表也必须清：否则同名呼号重连后
+            # "在线时长"会从上次的起点继续算，"30s 内不重复请求"也会误抑制
+            self._pl_first_seen.clear()
+            self._model_req_at.clear()
             self._parts_req_at.clear()
+        _parts_log_at.clear()
         if self.on_roster_changed:
             self.on_roster_changed()
         self.push_roster()  # 立即通知插件清空场景
@@ -401,7 +430,7 @@ class NetworkModel:
 
         if p.kind == "%":
             atc = try_get_atc_position(p)
-            if atc is not None:
+            if atc is not None and _valid_callsign(atc.callsign):
                 with self._gate:
                     self._atc[atc.callsign] = atc
                     self._atc_last_seen[atc.callsign] = time.monotonic()
@@ -410,7 +439,10 @@ class NetworkModel:
         elif p.kind in ("@", "^", "#SL", "#ST") or (
                 p.kind == "#SB" and p.type == "VI"):
             pp = try_get_pilot_position(p)
-            if pp is not None and pp.callsign != self.my_callsign:
+            # 呼号白名单：对端可控字符串会进 roster JSON，超长/怪字符会把
+            # 插件的整份 roster 顶出 64 KB 行上限（所有人的交通显示一起挂）
+            if pp is not None and pp.callsign != self.my_callsign \
+                    and _valid_callsign(pp.callsign):
                 with self._gate:
                     tr = self._players.get(pp.callsign)
                     if tr is None:
@@ -445,8 +477,9 @@ class NetworkModel:
         elif p.kind == "#AP":
             # #AP<呼号>:SERVER:<cid>:<pw>:<rating>:<rev>:<sim>:<真实姓名>
             # 部分服务器会把其他飞行员登录广播过来，可借此拿到"机长"姓名。
-            if p.flds and p.from_ != self.my_callsign:
-                real = p.flds[4].strip() if len(p.flds) > 4 else ""
+            if p.flds and p.from_ != self.my_callsign and _valid_callsign(p.from_):
+                # 姓名也是对端可控：截断并去控制字符，避免长串污染界面/日志
+                real = _clean_text(p.flds[4] if len(p.flds) > 4 else "", 64)
                 with self._gate:
                     tr = self._players.get(p.from_)
                     if tr is None:
@@ -483,6 +516,8 @@ class NetworkModel:
 
     def _on_plane_info_received(self, from_callsign: str, resp_type: str,
                                 fields: list[str], raw: str) -> None:
+        if not _valid_callsign(from_callsign):
+            return          # 伪造呼号的 PI 直接忽略（不建表、不进 roster）
         equipment = ""
         family = ""
         airline = ""
@@ -512,7 +547,7 @@ class NetworkModel:
                         # 本客户端扩展键：明确声明是尾号，优先于 LIVERY 猜测
                         registration = _norm_registration(val)
                     elif key == "CSL":
-                        family = val
+                        family = _clean_family(val)
             elif resp_type == "FSIPI" and len(fields) >= 3:
                 # Fields=[0, airline, aircraft, ..., model串]
                 airline = _norm_airline_code(fields[1])
@@ -524,7 +559,7 @@ class NetworkModel:
                     if model:
                         if " " not in model and 3 <= len(model) <= 5 \
                                 and model.isalnum():
-                            family = model
+                            family = _clean_family(model)
                         else:
                             for tok in model.replace("/", " ").split():
                                 if _looks_like_registration(tok):
@@ -567,6 +602,11 @@ class NetworkModel:
 
         插件之前把远端灯光硬编码成全亮（因为收不到遥测），现在把对方 ACC 里的
         lights / flaps_pct / gear_down / spoilers_out 合并后随 roster 下发。
+
+        ⚠️ 这是**对端可控数据**：合并后必须过 canonical 归一化
+        （`AircraftParts`）——只保留已知字段、灯白名单、1..8 发、数值夹取。
+        否则任一玩家都能往 `parts` 里塞任意键/超长字符串，随 roster 下发时
+        撑爆插件的 64 KB 行上限 → 整份 roster 被丢弃，所有人的交通显示全灭。
         """
         if not sender or not isinstance(config, dict):
             return
@@ -580,6 +620,16 @@ class NetworkModel:
                 tr.parts = data
             else:
                 _merge_parts(tr.parts, data)
+            try:
+                src = (tr.parts.get("parts_source")
+                       if isinstance(tr.parts, dict) else "") or SOURCE_GUESS
+                canon = AircraftParts.from_raw(tr.parts, source=src) \
+                    .to_incremental_json()
+                canon.pop("is_full_data", None)
+                canon["parts_source"] = src
+                tr.parts = canon
+            except Exception:
+                tr.parts = {}
             self._pl_last_seen[sender] = time.monotonic()
 
     def _on_flight_plan_received(self, from_callsign: str, fp_type: str,
@@ -588,6 +638,8 @@ class NetworkModel:
 
         仅当 PI/PIR 未给出机型（aircraft 为空）时使用计划中的 aircraft 字段做
         CSL 匹配；已有 PI 结果则保留（PI 带涂装、更准确）。"""
+        if not _valid_callsign(from_callsign):
+            return
         try:
             aircraft = _clean_plan_aircraft((flds[0] or "").strip().upper())
             dep = (flds[2] or "").strip().upper() if len(flds) > 2 else ""

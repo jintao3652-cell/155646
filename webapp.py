@@ -20,6 +20,7 @@ from typing import Optional
 import webview
 
 from xfly_client import aircraft_db
+from xfly_client import component_updates
 from xfly_client import update_service
 from xfly_client.bridge_launcher import BridgeLauncher
 from xfly_client.config import AppConfig, load_config, save_config
@@ -142,15 +143,36 @@ class Api:
         self._xconnect.on_csl_status = lambda d: self._push("csl", d)
         self._start_xconnect()
 
-        # 在线更新：只查客户端整包（插件不在这条通道里）。接口地址在
-        # xfly_client/update_service.py::UPDATE_API_URL，留空则整个功能静默关闭。
-        self._update = update_service.UpdateManager(
-            base_dir=app_base_dir(),
-            current=CLIENT_VERSION,
-            on_event=lambda st: self._push("update", st),
-            log=lambda m, level="INFO": self._push("log", m))
+        # 在线更新：客户端整包。地址来源二选一——
+        #   ① update_service.UPDATE_API_URL / XFLYSIM_UPDATE_URL（完整地址）
+        #   ② 配置里的 software_api + software_uuid（软件中心"版本管理"，
+        #      拼成 /softwareVersion/latest/{uuid}，与 MC/XC/XShare 同一套接口）
+        # 都没有则整个功能静默关闭（前端 state=disabled）。
+        self._update = self._make_update_manager()
         self._announce_last_update()
         self._update.check(manual=False)
+        # 启动即检查三个组件（客户端 / XConnect / MConnect）是否有更新。
+        # 后台线程、每组件独立失败、不弹窗；结果写日志并推 components 事件。
+        self._start_component_update_check()
+
+    def _start_component_update_check(self) -> None:
+        """后台查 client / mconnect / xconnect 三个 uuid 的最新版本。"""
+        try:
+            component_updates.start_background(
+                api=getattr(self._cfg, "software_api", ""),
+                uuid=getattr(self._cfg, "software_uuid", ""),
+                base_dir=app_base_dir(),
+                xplane_dir=(os.environ.get("XPLANE_ROOT", "")
+                            or os.environ.get("XFLYSIM_XPLANE_DIR", "")),
+                mconnect_dir=os.environ.get("XFLYSIM_MCONNECT_DIR", ""),
+                on_result=self._on_component_updates)
+        except Exception as exc:      # 检查器自身的问题不能影响启动
+            self._push("log", f"[update] 组件更新检查启动失败：{exc}")
+
+    def _on_component_updates(self, results: list) -> None:
+        for r in results:
+            self._push("log", component_updates.summary_line(r))
+        self._push("components", results)
 
     def _manual_aircraft(self) -> str:
         """手填机型（库内合法码）；空串表示完全交给自动识别。"""
@@ -308,6 +330,8 @@ class Api:
     def save_settings(self, d: dict) -> dict:
         try:
             cfg = self._cfg
+            old_update_src = (getattr(cfg, "software_api", ""),
+                              getattr(cfg, "software_uuid", ""))
             for k, v in d.items():
                 if not hasattr(cfg, k):
                     continue
@@ -324,9 +348,33 @@ class Api:
                 return {"ok": False, "code": "port_range"}
             save_config(cfg)
             self._cfg = load_config()
+            # 更新源改了要立即生效：重建 UpdateManager 并重新检查一次
+            # （否则用户填完 software_api/uuid 得重启客户端才会有反应）。
+            self._reload_updater_if_needed(old_update_src)
             return {"ok": True}
         except ValueError:
             return {"ok": False, "code": "port_number"}
+
+    def _reload_updater_if_needed(self, old_src: tuple[str, str]) -> None:
+        """更新源（software_api/uuid）变化后重建 UpdateManager 并重查。
+
+        正在下载/重启时不重建：那会把状态机打断，让前端卡在 downloading。
+        """
+        new_src = (getattr(self._cfg, "software_api", ""),
+                   getattr(self._cfg, "software_uuid", ""))
+        if new_src == old_src or self._update.busy():
+            return
+        self._update = self._make_update_manager()
+        self._update.check(manual=False)
+
+    def _make_update_manager(self) -> update_service.UpdateManager:
+        return update_service.UpdateManager(
+            base_dir=app_base_dir(),
+            current=CLIENT_VERSION,
+            software_api=getattr(self._cfg, "software_api", ""),
+            software_uuid=getattr(self._cfg, "software_uuid", ""),
+            on_event=lambda st: self._push("update", st),
+            log=lambda m, level="INFO": self._push("log", m))
 
     def set_sim(self, version: str) -> None:
         self._sim_type = pk.SIM_TYPE_XP12 if version == "xp12" else pk.SIM_TYPE_XP11

@@ -234,3 +234,5 @@ assets/.workbuddy/
 
 # 诊断导出（可能含用户环境信息，禁止入库）
 *diagnostics*.json
+# 发布打包产物（pack_release / 手工打包，不入库）
+MConnect.zip

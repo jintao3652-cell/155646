@@ -63,11 +63,24 @@ static void build_fingerprint(char* out, int cap) {
 
 int aircaps_tick(void) {
     char fp[512];
+    /* 指纹重建节流：本函数在 100Hz 主循环里每帧调用，而 build_fingerprint
+     * 要遍历全部 InputEvent（600~1500 条）。事件表只在分页枚举到达时增长，
+     * 用"事件计数变化"作廉价哨兵立即感知；其余时间最多每 0.5s 重建一次。
+     * 机型切换走 aircaps_on_aircraft_change，不依赖这里。 */
+    static double s_last_build = -1.0;
+    static int s_last_count = -1;
+    double now = xc_now_sec();
+    int cnt = inputev_count();
 
-    build_fingerprint(fp, sizeof(fp));
-    if (strcmp(fp, g_last_fp) != 0) {
-        snprintf(g_last_fp, sizeof(g_last_fp), "%s", fp);
-        g_dirty = 1;
+    if (s_last_count < 0 || cnt != s_last_count ||
+        s_last_build < 0.0 || now - s_last_build >= 0.5) {
+        s_last_count = cnt;
+        s_last_build = now;
+        build_fingerprint(fp, sizeof(fp));
+        if (strcmp(fp, g_last_fp) != 0) {
+            snprintf(g_last_fp, sizeof(g_last_fp), "%s", fp);
+            g_dirty = 1;
+        }
     }
     if (g_dirty) {
         g_dirty = 0;

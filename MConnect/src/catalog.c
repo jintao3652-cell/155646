@@ -21,6 +21,54 @@ static int g_cat_lock_init = 0;
 /* 用户选择的 AI 模型库偏好（CAT_LIB_*）。原子读写，网络线程可随时切换。 */
 static volatile LONG g_cat_lib = CAT_LIB_AUTO;
 
+/* ---------------- ICAO 哈希索引（性能） ----------------
+ *
+ * catalog_match_ex 每次匹配要对全目录做多遍线性扫描（实测 12097 条），
+ * 而主循环 100Hz × 每个在场玩家每帧都要跑一次 —— 是 MConnect 最大的
+ * CPU 热点。条目按 ICAO 建哈希桶后，匹配只遍历"同 ICAO"的少量条目
+ * （通常几十条）。
+ *
+ * 索引惰性增量建立：扫描线程只追加条目（g_cat_n 单调不减），每次匹配
+ * 前把新追加的条目挂到桶上。全部在 g_cat_lock 内操作，与扫描线程互斥。
+ * 桶内用 idx+1 编码（0 = 空），避免静态数组默认值 0 与合法下标冲突。 */
+#define ICAO_BUCKETS 4096u   /* 2 的幂 */
+
+static int g_icao_head[ICAO_BUCKETS];  /* 桶头：idx+1，0 = 空 */
+static int g_icao_next[CATALOG_MAX];   /* 桶内链：idx+1，0 = 结尾 */
+static int g_icao_indexed = 0;         /* 已建立索引的条目数（≤ g_cat_n） */
+
+/* 目录内容版本：任何条目新增/字段补全会 +1。调用方（players.c 的
+ * 模型变更检测）据此判断"缓存的匹配结果是否仍有效"，身份没变且
+ * 目录没变时直接复用，不再重复扫描。 */
+static volatile unsigned long g_cat_version = 1;
+
+unsigned long catalog_version(void) {
+    /* 32 位对齐读在 x86/x64 上是原子的；最坏读到稍旧值，
+     * 只会让调用方多做一次匹配，不影响正确性。 */
+    return g_cat_version;
+}
+
+static void catalog_bump_version(void) { g_cat_version++; }
+
+static unsigned icao_hash(const char* s) {
+    unsigned h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned)((unsigned char)*s & 0xDFu);   /* 大小写不敏感 */
+        h *= 16777619u;
+    }
+    return h & (ICAO_BUCKETS - 1u);
+}
+
+/* 把 [g_icao_indexed, g_cat_n) 的新条目挂进桶（持锁调用）。 */
+static void icao_index_extend(void) {
+    while (g_icao_indexed < g_cat_n) {
+        int idx = g_icao_indexed++;
+        unsigned b = icao_hash(g_cat[idx].icao);
+        g_icao_next[idx] = g_icao_head[b];
+        g_icao_head[b] = idx + 1;
+    }
+}
+
 /* ---------------- AI 模型库偏好 ---------------- */
 
 const char* catalog_lib_name(int lib) {
@@ -50,6 +98,8 @@ void catalog_set_lib(int lib) {
     }
     InterlockedExchange(&g_cat_lib, lib);
     if (old != lib) {
+        /* 偏好变化会改变匹配结果：推高版本，让玩家侧的匹配缓存失效 */
+        catalog_bump_version();
         xc_logf("catalog: AI 模型库偏好 %s -> %s（优先使用，缺失时回退其它库）",
                 catalog_lib_name(old), catalog_lib_name(lib));
     }
@@ -434,7 +484,8 @@ const char* catalog_icao_from_title_keywords(const char* title) {
 
 /* ---------------- 目录存储 ---------------- */
 
-/* 添加条目（按 title+livery 去重）。持锁调用或扫描线程独占时调用。 */
+/* 添加条目（按 title+livery 去重）。持锁调用或扫描线程独占时调用。
+ * 每次调用（新增或补齐字段）都会推高目录版本，使玩家的匹配缓存失效。 */
 static void cat_add_raw(const char* title, const char* livery, const char* icao,
                         const char* airline, const char* reg, int modular,
                         int source) {
@@ -448,10 +499,14 @@ static void cat_add_raw(const char* title, const char* livery, const char* icao,
         if (_stricmp(g_cat[i].title, title) == 0 &&
             _stricmp(g_cat[i].livery, livery ? livery : "") == 0) {
             /* 补齐已有条目缺失的字段（后出现的包可能带更完整的航司/尾号） */
-            if (!g_cat[i].airline[0] && airline && airline[0])
+            if (!g_cat[i].airline[0] && airline && airline[0]) {
                 snprintf(g_cat[i].airline, sizeof(g_cat[i].airline), "%s", airline);
-            if (!g_cat[i].reg[0] && reg && reg[0])
+                catalog_bump_version();
+            }
+            if (!g_cat[i].reg[0] && reg && reg[0]) {
                 snprintf(g_cat[i].reg, sizeof(g_cat[i].reg), "%s", reg);
+                catalog_bump_version();
+            }
             return;
         }
     }
@@ -470,6 +525,7 @@ static void cat_add_raw(const char* title, const char* livery, const char* icao,
             snprintf(e->reg, sizeof(e->reg), "%s", reg);
         e->modular = (unsigned char)(modular ? 1 : 0);
         e->source = (unsigned char)source;
+        catalog_bump_version();
     }
 }
 
@@ -961,6 +1017,7 @@ void catalog_add_enumerated(const char* title, const char* livery) {
             snprintf(g_cat[i].title, sizeof(g_cat[i].title), "%s", title);
             if (icao[0]) snprintf(g_cat[i].icao, sizeof(g_cat[i].icao), "%s", icao);
             g_cat[i].modular = 1;
+            catalog_bump_version();
             LOCK_LEAVE(&g_cat_lock);
             return;
         }
@@ -978,20 +1035,139 @@ void catalog_add_enumerated(const char* title, const char* livery) {
 
 /* ---------------- 四级匹配 ---------------- */
 
-/* 在目录里按 (icao, airline) 找涂装；reg 非空时优先精确尾号。
- * 返回 1 命中。level 由调用方标注。 */
+/* 通用/白机标记：涂装名或标题里出现即视为"不绑定航司"。
+ * 命中就走"同型通用涂装"，绝不把别家航司的漆挂到未知航司的飞机上。 */
+static int is_generic_name(const char* s) {
+    if (!s || !s[0]) return 0;
+    if (norm_eq(s, "ZZZZ") || norm_eq(s, "ZZZ") || norm_eq(s, "ANY") ||
+        norm_eq(s, "GEN") || norm_eq(s, "GENERIC") || norm_eq(s, "WHITE"))
+        return 1;
+    if (norm_contains(s, "ZZZZ")) return 1;
+    if (norm_contains(s, "GENERIC")) return 1;
+    if (norm_contains(s, "WHITETAIL") || norm_contains(s, "WHITE TAIL")) return 1;
+    return 0;
+}
+
+/* 把一段文本转小写并塞进 buf（用于变体关键词比较）。 */
+static void lower_into(char* buf, size_t cap, const char* s) {
+    size_t n = 0;
+    if (!buf || cap == 0) return;
+    buf[0] = '\0';
+    if (!s) return;
+    while (*s && n + 1 < cap) {
+        unsigned char c = (unsigned char)*s++;
+        buf[n++] = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
+    }
+    buf[n] = '\0';
+}
+
+static int has_ci(const char* hay, const char* needle) {
+    char a[256], b[64];
+    lower_into(a, sizeof(a), hay);
+    lower_into(b, sizeof(b), needle);
+    if (!a[0] || !b[0]) return 0;
+    return strstr(a, b) != NULL;
+}
+
+/* 航司/涂装码按"词"出现在文本里。
+ * AIG/FSLTL 的命名惯例：
+ *   title   "AIGAIM_9 Air Boeing 737 MAX 8"
+ *   texture "JYH-9 Air_Gold" / "FSLTL_A20N_AAN" / "AKJ-Akasa Air"
+ * 直接 strstr 会误命中（"AAL" 命中 "VALU…"），因此要求前后都不是字母数字。 */
+static int code_token_match(const char* text, const char* code) {
+    size_t n, i;
+    if (!text || !code || !code[0]) return 0;
+    n = strlen(code);
+    for (i = 0; text[i]; ++i) {
+        if (_strnicmp(text + i, code, n) != 0) continue;
+        if (i > 0 && isalnum((unsigned char)text[i - 1])) continue;
+        if (text[i + n] && isalnum((unsigned char)text[i + n])) continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* 变体打分。
+ *
+ * 实测问题：AIG 的 `AIGAIM_AIA_B737-MAX200` 包把 icao_type_designator
+ * 也写成 "B38M"，于是同一个 ICAO 下同时存在 737 MAX 8 / MAX 200 / MAX 9
+ * 三个容器；扫描顺序里 MAX200 排在前面，用户就看到"他的 737 MAX 8"
+ * 被画成了 MAX 200。
+ *
+ * 打分只对 737 MAX 家族生效（其余机型返回 0，不影响既有行为）：
+ *   want 命中  → +8
+ *   avoid 命中 → -18（变体错比航司错更难接受：连机身长度都不对）
+ */
+typedef struct {
+    const char* want;
+    const char* avoid[4];
+} VariantRule;
+
+static const VariantRule* variant_rule_for(const char* icao, const char* family) {
+    static const VariantRule kMax8 = { "max 8",   { "max 200", "max 8200", "max 9", "max 10" } };
+    /* IATA 的 7M8 同时对应 737-8 与 737-8-200，所以只有 family 里写明
+     * "MAX 200 / 8200" 时才按 MAX 200 判；否则 7M8 仍按 MAX 8 处理。 */
+    static const VariantRule kMax200 = { "max 200", { "max 8", "max 9", "max 10", NULL } };
+    static const VariantRule kMax9 = { "max 9",   { "max 8", "max 200", "max 10", NULL } };
+    static const VariantRule kMax7 = { "max 7",   { "max 8", "max 9", "max 200", NULL } };
+    static const VariantRule kMax10 = { "max 10", { "max 8", "max 9", "max 200", NULL } };
+    char fam[64];
+    lower_into(fam, sizeof(fam), family);
+
+    if (strstr(fam, "max 200") || strstr(fam, "8200")) return &kMax200;
+    if (_stricmp(icao, "B38M") == 0) return &kMax8;
+    if (_stricmp(icao, "B39M") == 0) return &kMax9;
+    if (_stricmp(icao, "B37M") == 0) return &kMax7;
+    if (_stricmp(icao, "B3XM") == 0) return &kMax10;
+    if (strstr(fam, "7m8") || strstr(fam, "max8") || strstr(fam, "max 8")) return &kMax8;
+    if (strstr(fam, "7m9") || strstr(fam, "max9") || strstr(fam, "max 9")) return &kMax9;
+    if (strstr(fam, "7m7") || strstr(fam, "max7") || strstr(fam, "max 7")) return &kMax7;
+    if (strstr(fam, "7m10") || strstr(fam, "max10") || strstr(fam, "max 10")) return &kMax10;
+    return NULL;
+}
+
+static int variant_score(const char* icao, const char* family,
+                         const char* title, const char* livery) {
+    const VariantRule* r = variant_rule_for(icao, family);
+    char both[320];
+    int i;
+    if (!r) return 0;
+    snprintf(both, sizeof(both), "%s | %s",
+             title ? title : "", livery ? livery : "");
+    for (i = 0; i < 4 && r->avoid[i]; ++i) {
+        if (has_ci(both, r->avoid[i])) return -18;
+    }
+    if (has_ci(both, r->want)) return 8;
+    return 0;
+}
+
+/* 在目录里按 (icao, airline) 找涂装；reg 非空时优先精确尾号，family 用于变体。
+ * 打分（越大越好）：
+ *   100 尾号字段精确一致         90 尾号出现在涂装/标题文本里
+ *    78 航司码字段一致           70 航司码作为"词"出现在涂装/标题里
+ *    45 同型通用/白机涂装        35 无涂装名的容器（基型）
+ *     5 同型但是别家航司的涂装（仅作最后兜底，绝不主动选它）
+ * 另加变体分（见 variant_score），并按"2020 不支持模块化"扣分。 */
 static int match_in_catalog(const char* icao, const char* airline,
-                            const char* reg, CatalogMatch* out, int lib) {
+                            const char* reg, const char* family,
+                            CatalogMatch* out, int lib) {
     int i;
     int best = -1;
     int best_score = -1;
+    unsigned bucket;
 
     if (!g_cat || !g_cat_lock_init) return 0;
 
     LOCK_ENTER(&g_cat_lock);
-    for (i = 0; i < g_cat_n; i++) {
+
+    /* 惰性建索引：扫描线程追加的条目先挂桶，再按 ICAO 精确跳桶。
+     * 原实现每次匹配对全目录线性扫描（12097 条 × 100Hz × N 玩家）。 */
+    icao_index_extend();
+    bucket = icao_hash(icao);
+
+    for (i = g_icao_head[bucket]; i; i = g_icao_next[i - 1]) {
         int score = -1;
-        const CatalogEntry* e = &g_cat[i];
+        const CatalogEntry* e = &g_cat[i - 1];
 
         if (!e->title[0]) continue;
         if (lib && e->source != lib) continue;   /* 用户指定的模型库优先 */
@@ -1003,37 +1179,37 @@ static int match_in_catalog(const char* icao, const char* airline,
             else if (norm_contains(e->livery, reg) ||
                      norm_contains(e->title, reg)) score = 90;
         }
-        /* 第 2 级：同航司 */
-        if (score < 0 && airline && airline[0] && e->airline[0] &&
-            (norm_eq(e->airline, airline) ||
-             /* 同航司带后缀（AAL → AALWL） */
-             (strlen(e->airline) > strlen(airline) &&
-              _strnicmp(e->airline, airline, strlen(airline)) == 0))) {
-            score = 60;
-            /* 同航司多套涂装时优先**不绑定尾号**的那套（通用涂装） */
-            if (e->reg[0]) score -= 5;
+        /* 第 2 级：同航司（字段优先，其次看涂装名/标题里的航司码词） */
+        if (score < 0 && airline && airline[0]) {
+            if (e->airline[0] &&
+                (norm_eq(e->airline, airline) ||
+                 /* 同航司带后缀（AAL → AALWL） */
+                 (strlen(e->airline) > strlen(airline) &&
+                  _strnicmp(e->airline, airline, strlen(airline)) == 0))) {
+                score = e->reg[0] ? 72 : 78;
+            } else if (code_token_match(e->livery, airline) ||
+                       code_token_match(e->title, airline)) {
+                score = 70;
+            }
         }
-        /* 第 3 级：同机型任意涂装。白机（ZZZ/ANY/GEN）优先，
-         * 避免给未知航司挂别家涂装。 */
+        /* 第 3 级：同机型通用涂装；别家航司的漆只值 5 分 */
         if (score < 0) {
-            if (norm_eq(e->livery, "ZZZZ") || norm_eq(e->icao, "ZZZZ") ||
-                norm_eq(e->livery, "ZZZ") || norm_contains(e->livery, "ZZZ"))
-                score = 30;
-            else if (norm_eq(e->livery, "ANY") || norm_eq(e->livery, "GEN"))
-                score = 25;
+            if (is_generic_name(e->livery) || is_generic_name(e->title))
+                score = 45;
             else if (!e->livery[0])
-                score = 20;
+                score = 35;
             else
-                score = 10;
-            /* 模块化条目在 2020 上创建不出来；非模块化优先 */
-            if (e->modular && !g_sc.supports_modular) score -= 100;
-        } else if (e->modular && !g_sc.supports_modular) {
-            score -= 100;
+                score = 5;
         }
+
+        score += variant_score(icao, family, e->title, e->livery);
+
+        /* 模块化条目在 2020 上创建不出来；非模块化优先 */
+        if (e->modular && !g_sc.supports_modular) score -= 100;
 
         if (score > best_score) {
             best_score = score;
-            best = i;
+            best = i - 1;   /* 桶链存的是 idx+1，回退到真实下标 */
         }
     }
 
@@ -1042,10 +1218,14 @@ static int match_in_catalog(const char* icao, const char* airline,
         snprintf(out->livery, sizeof(out->livery), "%s", g_cat[best].livery);
         out->modular = g_cat[best].modular;
         out->source = g_cat[best].source;
+        out->score = best_score;
         out->found = 1;
+        out->airline_missing =
+            (airline && airline[0] && best_score < 68) ? 1 : 0;
         if (best_score >= 90) out->level = 1;
-        else if (best_score >= 55) out->level = 2;
-        else out->level = 3;
+        else if (best_score >= 68) out->level = 2;
+        else if (best_score >= 35) out->level = 3;
+        else out->level = 4;
         LOCK_LEAVE(&g_cat_lock);
         return 1;
     }
@@ -1053,54 +1233,84 @@ static int match_in_catalog(const char* icao, const char* airline,
     return 0;
 }
 
-/* 按指定来源集合跑完整四级匹配；lib=0 表示不限制来源。 */
-static int match_round(const char* icao, const char* airline, const char* reg,
-                       CatalogMatch* out, int lib) {
-    const char* alias;
-
-    /* 第 1~3 级：尾号 → 航司 → 机型 */
-    if (match_in_catalog(icao, airline, reg, out, lib)) return 1;
-
-    /* 空航司时也试一次"只按机型"（有些包装的航司码是 ZZZZ） */
-    if (airline && airline[0] &&
-        match_in_catalog(icao, "", reg, out, lib)) return 1;
-
-    /* 第 4 级：机型别名 → 同族机型再试 */
-    alias = alias_target(icao);
-    if (alias && _stricmp(alias, icao) != 0) {
-        if (match_in_catalog(alias, airline, reg, out, lib) ||
-            match_in_catalog(alias, "", "", out, lib)) {
-            out->level = 4;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-void catalog_match(const char* icao_in, const char* airline, const char* reg,
-                   CatalogMatch* out) {
+void catalog_match_ex(const char* icao_in, const char* airline, const char* reg,
+                      const char* family, CatalogMatch* out) {
     char icao[16];
     const char* alias;
     const char* level_icao;
     int lib;
+    int used_alias = 0;
+    CatalogMatch best, cand;
 
     if (!out) return;
     memset(out, 0, sizeof(*out));
+    memset(&best, 0, sizeof(best));
+    best.score = -1;
 
     catalog_sanitize_icao(icao_in, icao, sizeof(icao));
     if (!icao[0]) snprintf(icao, sizeof(icao), "ZZZZ");
 
-    /* 先把偏好库的四级全跑完，再回退全部来源。
-     * 不能逐级别"先偏好后全局"：那样偏好库里的白机会被另一套库的
-     * 航司涂装抢走，等于用户的选择没生效。 */
     lib = catalog_lib();
-    if (lib && match_round(icao, airline, reg, out, lib)) return;
-    if (match_round(icao, airline, reg, out, 0)) return;
 
+    /* 1) 偏好库：只要到了"航司/尾号/通用"级别（>=35）就直接采用。
+     *    这样用户选了 FSLTL 就不会被 AIG 的航司涂装抢走（库选择要确定性）；
+     *    但偏好库只有"别家航司漆"（5 分）时不当真，继续往下找。 */
+    if (lib && match_in_catalog(icao, airline, reg, family, &cand, lib) &&
+        cand.score >= 35) {
+        *out = cand;
+        return;
+    }
+
+    /* 2) 全库（含偏好库）取最高分 */
+    if (match_in_catalog(icao, airline, reg, family, &cand, 0) &&
+        cand.score > best.score)
+        best = cand;
+
+    /* 3) 该航司在本机**根本没有涂装** → 退同型通用涂装（白机）。
+     *    明确降级，而不是硬挂别家航司的漆。 */
+    if (airline && airline[0] && best.score < 45) {
+        if (lib && match_in_catalog(icao, "", reg, family, &cand, lib) &&
+            cand.score > best.score)
+            best = cand;
+        if (match_in_catalog(icao, "", reg, family, &cand, 0) &&
+            cand.score > best.score)
+            best = cand;
+    }
+
+    /* 4) 第 4 级：机型别名 → 同族机型再试（本机没有该机型时） */
+    if (best.score < 35) {
+        alias = alias_target(icao);
+        if (alias && _stricmp(alias, icao) != 0) {
+            if (lib && match_in_catalog(alias, airline, reg, family, &cand, lib) &&
+                cand.score > best.score) {
+                best = cand;
+                used_alias = 1;
+            }
+            if (match_in_catalog(alias, airline, reg, family, &cand, 0) &&
+                cand.score > best.score) {
+                best = cand;
+                used_alias = 1;
+            }
+            if (airline && airline[0] && best.score < 45 &&
+                match_in_catalog(alias, "", reg, family, &cand, 0) &&
+                cand.score > best.score) {
+                best = cand;
+                used_alias = 1;
+            }
+        }
+    }
+
+    if (best.found && best.score > 0) {
+        if (used_alias) best.level = 4;
+        best.airline_missing =
+            (airline && airline[0] && best.score < 68) ? 1 : 0;
+        *out = best;
+        return;
+    }
+
+    /* 5) 扫描目录完全不可用（未装第三方包）→ 内置兜底表 */
     alias = alias_target(icao);
     level_icao = (alias && _stricmp(alias, icao) != 0) ? alias : icao;
-
-    /* 扫描目录完全不可用（未装第三方包）→ 内置兜底表 */
     {
         char title[112];
         if (find_builtin(level_icao, title, sizeof(title))) {
@@ -1109,6 +1319,7 @@ void catalog_match(const char* icao_in, const char* airline, const char* reg,
             out->modular = 0;
             out->found = 1;
             out->level = (alias ? 4 : 3);
+            out->airline_missing = (airline && airline[0]) ? 1 : 0;
             return;
         }
         /* 别名也没命中 → 通用双发客机 */
@@ -1118,10 +1329,15 @@ void catalog_match(const char* icao_in, const char* airline, const char* reg,
             out->modular = 0;
             out->found = 1;
             out->level = 4;
+            out->airline_missing = (airline && airline[0]) ? 1 : 0;
         }
     }
 }
 
+void catalog_match(const char* icao, const char* airline, const char* reg,
+                   CatalogMatch* out) {
+    catalog_match_ex(icao, airline, reg, "", out);
+}
 void catalog_dump_stats(void) {
     int total, with_icao = 0, modular = 0, i;
     int n_fsltl = 0, n_aig = 0, n_other = 0;

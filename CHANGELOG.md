@@ -4,8 +4,150 @@
 
 ## Unreleased
 
+### Fixed
+
+- **上报合规审计（对照 pyfsd FSD 服务端实现 + swift ACC 语义）—— engines
+  链修复三处**。逐字段核对了 PI（`#SB…:PI:GEN`）与 ACC（`$CQ…:ACC`）两条
+  通道的机型/涂装/灯光/engines 上报：
+  1. **增量 ACC 不再注入全关 engines 掩码**：`_acfg_swift_shape` 的掩码
+     兜底只对 `is_full_data=true`（全量）生效。旧行为下任何襟翼/灯光/
+     起落架增量都携带全关 engines（顶层 + `aircraft.engines` 副本），
+     swift/vPilot 对端与本客户端按字段合并增量后，会把该机组引擎错画成
+     关车 —— 一次非引擎部件变化殃及引擎上报，违反"各字段上报相互独立"。
+  2. **首帧部件数据立即向 SERVER 补发全量 ACC**：站点 `aircraft.engines`
+     的唯一来源是直发 SERVER 的全量 ACC，此前只走 2/6/12s→60s 的重发
+     调度；首帧部件到达后到下一个调度点之间（最长 60s）站点 engines=null。
+  3. **全量广播不再发 `"engines": null` 字面量**：台数完全未知时整键省略
+     （掩码兜底拿不到值时 pop 掉键），避免服务器照抄 null 冲掉已存状态。
+  测试：`test_acc_norm` 形状契约改为"全量注入 / 增量不注入"；
+  `test_report_wire` 新增 3 条线序回归（首帧全量进 SERVER、非引擎增量
+  不含 engines、引擎变化增量携带真实状态并同步 swift 形状副本）。
+- **MConnect：MSFS 呼号名牌（xflysim-labels overlay）永不显示**。根因在
+  HTTP roster 快照的 JSON 拼接：逗号判断写成 `off > 40`（误以为报文头部
+  不足 40 字节），而头部实际 64 字节 —— 首个玩家也被前置逗号，快照变成
+  `["players":[,{…}` 的非法 JSON，overlay 的 `r.json()` 抛异常被静默吞掉，
+  `roster` 永远是 null → 只要有玩家在场标签就一张都不出。修复：逗号改按
+  "已写入元素数"判断，快照构建提取为 `players_roster_snapshot_json()`
+  （players.c），并新增 `players_test`（17 断言）用 `json_parse` 锁住
+  空表 / 单玩家 / 多玩家 / 小缓冲截断的合法性。排查记录：用户机 2020
+  Community 的覆盖包与仓库逐字节一致、原生 `InGameMarkers.html` 未变
+  （仅差 BOM）、`CAMERA STATE == 2`（驾驶舱）与 Asobo 官方代码用法一致、
+  `msfs_labels` 设置 → `Send:LABELS` → `labels_on` 链路完好 —— 断点只有
+  服务端 JSON 这一处。2024 侧 `fs-base-ui-pages` 为流式包，覆盖页兼容性
+  仍以实机为准（README 已有说明）。
+- **MConnect：他机残影 / 灯光不跟随 / 引擎声卡顿 / 机身下半截发糊 / 涂装错配**。
+  实测日志（2026-11-27 会话 `mconnect.log`）：同一架 AI 在 5 分钟内被重建
+  123 次，`UNRECOGNIZED_ID` 约 100 条/秒。
+  - **残影**：`ai_remove()` 只在 `state == ACTIVE` 时发 `AIRemoveObject`，而
+    "对象被模拟器回收"和"异常风暴重建"两条路径都是先把 `object_id` 清零再置
+    FAILED —— 对象没删、ID 也没了，永久留在场景里（22:55:57 断线的机组到
+    22:57 还在）。现在只要 `object_id` 非 0 一律先删；断线清理改走 roster
+    缺席（连续 3 帧 ≈3s），墙钟超时 30s→12s（旧的两级 30+30 最长挂 60s）。
+  - **重建风暴**：删除"异常速率 >16/s 就把所有玩家置 FAILED"的全局逻辑，
+    改为**按对象的存活探针**（每 2s 一次 `RequestDataOnSimObject` 单次请求，
+    2.5s 无回包才重建这一个）。旧逻辑一次误判就让所有 AI 连环重建：引擎声
+    每 3s 从头起播（听感"一卡一卡"）、模型 LOD 与贴图反复重新流式加载
+    （观感"机身以下、发动机和起落架发糊"）。
+  - **灯光**：新对象的已发送状态从 `LIGHTS_UNSYNCED` 起算，首次必发全量
+    （旧实现把已发送状态初始化成 0，对端灯全灭时 0==0 → 一个事件都不发，
+    飞机保留模拟器给的默认灯态，夜间 AI 逻辑自动开着陆灯）；新增
+    `LIGHT ON STATES` 掩码通道（`DEF_AI_LIGHTS`）与 5s 周期重申；灯事件 ID
+    从 220 起改为 300 起 —— 旧值 220 与 `control.h` 的 `CEV_PILOT_XMIT_SET`
+    撞号。
+  - **引擎/部件**：部件写入改为"值变化才写 + 10Hz 上限"（原来每帧约 100Hz
+    反复灌油门杆）；新增 `DEF_AI_ENGINE` 写 `GENERAL ENG COMBUSTION:1..4`，
+    对端冷舱时本机不再一直听到怠速；对象分配后 0.6s 沉降再开始写位置，避免
+    模型还在流式加载就被连续瞬移。
+  - **涂装**：新增 `catalog_match_ex()`（带 `family`：PI 的 CSL 包名，如
+    `7M8`）与打分制 —— 尾号 100/90、航司字段 78、**航司码按词出现在涂装名
+    或标题里** 70、同型通用（ZZZZ/GENERIC）45、无涂装 35、别家航司 5；
+    另加 737 MAX 变体规则（AIG 的 MAX200 包也声明 `icao_type_designator=B38M`，
+    旧逻辑把对端的 737 MAX 8 画成 737 MAX 200）。对端航司本机没有涂装时退
+    同型通用涂装，并在日志里标 `[本机无该航司涂装，用同型替代]`。
+  - **兜底**：`AICreateNonATCAircraft` 尾号为空时退呼号 —— 空 ATC ID 会让
+    多个 AI 撞成同一身份，被模拟器当重复项清掉（表现为"建好 1 秒就没了"）。
+  - **重连**：`players_channels_reset()` 在 SimConnect 重连后重置灯/引擎通道
+    的能力探测，否则重建连接后这两条通道静默失效。
+
+### Changed（性能 / 内存占用）
+
+- **设置界面**：「MSFS 他机模型库」与「界面语言」两个下拉改为"标签左、
+  控件右"的行式布局（`.set-row`）；删除服务设置区下的三段长解释文案
+  （插件连接说明 / 模型库选择说明 / 呼号标签说明）与语言项的冗余提示，
+  相应 i18n 键（`pluginTip` / `msfsTrafficLibTip` / `msfsLabelsTip` /
+  `languageTip`）从三个语言包移除。功能不受影响：模型库与标签开关的
+  运行时下发逻辑保持不变。
+- **设置界面**：移除"导出诊断"按钮及前端 `exportDiagnostics` 死代码与
+  三个 i18n 键。诊断导出能力保留：`python -m xfly_client.diagnostics`
+  CLI 与后端 `Api.export_diagnostics` 不变。
+- **SET 显示页**：删除"客舱"入口 —— LCD 行、左侧 `L6` 按钮目标、
+  `/settings/cabin` 路由与 `Settings/Cabin.vue` 组件、`lblCabin` i18n 键
+  一并清理；页面剩 账户 / 登录信息 / 返回 三行，左右按钮列同步减为三个。
+
+- **桥接层（MConnect / XConnect）主循环热点消除**。实测一份 82151 行的
+  `mconnect.log`：92.7% 是逐条 EXCEPTION 日志；机型目录 12097 条在 100Hz
+  主循环里被反复全表扫描；InputEvent 分类（600~1500 条 × 20+ 次 strstr）
+  每帧重算；玩家名单逐字节 recv。
+  - **异常日志限流**（MConnect）：`dispatch_proc` 每个 1s 窗口最多逐条记
+    3 条 EXCEPTION（对象被回收时 UNRECOGNIZED_ID 每秒可达数百条），其余
+    聚合计数、由 10s 心跳补一条汇总；风暴检测（`players_on_sc_exception`）
+    不受影响。
+  - **日志常开句柄**（两侧）：`xc_logf` / `xconnect_logf` 不再每条
+    fopen/fclose，改常开句柄 + 行级 fflush + 临界区（多线程都会写日志）；
+    >8MB 轮转 `.1/.2/.3`（检查节流）。XConnect 的 `xpdrv` 应答机校准转储
+    改为值变化才落行。
+  - **InputEvent 分类缓存**（MConnect）：`inputev_classify` 在插入时算一次
+    存表，`count/get_category` 改整数比较；`aircaps_tick` 指纹重建节流
+    0.5s（事件计数变化仍立即感知）。
+  - **机型目录 ICAO 哈希索引**（MConnect）：`match_in_catalog` 从全表线性
+    扫描改为按桶直取；新增 `catalog_version()`，players 的模型变更检测按
+    "身份 + 目录版本"缓存匹配结果（目录增量扫描 / `Send:TRAFFICLIB` 换库
+    都会推高版本触发重匹配）。四级匹配语义与打分不变（catalog_test 全过）。
+  - **网络收发**（两侧）：`net_read_line_buf` 按块缓冲行读取替代逐字节
+    recv（一份 256 玩家名单从 ~4 万次系统调用降到 ~5 次）；JSON 解析改块
+    分配器（arena），一份名单从 ~2.5 万次 malloc/free 降到 O(块数)；
+    客户端接收循环消除每行从头 split 的 O(n²) 拷贝。
+  - **空闲降频**（MConnect）：无客户端且无 AI 时主循环节拍 10ms→25ms。
+- **呼号标签 overlay 支持外部视角**（xflysim-labels v2）：此前仅驾驶舱
+  （CAMERA STATE=2）绘制。MSFS SimVar 不暴露外部相机的位置/朝向，按
+  "锁定追机位始终注视用户机基准点（基准点在屏幕中心）+ 机头航向 +
+  固定俯角（`EXT_PITCH_DEG`，默认 12°）+ 无横滚"近似投影，FOV 用
+  `CHASE_CAMERA_ZOOM` 换算（基数 `EXT_FOV_BASE_DEG`，默认 55°，顶部
+  常量可校准）。远距离目标（>1km）误差 <3°；近距离（<500m）与自由
+  环绕/飞越视角会偏移；Drone/固定机身/Showcase/RTC/回放等相机不注视
+  基准点的视角仍不绘制（近似不可靠时宁可不出）。已同步到 Community
+  安装副本，重启模拟器生效。
+
 ### Added
 
+- `MConnect/src/datadefs.h`：`DEF_AI_LIGHTS`（`LIGHT ON STATES` 掩码写入）、
+  `DEF_AI_ENGINE`（发动机燃烧位写入）两个独立数据定义 —— 与位置/部件定义
+  隔离，任一通道不可用只影响对应能力。
+- 测试：`tests/test_mconnect_ai_lifecycle.py`（15 项源码不变量：对象释放、
+  探针、灯光全量同步、事件 ID 不撞号、部件去重、涂装打分）；
+  `catalog_test` 新增 5 组断言（变体优先、涂装名里的航司码、未知航司降级到
+  白机、近似码不误命中）。
+- 测试：`MConnect/test/net_test.c`（回环 socket 锁住缓冲行读取语义：
+  多行 / `\r\n` / EOF 半行 / 超长丢弃后不错位 / 跨 8KB 续填 / reset 不串
+  连接）；`tests/test_bridge_hotpath.py`（读源码锁定热路径优化：异常限流、
+  日志常开句柄、分类缓存、目录哈希索引、匹配缓存、arena JSON、缓冲读取）。
+
+- **启动即检查三个组件的更新（client / XConnect / MConnect）**：新增
+  `xfly_client/component_updates.py`；`webapp.Api.__init__` 在拉起窗口后开后台
+  线程依次查三个软件 uuid，每组件独立 try（一个失败不影响另外两个），结果写
+  日志并推 `components` 事件：
+  `[update] MConnect: 有新版本 1.0.0（当前 0.0.0.dev）`。
+  - 已装版本读各组件根目录的 `xupdate-installed.json`；读不到（未配 X-Plane
+    目录 / 还没跑过一次更新）时只报"最新 X"，**不谎报有更新**，并打出查找路径。
+  - 客户端自身沿用 UpdateManager 的配置（`software_api`+`software_uuid`，或旧的
+    完整 URL）；未配置就明确跳过、不发请求。
+- **兼容线上接口的 `{code,data}` 外壳**：实测 `GET /pilot/api/software/latest/{uuid}`
+  返回 `{"code":20000,"message":"操作成功","data":{…}}`，而文档给的是裸对象；
+  `parse_release`/`parse_logs` 两种都吃，业务错误码（如 51000 软件不存在）转成
+  明确异常，而不是误导性的 "latest response has no version"。
+- **下载统一带 User-Agent**：站点前置 Cloudflare 会 403 掉无 UA 请求（实测裸
+  `urlopen` → 403、带 UA → 200），`updater.default_fetch` 现在发
+  `XFlySim-Client/<版本>`；否则表现为"接口明明在、客户端报检查失败"。
 - Bridge Protocol v1：`connected`/`hello`/`hello_ack` 握手、能力位、版本提示。
 - 客户端诊断导出：`python -m xfly_client.diagnostics`（日志自动脱敏）。
 - `tests/` 单元测试：日志脱敏/轮转、VI/`^` 报文、桥握手、诊断、回放、mock FSD。
@@ -46,6 +188,24 @@
   `softwareName/version/logs/link/md5/createdTime`，地址在
   `xfly_client/update_service.py::UPDATE_API_URL`（留空即关闭）。插件仍走清单
   通道；详见 `docs/客户端在线更新.md`。
+
+- **软件中心更新通道落地（管理中心 → 数据中心 → 版本管理）**：
+  - 新增 `xfly_client/software_center.py`：组件目录（`client/mconnect/xconnect/
+    xshare` → uuid + 落盘根目录）、双前缀端点（`/softwareVersion/…` 与
+    `/software/…` 旧别名）、一条龙的 `check / history / update`；内置
+    MConnect / XConnect / XShare 三个已建好的 uuid（可用
+    `XFLYSIM_SOFTWARE_UUID_<组件>` 覆盖）。
+  - `xupdate.py` 新增 `--software-component <组件>` 与 `--xshare-dir`：按组件
+    自动取 uuid 与根目录；`--software-uuid` 显式给出时优先。
+  - `apply_package()` 新增 `component` 参数：版本写进
+    `xupdate-installed.json` 的对应键（旧实现硬编码 `client`，用同一条流水线
+    更新 MC/XC 会把版本号记到客户端名下）；成功后清理 `.xupdate-bak`。
+  - 客户端在线更新支持"软件中心 base + uuid"：设置页新增「在线更新」
+    （`software_api` / `software_uuid`），保存后立即重建更新状态机并重新检查；
+    `update_service.resolve_api_url()` 统一解析"完整地址 / base+uuid / 未配置"。
+  - 新增 `tests/test_software_center.py`（25 例：组件目录与覆盖、双前缀 URL、
+    各组件根目录、zip 平铺落盘、非 zip 按链接文件名、md5 不符不落盘、
+    同版本跳过、`--force` 重放、logs 端点、客户端 URL 解析、CLI 端到端）。
 
 ### Security
 
@@ -96,6 +256,54 @@
 
 ### Fixed
 
+- **MSFS 上线一分多钟才看到隔壁机组（AI 创建延迟）**：两个延迟源叠加。
+  ① `ai_create()` 在 `catalog_ready()` 之前 `return`，即等 FSLTL/AIG 全量扫描
+  （实测 12097 条、40s+，最长等 90s）才建任何 AI；现在**有位置就立即创建**
+  （用扫描中已入库的条目 + 内置兜底表），扫完后由 update 循环的 model-change
+  检测自动换成 AIG/FSLTL 模型（`model_provisional` 只用于日志）。
+  ② "目录里没匹配到"固定退避 30s，而对端机型常在几秒后才由客户端补齐：
+  改为分级退避 1/2/4/8/15/30s，并且**机型/航司/尾号一变就清零退避、回到
+  IDLE 立即重试**（`mconnect.c::handle_player_list`）。新增 4 条源码级回归
+  （`tests/test_mconnect_ai_latency.py`）；MConnect 已重编、CTest 8/8 通过。
+- **客户端自更新只认"单个 exe"，软件中心的全量 zip 包必然失败**（真机弹窗三次）：
+  助手原按 PE 头校验整包，zip 会被直接拒绝；现在作业文件新增
+  `mode/root/component/link`，`mode=package` 时按 `software_update` 规则解压覆盖
+  安装目录（zip 丢根目录、套一层目录自动剥、逐文件备份+原子替换+失败回滚、
+  单文件 ≤512MB / 总量 ≤2GB 防炸弹），并支持**部分包**（只带 `webui/dist` 时
+  保留旧 exe 照常重启）。
+- **失败弹窗只会说"不是有效的 Windows 程序"**：现在会给出真实原因 ——
+  0 字节 / 开头不是 MZ（附前 8 字节十六进制）/ e_lfanew 异常 / 缺 PE 签名，
+  并附文件大小与包内前几项文件名。实测三种坏包分别是：16 字节的 `<html>40…`
+  被存成 exe、0 字节 exe、只有 `webui/dist/index.html`。
+- **新增 `tools/pack_release.py`**：`pack` 从 `dist/` + `webui/dist` 打整包
+  （exe 放包根、禁止 `dist/` 前缀），`check` 在上传前拦住伪 PE / 0 字节 /
+  zip slip / 越界成员，并输出可直接粘贴到管理中心的接口 JSON。
+  新增 7 条测试覆盖三种坏包与打包路径。
+- **软件中心端点点错了前缀（实测线上 404）**：契约给的是
+  `/softwareVersion/latest/{uuid}`，但线上部署的是
+  `/pilot/api/software/latest/{uuid}`（200），前者 404。`software_center`
+  现在按"给定前缀 → 404 自动换旧前缀"取数，报告里用 `path` 标出实际命中的
+  一套；设置页占位符改成实测可用的 `https://api.xflysim.com/pilot/api`。
+  新增 2 条回归（404 回退、非 404 不回退）。
+- **ACC 令牌桶永不回血（飞行中对端再也看不到灯光/起落架变化）**：懒补充每次都
+  把不足 5s 的余量抹掉（`refill_at = now`），而飞行中部件变化间隔恒 < 5s，
+  `int(间隔/5)` 永远是 0 —— 开局 10 个令牌用完后 **桶再也不补**，之后的 ACC
+  增量全被 `_acfg_take_token()` 拒绝。改为只推进"整周期"、余量继续累计；
+  并给令牌桶加锁（桥线程 + 上报线程都会取令牌）。新增 3 条回归测试。
+- **FSD / 桥接链路没有单行上限（对端可控内存 DoS）**：`FsdLink._receive_loop`
+  用 `self._rx += text` 累积，对端持续发不含 `\n` 的数据即可让缓冲无上限增长
+  （O(n²) 拼接）。抽 `split_lines()` 加 8 KiB 上限 + 超限丢弃并重新同步，
+  首次丢弃记一条日志；`xconnect/client.py` 里只定义没用的 `RX_LINE_LIMIT`
+  现在真正生效。
+- **对端可控字符串未收窄（单人即可让所有人的交通显示消失）**：呼号、PI 的
+  `CSL=` 族名、`#AP` 真实姓名、以及远端 `ACC` 的 parts 都会随 roster 下发，
+  插件的行上限是 64 KiB —— 一个玩家塞超长值就能让**整份 roster** 被丢。
+  现在：呼号白名单 `^[A-Za-z0-9_-]{1,16}$`（位置/ATC/PI/FP 全部过滤）、
+  族名 ≤8 字符、姓名 ≤64 字符且去控制字符、远端 ACC 合并后过
+  `AircraftParts` 归一化（只留协议字段/灯白名单/1..8 发）。
+- **roster 清理漏项**：`_clear_roster()` 没清 `_pl_first_seen` / `_model_req_at`
+  （同名呼号重连后"在线时长"从上次起点算、"30s 内不重复请求机型"误抑制），
+  模块级 `_parts_log_at` 也只增不减。
 - **MSFS 把呼号当尾号上报（注册号 / LIVERY 双重污染）**：`ATC ID` 在不少机模/
   涂装里被写成呼号（`SJX110`）或留空，MConnect 直接当 registration 上报 →
   站点显示呼号、PI 变成 `LIVERY=SWIFT_A672-SJX110`（对端按这个变体码匹配

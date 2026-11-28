@@ -115,5 +115,67 @@ class TestFullAccWire(unittest.TestCase):
                             for ln in s._link.sent))
 
 
+class TestIncrementalAccWire(unittest.TestCase):
+    """增量 ACC 的独立性：非引擎字段的变化不得携带 engines。
+
+    swift/vPilot 与自家客户端都按字段合并增量（is_full_data=false）；
+    注入全关 engines 掩码会把对端引擎错画成关车 —— 任何灯光/襟翼/
+    起落架变化都会殃及引擎上报。站点 engines 只来自全量（直发 SERVER），
+    与增量无关。
+    """
+
+    def _notify(self, s: FsdSession, parts: dict) -> None:
+        s.notify_aircraft_parts(parts)
+
+    def test_first_frame_also_sends_full_to_server(self):
+        s = _session()
+        s.engines = 2
+        self._notify(s, {"lights": {"beacon_on": True},
+                         "engines": {"1": {"on": True}, "2": {"on": True}},
+                         "gear_down": True})
+        cfgs = [json.loads(ln.split("ACC:", 1)[1])["config"]
+                for ln in s._link.sent if ":ACC:" in ln]
+        self.assertTrue(cfgs)
+        full = [c for c in cfgs if c.get("is_full_data")]
+        self.assertTrue(full, "首帧部件必须伴随一条全量 ACC（SERVER 端 engines 来源）")
+        # 全量里的 engines 是真实状态，不是全关掩码
+        self.assertIs(full[0]["engines"]["1"]["on"], True)
+
+    def test_flaps_increment_has_no_engines(self):
+        s = _session()
+        s.engines = 2
+        self._notify(s, {"lights": {"beacon_on": True},
+                         "engines": {"1": {"on": True}, "2": {"on": True}},
+                         "flaps_pct": 0})
+        s._link.sent.clear()
+        # 襟翼变化（引擎状态不变）→ 增量只许带 flaps_pct，不许带 engines
+        self._notify(s, {"lights": {"beacon_on": True},
+                         "engines": {"1": {"on": True}, "2": {"on": True}},
+                         "flaps_pct": 35})
+        cfgs = [json.loads(ln.split("ACC:", 1)[1])["config"]
+                for ln in s._link.sent if ":ACC:" in ln]
+        self.assertEqual(len(cfgs), 1)
+        self.assertEqual(cfgs[0].get("flaps_pct"), 35)
+        self.assertNotIn("engines", cfgs[0])
+        self.assertNotIn("aircraft", cfgs[0])
+
+    def test_engine_change_increment_carries_true_state(self):
+        s = _session()
+        s.engines = 2
+        self._notify(s, {"lights": {"beacon_on": True},
+                         "engines": {"1": {"on": True}, "2": {"on": True}},
+                         "flaps_pct": 0})
+        s._link.sent.clear()
+        self._notify(s, {"lights": {"beacon_on": True},
+                         "engines": {"1": {"on": True}, "2": {"on": False}},
+                         "flaps_pct": 0})
+        cfgs = [json.loads(ln.split("ACC:", 1)[1])["config"]
+                for ln in s._link.sent if ":ACC:" in ln]
+        self.assertEqual(len(cfgs), 1)
+        self.assertIs(cfgs[0]["engines"]["2"]["on"], False)
+        # swift 形状副本同步携带
+        self.assertEqual(cfgs[0]["aircraft"]["engines"], cfgs[0]["engines"])
+
+
 if __name__ == "__main__":
     unittest.main()

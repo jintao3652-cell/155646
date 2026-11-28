@@ -204,9 +204,157 @@ def restart_client(target: str) -> None:
 
 # ---------------------------------------------------------------- 对外入口
 
+def _pe_head_ok(stream) -> bool:
+    """从已打开的文件流里做 PE 检查（zip 成员不能走 `looks_like_pe(path)`）。"""
+    return _pe_probe(stream)[0]
+
+
+def _pe_probe(stream) -> tuple[bool, str]:
+    """返回 (是否 PE, 失败原因)。原因要能直接进错误弹窗，便于用户自查。"""
+    try:
+        head = stream.read(512)
+    except (OSError, ValueError) as exc:
+        return False, f"读取失败：{exc}"
+    if not head:
+        return False, "文件为空（0 字节）"
+    if head[:2] != b"MZ":
+        return False, f"开头不是 MZ（实际前 8 字节：{head[:8].hex()}）"
+    if len(head) < 0x40:
+        return False, "文件过短，缺少 PE 头偏移字段"
+    offset = int.from_bytes(head[0x3C:0x40], "little")
+    if not 0x40 <= offset <= 0x1000:
+        return False, f"PE 头偏移异常（e_lfanew=0x{offset:x}）"
+    if offset + 4 > len(head):
+        # 极少见（偏移接近 4KB），补读一次
+        try:
+            head += stream.read(offset + 4 - len(head))
+        except (OSError, ValueError) as exc:
+            return False, f"读取 PE 头失败：{exc}"
+    if head[offset:offset + 4] != b"PE\0\0":
+        return False, f"缺少 PE\\0\\0 签名（e_lfanew=0x{offset:x}）"
+    return True, ""
+
+
+def _find_zip_member(zf, basename: str) -> str | None:
+    """在包里找目标 exe（按 basename，忽略大小写与目录层级）。"""
+    want = basename.lower()
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        if os.path.basename(info.filename).lower() == want:
+            return info.filename
+    return None
+
+
+def check_package_tree(package: str, target_exe: str, log=log_stub) -> bool:
+    """全量包预检。返回 True = 包里带目标 exe（会整体替换客户端本体）。
+
+    两种合法形态：
+
+    * **整包**：包里含 `XFlySimClient.exe` → 必须是有效 PE（防止拿 HTML
+      404 页冒充 exe，实测真的会发生：16 字节的 `<html>40…`）；
+    * **部分包**：包里没有 exe，只带了 `webui/dist/...` 之类 → 允许（前端
+      热更新），由调用方确认"本机已有可运行的旧 exe"。
+
+    所以在落盘前只做两件事：确认是 zip、确认"如果声称有 exe，那它得真是 PE"。
+    """
+    import zipfile
+
+    if not os.path.isfile(package):
+        raise UpdateError(f"更新包不存在：{package}", "update_bad_package")
+    if os.path.getsize(package) <= 0:
+        raise UpdateError("更新包为空", "update_bad_package")
+    if not zipfile.is_zipfile(package):
+        raise UpdateError("整包更新需要 zip 包（单文件 exe 请走 exe 模式）",
+                          "update_bad_package")
+    try:
+        with zipfile.ZipFile(package) as zf:
+            member = _find_zip_member(zf, os.path.basename(target_exe))
+            if not member:
+                names = [i.filename for i in zf.infolist() if not i.is_dir()][:6]
+                log(f"包内不含 {os.path.basename(target_exe)}：按部分包处理"
+                    f"（只覆盖包内文件；前几项：{', '.join(names) or '空'}）",
+                    "WARN")
+                return False
+            info = zf.getinfo(member)
+            if info.file_size <= 0:
+                raise UpdateError(
+                    f"包内 {member} 是 0 字节（打包/上传不完整，需重新打包上传）",
+                    "update_bad_package")
+            with zf.open(member) as fh:
+                ok, why = _pe_probe(fh)
+            if not ok:
+                raise UpdateError(
+                    f"包内 {member} 不是有效的 Windows 程序：{why}"
+                    f"（{info.file_size} 字节）", "update_bad_package")
+    except zipfile.BadZipFile as exc:
+        raise UpdateError(f"更新包不是有效 zip：{exc}", "update_bad_package") from exc
+    log(f"全量包校验通过：{os.path.basename(package)}"
+        f"（{os.path.getsize(package)} 字节，含客户端 exe）", "INFO")
+    return True
+
+
+def apply_package_tree(job: UpdateJob, log=log_stub,
+                       wait_timeout: float = WAIT_TIMEOUT) -> None:
+    """全量包落盘：等客户端退出 → 预检 → 流式解压覆盖 → 写版本 → 重启。
+
+    落盘规则与 XUpdate 软件中心模式一致：zip 按包内相对路径铺到 `root`，
+    不额外套一层；备份/回滚在 `software_update._commit_files` 里完成。
+    """
+    from . import software_update as S
+
+    root = job.root or os.path.dirname(job.target) or "."
+    log(f"整包更新：{os.path.basename(job.package)} → {root}"
+        f"（版本 {job.version}）", "INFO")
+    if job.md5:
+        actual = file_md5(job.package).lower()
+        if actual != job.md5.lower():
+            raise UpdateError(
+                f"完整包 MD5 不一致（期望 {job.md5}，实际 {actual}）",
+                "update_bad_md5")
+    has_exe = check_package_tree(job.package, job.target, log=log)
+    if not has_exe:
+        # 部分包（例如只带 webui/dist）：必须有一个已在运行的旧 exe 可重启，
+        # 否则装完就没有可执行文件了 —— 在落盘前拒绝，一个字节都不动。
+        if not looks_like_pe(job.target):
+            raise UpdateError(
+                f"包内不含 {os.path.basename(job.target)}，且安装目录没有可用的"
+                "客户端 exe，拒绝对空目录覆盖", "update_bad_package")
+
+    if job.wait_pid:
+        log(f"等待客户端退出 (PID {job.wait_pid})…", "INFO")
+        if not wait_for_process_exit(job.wait_pid, wait_timeout):
+            log("等待超时，仍然尝试替换（文件可能被占用）", "WARN")
+
+    release = S.Release(job.component or "client", job.version, "",
+                        job.link or job.package, job.md5, "")
+    result = S.apply_package_file(release, job.package, root,
+                                  component=job.component or "client",
+                                  link=job.link,
+                                  anchor=os.path.basename(job.target))
+    if not result.ok:
+        raise UpdateError(f"整包落盘失败：{result.error}", "update_failed")
+    log(f"已覆盖 {len(result.replaced)} 个文件", "INFO")
+    write_installed_version(job.version, md5=job.md5, package=job.package)
+
+    if job.restart and os.path.isfile(job.target):
+        log("启动新版本客户端", "INFO")
+        try:
+            restart_client(job.target)
+        except Exception as exc:
+            log(f"自动启动失败：{exc}（更新已完成，请手动打开）", "WARN")
+
+
 def apply_package(job: UpdateJob, log=log_stub,
                   wait_timeout: float = WAIT_TIMEOUT) -> None:
-    """执行一次完整替换；失败抛 :class:`UpdateError` 并已尽力回滚。"""
+    """执行一次完整替换；失败抛 :class:`UpdateError` 并已尽力回滚。
+
+    `mode=package` 走全量包分支（zip → 解压覆盖安装目录），
+    否则沿用文档里的单 exe 流程（PE 校验 → 备份 → 原子替换）。
+    """
+    if (job.mode or "exe").lower() == "package":
+        return apply_package_tree(job, log=log, wait_timeout=wait_timeout)
+
     log(f"更新作业：{os.path.basename(job.package)} → {job.target} "
         f"(版本 {job.version})", "INFO")
     check_package(job.package, job.md5, log=log)

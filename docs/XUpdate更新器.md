@@ -44,14 +44,29 @@ XUpdate.exe --sample-manifest
 | `--sample-manifest` | 打印清单模板后退出 |
 | `--apply-package <JOB.json>` | 客户端自更新专用：按作业文件等客户端退出后替换 exe 并重启（由客户端拉起，不需要手工调用） |
 | `--wait-timeout <秒>` | `--apply-package` 等客户端退出的上限（默认 60） |
-| `--quiet` | 不输出到标准输出（`--apply-package` 日志仍写入文件） |
-| `--software-api <URL>` | 飞行员中心 API 根地址（或 `XFLYSIM_SOFTWARE_API`）；指定即走软件中心模式 |
+| `--quiet` | 不输出到标准输出（`--apply-package` 日志仍写入文件） || `--software-api <URL>` | 飞行员中心 API 根地址（或 `XFLYSIM_SOFTWARE_API`）；指定即走软件中心模式 |
 | `--software-uuid <uuid>` | 软件标识（或 `XFLYSIM_SOFTWARE_UUID`） |
 | `--software-legacy` | 用 `/software/latest` 旧路径代替 `/softwareVersion/latest` |
 | `--software-history` | 只打印版本记录，不检查/更新 |
 
 退出码：`0` = 无需更新/应用成功；`1` = 检查到有更新（仅 `--check`）；
 `2` = 清单/下载/写入错误；`3` = 前置条件不满足（根目录未指定、文件被占用）。
+
+### 自更新作业文件（`--apply-package`）
+
+客户端把"要做什么"写成一个 JSON 交给助手，字段如下（旧版只有前 6 个）：
+
+| 字段 | 说明 |
+|---|---|
+| `package` / `target` / `version` / `md5` / `wait_pid` / `restart` | 安装包绝对路径、要替换/启动的目标 exe、版本号、整包 md5、等待退出的 PID、替换后是否重启 |
+| `mode` | `exe`（默认，包里就是客户端本体）或 `package`（软件中心全量/部分包，zip） |
+| `root` | `package` 模式的落盘根目录（空 = `target` 所在目录） |
+| `component` | 版本写进 `xupdate-installed.json` 的哪个键（默认 `client`） |
+| `link` | 非 zip 单文件时用来取文件名的下载地址 |
+
+`mode=package` 时助手按 `software_update` 的规则落盘：zip 丢根目录、套了一层
+目录会自动剥、逐文件备份+原子替换+失败回滚；且**落盘前**校验"包里若声称有
+`XFlySimClient.exe`，它必须是有效 PE"（实测有把 HTML 404 页存成 exe 的情况）。
 
 ## 3. 清单格式
 
@@ -118,6 +133,14 @@ XUpdate.exe --sample-manifest
 | `GET /softwareVersion/logs/{uuid}` | 历史记录：`records[]` |
 | `GET /software/latest/{uuid}` / `GET /software/logs/{uuid}` | 旧路径别名（`--software-legacy`） |
 
+> **实测（2026-11-27）**：线上 `https://api.xflysim.com/pilot/api/software/latest/{uuid}`
+> 返回 200，而 `/pilot/api/softwareVersion/latest/{uuid}` 是 **404** ——
+> 也就是目前只部署了 `/software/` 一套。所以：
+> * API 根地址应填 `https://api.xflysim.com/pilot/api`（不是 `…/pilot`）；
+> * 代码会自动回退（先 `/softwareVersion/`，404 再试 `/software/`），
+>   `check` 报告里的 `path` 字段告诉你实际命中哪套；
+> * 服务端补上 `/softwareVersion/` 后无需改客户端。
+
 `link` 是绝对 URL 时直接下载；相对路径按 API 根地址解析。下载后**先按
 服务端 md5 校验**，再按文件内容（不看扩展名）决定落盘方式：
 
@@ -126,15 +149,47 @@ XUpdate.exe --sample-manifest
    命名的子目录。
 
 与清单模式共用安全边界：单包 ≤ 2 GB、拒绝绝对路径/盘符/`..` 的 zip
-成员（zip slip）与符号链接逃逸、落盘前备份、失败整体回滚。版本号写入
-`xupdate-installed.json` 的 `client` 字段，下次 `--check` 用 `version`
-比较。
+成员（zip slip）与符号链接逃逸、落盘前备份、失败整体回滚、**成功后清理
+`.xupdate-bak`**。版本号写入 `xupdate-installed.json` 的**组件键**
+（`client` / `mconnect` / `xconnect` / `xshare`），下次 `--check` 用它比较。
+
+### 5.1 组件目录（管理中心已建好的软件）
+
+| 组件 | uuid | 落盘根目录 |
+|---|---|---|
+| `client` | 需在设置里填（或 `XFLYSIM_SOFTWARE_UUID`） | 程序目录 |
+| `mconnect` | `8ce1a9d6-55dd-4b05-8e2d-3bf7eb2f8fed` | `MConnect.exe` 目录（默认程序目录，`--mconnect-dir` / `XFLYSIM_MCONNECT_DIR`） |
+| `xconnect` | `0963c3a9-1c4d-4408-aa5d-6603dc884c81` | X-Plane 根（`--xplane-dir` / `XPLANE_ROOT`），包内路径带 `Resources/plugins/XConnect/...` |
+| `xshare` | `dd2d251f-10af-4a5f-b915-79b059f26b82` | 必须显式给 `--xshare-dir` / `XFLYSIM_XSHARE_DIR` |
+
+`--software-component <组件>` 会自动取 uuid 与根目录；`--software-uuid`
+显式给出时优先。每组件 uuid 也可单独覆盖：
+`XFLYSIM_SOFTWARE_UUID_MCONNECT` / `_XCONNECT` / `_XSHARE` / `_CLIENT`。
 
 ```bat
+:: 组件模式（推荐）：uuid/根目录都由组件名决定
+XUpdate.exe --software-api https://host/api --software-component mconnect --check
+XUpdate.exe --software-api https://host/api --software-component mconnect --apply
+XUpdate.exe --software-api https://host/api --software-component xconnect --apply --xplane-dir "D:\X-Plane 12"
+XUpdate.exe --software-api https://host/api --software-component xshare --apply --xshare-dir "D:\XShare"
+
+:: 手动指定（旧用法，等价于 component=client）
 XUpdate.exe --software-api https://host/api --software-uuid <uuid> --check
 XUpdate.exe --software-api https://host/api --software-uuid <uuid> --apply
 XUpdate.exe --software-api https://host/api --software-uuid <uuid> --software-history --json
 ```
+
+### 5.2 客户端自身的在线更新
+
+客户端（更新屏：当前版本 → 最新版本、更新日志、下载进度）走同一套接口。
+两种配置方式，**优先用软件中心**：
+
+1. 设置 → 在线更新 → 填「更新接口地址」与「客户端软件 UUID」：
+   实际请求 `{地址}/softwareVersion/latest/{uuid}`，保存后立即生效（无需重启）；
+2. 或直接把完整地址写进 `update_service.UPDATE_API_URL` /
+   环境变量 `XFLYSIM_UPDATE_URL`（旧通道，仍然兼容）。
+
+两项都没配置时更新功能静默关闭（前端 `state=disabled`），不会弹错误。
 
 ## 6. 服务端接入（清单模式）
 

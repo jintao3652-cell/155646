@@ -11,6 +11,15 @@ static int g_event_n = 0;
 static CRITICAL_SECTION g_lock;
 static int g_lock_init = 0;
 
+/* 语义分类缓存（性能）。
+ *
+ * inputev_classify 对每个名字要做 20+ 次 strstr；主循环 100Hz 的
+ * aircaps 指纹构建会反复遍历全部 600~1500 个事件 —— 实测这是 MConnect
+ * 最大的 CPU 热点之一。分类是纯函数（同名恒同结果），在插入时算一次
+ * 存下来，查询/计数都只做整数比较。 */
+static InputEventCategory g_cat[INPUTEV_MAX];
+static int g_cat_count[IE_CAT_COUNT];   /* 每类事件数（插入时累加） */
+
 static void ensure_lock(void) {
     if (!g_lock_init) {
         InitializeCriticalSection(&g_lock);
@@ -78,6 +87,9 @@ void inputev_on_enumerate(const void* pkt, DWORD cbData) {
                  "%s", name);
         g_events[g_event_n].hash = it->Hash;
         g_events[g_event_n].type = it->Type;
+        g_cat[g_event_n] = inputev_classify(name);
+        if (g_cat[g_event_n] >= 0 && g_cat[g_event_n] < IE_CAT_COUNT)
+            g_cat_count[g_cat[g_event_n]]++;
         g_event_n++;
         added++;
     }
@@ -239,12 +251,11 @@ const char* inputev_category_name(InputEventCategory cat) {
 }
 
 int inputev_count_category(InputEventCategory cat) {
-    int i, n = 0;
+    int n = 0;
     if (!g_lock_init) return 0;
+    if (cat < 0 || cat >= IE_CAT_COUNT) return 0;
     LOCK_ENTER(&g_lock);
-    for (i = 0; i < g_event_n; i++) {
-        if (inputev_classify(g_events[i].name) == cat) n++;
-    }
+    n = g_cat_count[cat];
     LOCK_LEAVE(&g_lock);
     return n;
 }
@@ -256,8 +267,9 @@ int inputev_get_category(InputEventCategory cat, int idx,
     if (!g_lock_init || idx < 0) return 0;
 
     LOCK_ENTER(&g_lock);
+    /* 用插入时缓存的分类做整数比较（原来是每条现做 20+ 次 strstr） */
     for (i = 0; i < g_event_n; i++) {
-        if (inputev_classify(g_events[i].name) != cat) continue;
+        if (g_cat[i] != cat) continue;
         if (seen++ != idx) continue;
         if (name && cap > 0)
             snprintf(name, (size_t)cap, "%s", g_events[i].name);

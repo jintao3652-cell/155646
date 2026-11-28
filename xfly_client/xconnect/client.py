@@ -374,9 +374,10 @@ class XConnectClient:
 
     def _rx_loop(self, sock: socket.socket) -> None:
         buf = b""
+        scan = 0   # buf 中已扫描过的偏移（避免每行都从头 find/split 复制）
         while not self._stop.is_set():
             try:
-                data = sock.recv(32768)
+                data = sock.recv(65536)
             except socket.timeout:
                 continue
             except OSError:
@@ -384,11 +385,23 @@ class XConnectClient:
             if not data:
                 return
             buf += data
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                line = line.strip()
+            while True:
+                nl = buf.find(b"\n", scan)
+                if nl < 0:
+                    break
+                line = buf[scan:nl].strip()
+                scan = nl + 1
                 if line:
                     self._handle_line(line)
+            if scan:
+                buf = buf[scan:]
+                scan = 0
+            if len(buf) > RX_LINE_LIMIT:
+                # 半行超限：插件/伪造端持续发不含换行的数据时，buf 会无上限
+                # 增长（RX_LINE_LIMIT 之前只是定义了没用）。丢到下一个换行为止。
+                buf = b""
+                scan = 0
+                self._log(f"{self._tag()} 收到超长报文（>{RX_LINE_LIMIT} 字节），已丢弃")
 
     def _handle_line(self, line: str) -> None:
         try:

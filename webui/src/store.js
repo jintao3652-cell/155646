@@ -57,6 +57,8 @@ export const store = reactive({
          callsign: '', airline: '',
          server_host: '', server_port: 6809,
          xconnect_host: '', xconnect_port: 51001, debug: false,
+         // 软件中心在线更新：API 根地址 + 客户端软件 uuid（两者都填才启用）
+         software_api: '', software_uuid: '',
          language: getLocale() },
   overlays: { msg: false, set: false, fp: false },
   newMsg: false,
@@ -72,6 +74,10 @@ export const store = reactive({
     error: '', errorCode: '', silent: false, manual: false,
     dismissed: false,      // 用户点了"稍后"，本次运行不再打扰
   },
+  /* 启动时后端检查的三组件更新结果（client / mconnect / xconnect）。
+   * 每项：{component, latest, installed, update_available, source, note, error}
+   * update_available: true=有新版 / false=已最新 / null=已装版本未知 */
+  components: [],
   _logId: 0,
   _dragging: false,
   _dragX: 0, _dragY: 0,
@@ -333,6 +339,7 @@ function handleEvent(ev) {
     case 'mconnect': setBridgeState('mcState', ev.data); break
     case 'csl': setCslStatus(ev.data); break
     case 'update': applyUpdateState(ev.data); break
+      case 'components': store.components = Array.isArray(ev.data) ? ev.data : []; break
     case 'xplog': addLog('◂ ' + JSON.stringify(ev.data), 'in'); break
     case 'sys': addLog(`[!] ${ev.data}`, 'err'); break
     case 'fsdstate': updateStatus(ev.data); break
@@ -697,26 +704,14 @@ export async function openSettings() {
     debug: !!s.debug_mode,
     msfs_labels: !!s.msfs_toggle_labels,
     traffic_lib: s.msfs_traffic_lib || 'auto',
+    software_api: s.software_api || '',
+    software_uuid: s.software_uuid || '',
     language: normalizeLocale(s.language),
   }
   // 记住打开时的开关状态：保存时对比变化，变化才下发 toggle
   store.msfsLabelsPrev = !!s.msfs_toggle_labels
   store.trafficLibPrev = s.msfs_traffic_lib || 'auto'
   store.overlays.set = true
-}
-
-export async function exportDiagnostics() {
-  if (!store.api) return
-  try {
-    const r = await store.api.export_diagnostics()
-    if (r && r.ok) {
-      message(t('settings.diagnosticsSaved', { path: r.path }))
-    } else {
-      message(t('settings.diagnosticsFailed'), true)
-    }
-  } catch (e) {
-    message(t('settings.diagnosticsFailed'), true)
-  }
 }
 
 export async function saveSettings() {
@@ -749,6 +744,8 @@ export async function saveSettings() {
     debug_mode: store.set.debug,
     msfs_toggle_labels: !!store.set.msfs_labels,
     msfs_traffic_lib: store.set.traffic_lib || 'auto',
+    software_api: (s.software_api || '').trim(),
+    software_uuid: (s.software_uuid || '').trim(),
     language: normalizeLocale(store.set.language),
   }
   store.api.set_debug(d.debug_mode)

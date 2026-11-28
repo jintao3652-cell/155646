@@ -224,6 +224,46 @@ int main(void) {
         make_package(root, "PLACEHOLDER_TEST", "ATCCOM", all, "");
     }
 
+    /* 包 6/7：B38M 双变体 —— 复现线上真实目录：
+     * AIG 的 MAX200 包把 icao_type_designator 也写成 B38M，而它排在
+     * MAX 8 前面；旧匹配只会看"第一条 icao 相同的"，于是把对方上报的
+     * 737 MAX 8 画成 737 MAX 200（机身长度都不对）。 */
+    {
+        char all[2048] = "";
+        strncat(all, fltsim("AIGAIM_Akasa Air Boeing 737 MAX 200",
+                            "AKJ-Akasa Air", "AKJ", ""),
+                sizeof(all) - strlen(all) - 1);
+        make_package(root, "AAA_AIG_MAX200", "B38M", all, "");
+    }
+    {
+        char all[2048] = "";
+        strncat(all, fltsim("AIGAIM_Akasa Air Boeing 737 MAX 8",
+                            "AKJ-Akasa Air", "AKJ", ""),
+                sizeof(all) - strlen(all) - 1);
+        make_package(root, "ZZZ_AIG_MAX8", "B38M", all, "");
+    }
+
+    /* 包 8：B739 —— 只有别家航司漆 + 一套通用（ZZZZ）白机。
+     * 对端航司在本机没有涂装时，必须挑白机，而不是硬挂别家航司。 */
+    {
+        char all[2048] = "";
+        strncat(all, fltsim("AIGAIM_Akasa Air Boeing 737-900",
+                            "AKJ-Akasa Air", "AKJ", ""),
+                sizeof(all) - strlen(all) - 1);
+        strncat(all, fltsim("AIGAIM_Boeing 737-900 Generic",
+                            "ZZZZ", "", ""),
+                sizeof(all) - strlen(all) - 1);
+        make_package(root, "AIG_B739", "B739", all, "");
+    }
+
+    /* 包 9：E190 —— 航司码只出现在涂装名里（AIG/FSLTL 的常见命名），
+     * icao_airline 没填。匹配必须能按"词"命中 NSZ。 */
+    {
+        char all[1024] = "";
+        strncat(all, fltsim("Polar Air E190", "NSZ-Polar Air", "", ""),
+                sizeof(all) - strlen(all) - 1);
+        make_package(root, "TOKEN_E190", "E190", all, "");
+    }
     /* 扫描 */
     g_sc.supports_modular = 0;     /* 先按 2020 测 */
     catalog_start_scan(root);
@@ -298,7 +338,11 @@ int main(void) {
     printf("\n[4c] 精确机型优先于别名（B38M）\n");
     catalog_match("B38M", "CCA", "", &m);
     check(m.found == 1, "命中", NULL);
-    check_str(m.title, "Boeing 737 MAX 8 Asobo", "有精确机型时不用同族替代");
+    /* 目录里已有真实 B38M 条目（AIG MAX 8/MAX 200），重点是不落到
+     * 别名回退（level 4）。具体挑哪条由 [11][12] 的变体规则保证。 */
+    check(strstr(m.title, "AIGAIM") != NULL,
+          "用真实 AI 库机型（不走内置兜底/别名）", m.title);
+    check(strstr(m.title, "737 MAX 8") != NULL, "选中的是 MAX 8 家族", m.title);
 
     /* --- 5. 完全未知机型 → 内置通用表 --- */
     printf("\n[5] 未知机型（XXXX / 空）\n");
@@ -371,6 +415,41 @@ int main(void) {
     check(m.found == 1, "偏好库缺失时回退命中", NULL);
     check_str(m.title, "FSLTL E175 ZZZZ", "回退到 FSLTL 机型");
     catalog_set_lib(CAT_LIB_AUTO);
+
+    /* --- 11. 变体优先：B38M + family=7M8 必须挑 MAX 8，不能挑 MAX 200 --- */
+    printf("\n[11] 变体优先（B38M / 7M8 / 无该航司涂装）\n");
+    catalog_match_ex("B38M", "NSZ", "", "7M8", &m);
+    check(m.found == 1, "命中", NULL);
+    check_str(m.title, "AIGAIM_Akasa Air Boeing 737 MAX 8", "挑中 MAX 8 而非 MAX 200");
+    check(m.airline_missing == 1, "标记 airline_missing（本机没有 NSZ 涂装）", NULL);
+    check(m.score > 0, "score 有值", NULL);
+
+    /* --- 12. 变体优先：换成 family=MAX 200 时应挑 MAX 200 --- */
+    printf("\n[12] 变体优先（B38M / MAX 200）\n");
+    catalog_match_ex("B38M", "NSZ", "", "MAX 200", &m);
+    check(m.found == 1, "命中", NULL);
+    check_str(m.title, "AIGAIM_Akasa Air Boeing 737 MAX 200", "family 指定 MAX 200 时挑 MAX 200");
+
+    /* --- 13. 未知航司 + 有白机 → 白机，不串别家航司 --- */
+    printf("\n[13] 未知航司降级到白机（B739 / NSZ）\n");
+    catalog_match_ex("B739", "NSZ", "", "", &m);
+    check(m.found == 1, "命中", NULL);
+    check_str(m.title, "AIGAIM_Boeing 737-900 Generic", "挑同型通用涂装");
+    check(m.airline_missing == 1, "标记 airline_missing", NULL);
+
+    /* --- 14. 航司码只出现在涂装名里也能命中 --- */
+    printf("\n[14] 涂装名里的航司码（E190 / NSZ）\n");
+    catalog_match_ex("E190", "NSZ", "", "", &m);
+    check(m.found == 1, "命中", NULL);
+    check_str(m.title, "Polar Air E190", "按词命中涂装名里的 NSZ");
+    check(m.level == 2, "级别 = AIRLINE(2)", NULL);
+    check(m.airline_missing == 0, "不算缺航司涂装", NULL);
+
+    /* --- 15. 近似码不能误命中（NSY ≠ NSZ） --- */
+    printf("\n[15] 近似航司码不误命中（E190 / NSY）\n");
+    catalog_match_ex("E190", "NSY", "", "", &m);
+    check(m.found == 1, "仍有可创建条目（最后兜底）", NULL);
+    check(m.airline_missing == 1, "如实标记缺航司涂装", NULL);
 
     /* 汇总 */
     printf("\n== 结果: %d 通过, %d 失败 ==\n", g_pass, g_fail);

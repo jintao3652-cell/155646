@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -181,6 +182,31 @@ def parse_update_info(payload: Any) -> UpdateInfo:
 def configured_api_url() -> str:
     """生效的更新接口地址（环境变量优先，便于本地联调）。"""
     return str(os.environ.get(UPDATE_URL_ENV) or UPDATE_API_URL or "").strip()
+
+
+def resolve_api_url(api_url: str = "", software_api: str = "",
+                    software_uuid: str = "", legacy: bool = False) -> str:
+    """把"完整 URL / 软件中心 base+uuid"统一成一个可 GET 的 latest 地址。
+
+    三种配置方式（优先级从高到低）：
+
+    1. `api_url`（或 `XFLYSIM_UPDATE_URL` / 内置默认）：完整地址，原样使用；
+    2. 软件中心：`software_api` + `software_uuid`
+       → `{base}/softwareVersion/latest/{uuid}`（与管理中心"版本管理"一致）；
+    3. 都没有 → 空串，调用方按"未配置"静默关闭（前端 state=disabled）。
+    """
+    url = (api_url or "").strip()
+    if url:
+        return url
+    url = configured_api_url()
+    if url:
+        return url
+    base = (software_api or os.environ.get("XFLYSIM_SOFTWARE_API", "")).strip()
+    uuid = (software_uuid or os.environ.get("XFLYSIM_SOFTWARE_UUID", "")).strip()
+    if base and uuid:
+        from . import software_update as _su
+        return _su.latest_endpoint(base.rstrip("/"), uuid, legacy=legacy)
+    return ""
 
 
 def fetch_update_info(url: str, timeout: float = _CONNECT_TIMEOUT) -> UpdateInfo:
@@ -455,7 +481,15 @@ class Downloader:
 
 @dataclass
 class UpdateJob:
-    """交给独立更新助手执行的一次替换任务。"""
+    """交给独立更新助手执行的一次替换任务。
+
+    `mode` 有两种：
+
+    * `exe`     —— 包里就是客户端本体（单文件 exe），助手校验 PE 后替换；
+    * `package` —— 软件中心的全量包（zip 或单文件），助手按
+      `software_update` 的落盘规则展开到 `root`，再重启 `target`。
+      自更新走这条时客户端已退出，不存在"文件被自己占用"的问题。
+    """
 
     package: str
     target: str
@@ -464,6 +498,10 @@ class UpdateJob:
     wait_pid: int = 0
     restart: bool = True
     created_at: str = ""
+    mode: str = "exe"
+    root: str = ""              # package 模式：落盘根目录（空=target 所在目录）
+    component: str = "client"   # package 模式：版本键
+    link: str = ""              # package 模式：非 zip 包取文件名的来源
 
     def as_dict(self) -> dict:
         return {
@@ -476,6 +514,10 @@ class UpdateJob:
             "wait_pid": int(self.wait_pid or 0),
             "restart": bool(self.restart),
             "created_at": self.created_at or time.strftime("%Y-%m-%d %H:%M:%S"),
+            "mode": self.mode,
+            "root": self.root,
+            "component": self.component,
+            "link": self.link,
         }
 
 
@@ -507,12 +549,22 @@ def read_job(path: str) -> UpdateJob:
         raise UpdateError("更新作业缺少 package/target/version", "update_bad_job")
     if not os.path.isabs(package) or not os.path.isabs(target):
         raise UpdateError("更新作业路径必须是绝对路径", "update_bad_job")
+    mode = str(data.get("mode") or "exe").lower()
+    if mode not in ("exe", "package"):
+        raise UpdateError(f"更新作业 mode 不支持：{mode}", "update_bad_job")
+    root = str(data.get("root") or "")
+    if root and not os.path.isabs(root):
+        raise UpdateError("更新作业 root 必须是绝对路径", "update_bad_job")
     return UpdateJob(
         package=package, target=target, version=version,
         md5=str(data.get("md5") or "").lower(),
         wait_pid=int(data.get("wait_pid") or 0),
         restart=bool(data.get("restart", True)),
         created_at=str(data.get("created_at") or ""),
+        mode=mode,
+        root=root,
+        component=str(data.get("component") or "client"),
+        link=str(data.get("link") or ""),
     )
 
 
@@ -667,13 +719,19 @@ class UpdateManager:
     def __init__(self, *, base_dir: str | None = None,
                  api_url: str | None = None,
                  current: str | None = None,
+                 software_api: str = "",
+                 software_uuid: str = "",
+                 software_legacy: bool = False,
                  on_event: Callable[[dict], None] | None = None,
                  log: Callable[[str, str], None] | None = None,
                  fetch: Callable[[str], UpdateInfo] | None = None,
                  launcher: Callable[[UpdateJob, str], str] | None = None) -> None:
         self.base_dir = os.path.abspath(base_dir or app_base_dir())
+        # api_url 显式给出（含空串）时以它为准 —— 单元测试靠这个关掉网络；
+        # 未给出时才去读配置/环境变量/软件中心 base+uuid。
         self._api_url = (api_url if api_url is not None
-                         else configured_api_url())
+                         else resolve_api_url("", software_api, software_uuid,
+                                              software_legacy))
         self.current = str(current or CLIENT_VERSION)
         self._on_event = on_event
         self._log = log
@@ -782,9 +840,20 @@ class UpdateManager:
             self._path = path
             self._logf(f"[update] 已下载并校验 {os.path.basename(path)}", "INFO")
 
-            job = UpdateJob(package=path, target=target,
-                            version=info.version, md5=info.md5,
-                            wait_pid=os.getpid(), restart=True)
+            # 软件中心发的是**全量包**（zip），里面既有 exe 也有 webui/dist 等；
+            # 按内容判断，文件名/后缀不可靠（下载接口常不带扩展名）。
+            is_archive = zipfile.is_zipfile(path)
+            job = UpdateJob(
+                package=path, target=target,
+                version=info.version, md5=info.md5,
+                wait_pid=os.getpid(), restart=True,
+                mode="package" if is_archive else "exe",
+                root=os.path.dirname(target) if is_archive else "",
+                component="client",
+                link=info.link)
+            if is_archive:
+                self._logf("[update] 检测到全量包（zip）：由助手解压覆盖安装目录",
+                           "INFO")
             self._launcher(job, self.base_dir)
             self._logf("[update] 已拉起更新助手，客户端即将退出", "INFO")
             self._set_state("restarting", percent=100, latest=info.version)

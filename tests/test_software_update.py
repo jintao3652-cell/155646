@@ -54,6 +54,36 @@ class TestReleaseParsing(unittest.TestCase):
         with self.assertRaises(S.SoftwareUpdateError):
             S.parse_release(data)
 
+    def test_parse_release_unwraps_server_envelope(self):
+        """线上真实形状：{"code":20000,"message":"操作成功","data":{…}}。
+
+        契约文档是裸对象，实测接口套了壳；两种都必须能解析，否则表现为
+        "latest response has no version"（客户端明明联网成功却报检查失败）。
+        """
+        rel = S.parse_release({
+            "code": 20000, "message": "操作成功",
+            "data": {"uuid": "u", "softwareName": "MConnect",
+                     "version": "1.0.0", "logs": "首次上传",
+                     "link": "https://host/f/a.zip", "md5": "b" * 32,
+                     "createdTime": "2026-11-27T15:28:30"},
+        })
+        self.assertEqual(rel.version, "1.0.0")
+        self.assertEqual(rel.md5_hex, "b" * 32)
+
+    def test_business_error_code_raises_clear_error(self):
+        with self.assertRaises(S.SoftwareUpdateError) as ctx:
+            S.parse_release({"code": 51000, "message": "软件不存在", "data": None})
+        self.assertIn("软件不存在", str(ctx.exception))
+
+    def test_parse_logs_unwraps_server_envelope(self):
+        records = S.parse_logs({
+            "code": 20000, "message": "操作成功",
+            "data": {"softwareName": "MConnect", "records": [
+                {"logs": "首次上传", "version": "0.0.0.dev",
+                 "createdTime": "2026-11-27T15:28:30"}]},
+        })
+        self.assertEqual(records[0]["version"], "0.0.0.dev")
+
     def test_parse_logs(self):
         records = S.parse_logs({"softwareName": "XFlySim Client", "records": [
             {"version": "1.0.1", "logs": "修复", "createdTime": "2026-11-27"},
@@ -219,8 +249,21 @@ class TestApply(unittest.TestCase):
             self.assertFalse(result.zipped)
             with open(target, "rb") as f:
                 self.assertEqual(f.read(), data)
-            self.assertTrue(os.path.exists(target + ".xupdate-bak"))
+            # 成功后备份必须清掉（否则每次更新都在安装目录堆一份旧 exe）
+            self.assertFalse(os.path.exists(target + ".xupdate-bak"))
             self.assertEqual(U.installed_versions(tmp)["client"], "1.0.1")
+
+    def test_component_writes_its_own_version_key(self):
+        """同一条流水线更新 MC/XC 时不能把版本号记到 client 名下。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"mconnect"
+            result = S.apply_package(
+                _release(data, link="https://example.test/MConnect.exe"),
+                data, tmp, component="mconnect")
+            self.assertTrue(result.ok)
+            versions = U.installed_versions(tmp)
+            self.assertEqual(versions.get("mconnect"), "1.0.1")
+            self.assertNotIn("client", versions)
 
     def test_zip_lands_in_root_without_extra_folder(self):
         with tempfile.TemporaryDirectory() as tmp:

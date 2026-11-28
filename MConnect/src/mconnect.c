@@ -77,22 +77,83 @@ double xc_now_sec(void) {
 
 const char* xc_exe_dir(void) { return g_exe_dir; }
 
+/* ---------------- 日志（性能） ----------------
+ *
+ * 旧实现每条日志都 fopen+fprintf+fclose：一次写 = 3 次系统调用起步，
+ * 异常风暴时每秒数百条 × 3 就是可观的 CPU/磁盘开销（实测 82151 行日志
+ * 里 92.7% 是 EXCEPTION）。改为常开句柄 + 行级 fflush（崩溃不丢现场）；
+ * 主线程 / 网络线程 / 目录扫描线程都会写日志，用临界区串行化。
+ * 超过 8MB 轮转为 .1/.2/.3（检查节流 5s 一次，不再每条都 stat）。 */
+static CRITICAL_SECTION g_lock_log;
+static int g_lock_log_init = 0;
+static FILE* g_log_fp = NULL;
+
+static void maybe_rotate_log(void) {   /* 持锁调用 */
+    static double last_check = 0.0;
+    char a[MAX_PATH], b[MAX_PATH];
+    double now = xc_now_sec();
+    long sz;
+    int i;
+
+    if (!g_log_fp) return;
+    if (now - last_check < 5.0) return;
+    last_check = now;
+    if (fseek(g_log_fp, 0, SEEK_END) != 0) return;
+    sz = ftell(g_log_fp);
+    if (sz < 8L * 1024L * 1024L) return;
+
+    fclose(g_log_fp);
+    g_log_fp = NULL;
+    snprintf(a, sizeof(a), "%s.3", g_log_path);
+    remove(a);
+    for (i = 2; i >= 1; i--) {
+        snprintf(a, sizeof(a), "%s.%d", g_log_path, i);
+        snprintf(b, sizeof(b), "%s.%d", g_log_path, i + 1);
+        remove(b);
+        rename(a, b);
+    }
+    snprintf(b, sizeof(b), "%s.1", g_log_path);
+    remove(b);
+    rename(g_log_path, b);
+    g_log_fp = fopen(g_log_path, "a");
+}
+
 static void log_write(const char* fmt, va_list ap) {
-    FILE* f;
     char ts[48];
     time_t t;
     struct tm tmv;
 
     if (!g_log_path[0]) return;
-    f = fopen(g_log_path, "a");
-    if (!f) return;
-    t = time(NULL);
-    localtime_s(&tmv, &t);
-    strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
-    fprintf(f, "%s ", ts);
-    vfprintf(f, fmt, ap);
-    fputc('\n', f);
-    fclose(f);
+    if (!g_lock_log_init) {
+        InitializeCriticalSection(&g_lock_log);
+        g_lock_log_init = 1;
+    }
+    EnterCriticalSection(&g_lock_log);
+    if (!g_log_fp) g_log_fp = fopen(g_log_path, "a");
+    maybe_rotate_log();
+    if (g_log_fp) {
+        t = time(NULL);
+        localtime_s(&tmv, &t);
+        strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
+        fprintf(g_log_fp, "%s ", ts);
+        vfprintf(g_log_fp, fmt, ap);
+        fputc('\n', g_log_fp);
+        fflush(g_log_fp);
+    }
+    LeaveCriticalSection(&g_lock_log);
+}
+
+/* 退出时落盘并关闭日志句柄（main 末尾调用）。 */
+static void log_shutdown(void) {
+    if (g_lock_log_init) {
+        EnterCriticalSection(&g_lock_log);
+        if (g_log_fp) {
+            fflush(g_log_fp);
+            fclose(g_log_fp);
+            g_log_fp = NULL;
+        }
+        LeaveCriticalSection(&g_lock_log);
+    }
 }
 
 void xc_logf(const char* fmt, ...) {
@@ -254,6 +315,29 @@ static void handle_player_list(const Json* root) {
         }
         if (!p) continue;
 
+        /* 身份（机型/航司/尾号）变化 → 立刻允许重建。
+         *
+         * 场景：玩家刚上线时 roster 里 aircraft 为空（客户端还在用 PIR/FP
+         * 补机型），MConnect 先按"无机型"失败退避；几秒后客户端补齐机型，
+         * 若不重置 retry_at，就要等退避到期才建 —— 用户看到的是
+         * "上线一分多钟才出现隔壁机组"。新信息到了就该马上重试。 */
+        {
+            char new_icao[16] = "", new_air[8] = "", new_reg[16] = "";
+            jstr(el, "aircraft", new_icao, sizeof(new_icao));
+            jstr(el, "airline", new_air, sizeof(new_air));
+            jstr(el, "registration", new_reg, sizeof(new_reg));
+            if (_stricmp(new_icao, p->icao) != 0 ||
+                _stricmp(new_air, p->airline) != 0 ||
+                _stricmp(new_reg, p->reg) != 0) {
+                p->catalog_miss_count = 0;
+                p->create_attempts = 0;
+                if (p->state == AI_STATE_FAILED) {
+                    p->retry_at = 0.0;      /* 立即重试 */
+                    p->state = AI_STATE_IDLE;
+                }
+            }
+        }
+
         jstr(el, "aircraft", p->icao, sizeof(p->icao));
         jstr(el, "airline", p->airline, sizeof(p->airline));
         jstr(el, "registration", p->reg, sizeof(p->reg));
@@ -285,12 +369,19 @@ static void handle_player_list(const Json* root) {
             else snprintf(p->icao, sizeof(p->icao), "%s", clean);
         }
 
+        p->roster_mark = 1;          /* 本轮名单里出现过 */
+        p->roster_miss = 0;
         p->last_seen = now;
         push_fix(p, lat, lon, alt_ft * 0.3048, hdg, pitch, bank, gs,
                  agl_ft * 0.3048, on_ground, now);
         updated++;
     }
     LOCK_LEAVE(g_players_lock);
+
+    /* 名单是权威的：本轮没出现的玩家记一次缺席，连续 3 帧即清理。
+     * 客户端自己也有 30s 超时，两级叠加会让"对端断线后本机还画着他"
+     * 持续到 60s；这里把插件侧从 30s 墙钟换成 3 帧名单（≈3s）。 */
+    players_roster_frame_end();
 
     if (updated && g_verbose_flag)
         xc_logf("net: players updated n=%d", updated);
@@ -371,38 +462,20 @@ static void handle_client_line(const char* line) {
 static void serve_http_snapshot(net_sock_t sock) {
     static char body[96 * 1024];    /* 256 玩家 × ~170B，留余量 */
     static char head[512];
-    int off = 0, i, n = 0;
+    int off;
+    int n = 0;
 
     if (net_skip_http_head(sock) != 0) {
         net_close(sock);
         return;
     }
 
-    off += snprintf(body, sizeof(body),
-                    "{\"type\":\"roster_snapshot\",\"labels_on\":%d,"
-                    "\"sim\":\"msfs\",\"players\":[",
-                    control_labels_overlay_on());
-
-    LOCK_ENTER(g_players_lock);
-    for (i = 0; i < PLAYER_MAX && off < (int)sizeof(body) - 256; i++) {
-        Player* p = &g_players[i];
-        const PositionFix* f;
-        if (!p->active || !p->have_first_fix || !p->callsign[0]) continue;
-        f = fix_at(p, p->fix_count - 1);
-        if (off > 40)   /* 非首个元素：补逗号 */
-            off += snprintf(body + off, sizeof(body) - off, ",");
-        off += snprintf(body + off, sizeof(body) - off,
-                        "{\"callsign\":\"%.23s\",\"icao\":\"%.7s\","
-                        "\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.1f,"
-                        "\"heading\":%.1f,\"gs\":%.1f}",
-                        p->callsign, p->icao,
-                        p->cur_lat, p->cur_lon, p->cur_alt,
-                        p->cur_heading, f ? f->gs : 0.0);
-        n++;
-    }
-    LOCK_LEAVE(g_players_lock);
-
-    off += snprintf(body + off, sizeof(body) - off, "],\"count\":%d}", n);
+    /* JSON 构建在 players.c（players_roster_snapshot_json），持玩家表锁、
+     * 逗号分隔按"已写入元素数"判断——曾因 `off > 40` 阈值（头部实际 64
+     * 字节）把首元素也前置逗号，快照 JSON 非法，overlay 标签永不显示。 */
+    off = players_roster_snapshot_json(body, (int)sizeof(body),
+                                       control_labels_overlay_on(), &n);
+    if (off < 0) off = 0;
 
     {
         int hlen = snprintf(head, sizeof(head),
@@ -458,12 +531,19 @@ static THREAD_RET net_thread(THREAD_ARG arg) {
             "\"sim\":\"msfs\",\"capabilities\":[\"csl\",\"parts\","
             "\"controls\",\"wasm\",\"diagnostics\"]}");
 
-        for (;;) {
+        {
+            /* 按块缓冲的行读取：recv 一次拿满缓冲再逐行消费。
+             * 旧实现逐字节 recv —— 一份 256 玩家名单（~40KB JSON）是
+             * 4 万次系统调用，客户端 1s 推一次就是纯浪费。 */
+            static net_line_reader rx;
             static char line[256 * 1024];   /* 数百玩家的单行 JSON */
-            int n = net_read_line(sock, line, sizeof(line));
-            if (n == -2) continue;
-            if (n <= 0) break;
-            handle_client_line(line);
+            net_reader_reset(&rx);
+            for (;;) {
+                int n = net_read_line_buf(&rx, sock, line, (int)sizeof(line));
+                if (n == -2) continue;
+                if (n <= 0) break;
+                handle_client_line(line);
+            }
         }
 
         LOCK_ENTER(g_sock_lock);
@@ -550,6 +630,67 @@ static void refresh_status(void) {
 
 /* ---------------- SimConnect 派发回调 ---------------- */
 
+/* 异常日志限流（性能）：对象被模拟器回收后 50Hz 写全部逐次异步报
+ * UNRECOGNIZED_ID，每秒可达数百条。逐条写日志既是磁盘 I/O 热点，也会
+ * 把其他诊断行淹没（实测一份 82151 行日志里 92.7% 是 EXCEPTION）。
+ * 每个 1s 窗口最多逐条记 3 条，其余聚合计数，由 10s 心跳补一条汇总。
+ * players_on_sc_exception 的风暴检测不受影响（时间戳照常入环形缓冲）。 */
+#define EXC_LOG_MAX_PER_SEC 3
+
+static double s_exc_win_start = 0.0;
+static int    s_exc_win_logged = 0;
+static unsigned s_exc_suppressed = 0;
+
+static const char* exc_name(unsigned long code) {
+    static const char* kExcNames[] = {
+        "NONE", "ERROR", "SIZE_MISMATCH", "UNRECOGNIZED_ID", "UNOPENED",
+        "VERSION_MISMATCH", "TOO_MANY_GROUPS", "NAME_UNRECOGNIZED",
+        "INDEX_OUT_OF_BOUNDS", "STRING_MISMATCH", "GROUP_NEVER_DEFINED",
+        "GROUP_NOT_CREATABLE", "SYSTEM_NEVER_DEFINED", "SYSTEM_NOT_SUBSCRIBED",
+        "SYSTEM_ALREADY_SUBSCRIBED", "DATA_AREA_INVALID",
+        "DATA_AREA_NOT_AVAILABLE", "DUPLICATE_ID", "DUPLICATE_REQUEST",
+        "INTERNAL_ERROR", "OBJECT_TYPE_MISMATCH",
+        "OPERATION_INVALID_FOR_OBJECT_TYPE", "TOO_MANY_REQUESTS",
+        "EXTERNAL_EVENT_CREATION_FAILED", "EXTERNAL_EVENT_SIGNAL_FAILED",
+        "ALREADY_SUBSCRIBED", "ALREADY_CREATED", "UNKNOWN_EVENT_ID",
+        "UNKNOWN_CLIENT_EVENT_ID", "CLIENT_DATA_NOT_FOUND",
+        "CLIENT_DATA_DUPLICATE_DEFINE_ID", "CLIENT_DATA_INVALID_SIZE",
+        "CLIENT_DATA_INVALID_ACCESS"
+    };
+    if (code < sizeof(kExcNames) / sizeof(kExcNames[0]))
+        return kExcNames[code];
+    return NULL;
+}
+
+static void exc_log_pump(void) {   /* 10s 心跳调用：补汇总行 */
+    if (s_exc_suppressed) {
+        xc_logf("sc: 过去窗口内另有 %lu 条 EXCEPTION 未逐条记录（限流）",
+                (unsigned long)s_exc_suppressed);
+        s_exc_suppressed = 0;
+    }
+}
+
+static void mconnect_log_exception(unsigned long code, unsigned long sendID,
+                                   unsigned long index) {
+    double now = xc_now_sec();
+    if (now - s_exc_win_start >= 1.0) {
+        s_exc_win_start = now;
+        s_exc_win_logged = 0;
+    }
+    if (s_exc_win_logged < EXC_LOG_MAX_PER_SEC) {
+        const char* nm = exc_name(code);
+        s_exc_win_logged++;
+        if (nm)
+            xc_logf("sc: EXCEPTION 0x%02lx(%s) sendID=%lu index=%lu",
+                    code, nm, sendID, index);
+        else
+            xc_logf("sc: EXCEPTION 0x%02lx sendID=%lu index=%lu",
+                    code, sendID, index);
+    } else {
+        s_exc_suppressed++;
+    }
+}
+
 static void CALLBACK dispatch_proc(SC_RECV* pData, DWORD cbData, void* ctx) {
     (void)cbData;
     (void)ctx;
@@ -560,9 +701,17 @@ static void CALLBACK dispatch_proc(SC_RECV* pData, DWORD cbData, void* ctx) {
         sc_on_open_info((const SC_RECV_OPEN*)pData);
         break;
 
-    case SC_RECV_ID_SIMOBJECT_DATA:
+    case SC_RECV_ID_SIMOBJECT_DATA: {
+        const SC_RECV_SIMOBJECT_DATA* d = (const SC_RECV_SIMOBJECT_DATA*)pData;
+        /* AI 对象存活探针：RequestID 落在 AI_PROBE_REQ_BASE 段。
+         * 有回包 = 对象还活着（写入失败/OOM/被回收都能据此区分）。 */
+        if (d && d->dwRequestID >= AI_PROBE_REQ_BASE) {
+            players_on_probe_reply(d->dwRequestID, &d->dwData, cbData);
+            break;
+        }
         datadefs_on_simobject_data(pData, cbData);
         break;
+    }
 
     case SC_RECV_ID_ASSIGNED_OBJECT_ID: {
         const SC_RECV_ASSIGNED_OBJECT_ID* a =
@@ -581,31 +730,11 @@ static void CALLBACK dispatch_proc(SC_RECV* pData, DWORD cbData, void* ctx) {
          * 异步报此异常（同步 hr S_OK），players 里按速率判定并重建。 */
         players_on_sc_exception(e->dwException);
         /* 常见有意义的几个：SIZE_MISMATCH(2) / UNRECOGNIZED_ID(3) /
-         * CREATE_OBJECT_FAILED(0x16) / NAME_UNRECOGNIZED(7) */
-        static const char* kExcNames[] = {
-            "NONE", "ERROR", "SIZE_MISMATCH", "UNRECOGNIZED_ID", "UNOPENED",
-            "VERSION_MISMATCH", "TOO_MANY_GROUPS", "NAME_UNRECOGNIZED",
-            "INDEX_OUT_OF_BOUNDS", "STRING_MISMATCH", "GROUP_NEVER_DEFINED",
-            "GROUP_NOT_CREATABLE", "SYSTEM_NEVER_DEFINED", "SYSTEM_NOT_SUBSCRIBED",
-            "SYSTEM_ALREADY_SUBSCRIBED", "DATA_AREA_INVALID",
-            "DATA_AREA_NOT_AVAILABLE", "DUPLICATE_ID", "DUPLICATE_REQUEST",
-            "INTERNAL_ERROR", "OBJECT_TYPE_MISMATCH",
-            "OPERATION_INVALID_FOR_OBJECT_TYPE", "TOO_MANY_REQUESTS",
-            "EXTERNAL_EVENT_CREATION_FAILED", "EXTERNAL_EVENT_SIGNAL_FAILED",
-            "ALREADY_SUBSCRIBED", "ALREADY_CREATED", "UNKNOWN_EVENT_ID",
-            "UNKNOWN_CLIENT_EVENT_ID", "CLIENT_DATA_NOT_FOUND",
-            "CLIENT_DATA_DUPLICATE_DEFINE_ID", "CLIENT_DATA_INVALID_SIZE",
-            "CLIENT_DATA_INVALID_ACCESS"
-        };
-        if (e->dwException < sizeof(kExcNames) / sizeof(kExcNames[0]))
-            xc_logf("sc: EXCEPTION 0x%02lx(%s) sendID=%lu index=%lu",
-                    (unsigned long)e->dwException,
-                    kExcNames[e->dwException],
-                    (unsigned long)e->dwSendID, (unsigned long)e->dwIndex);
-        else
-            xc_logf("sc: EXCEPTION 0x%02lx sendID=%lu index=%lu",
-                    (unsigned long)e->dwException,
-                    (unsigned long)e->dwSendID, (unsigned long)e->dwIndex);
+         * CREATE_OBJECT_FAILED(0x16) / NAME_UNRECOGNIZED(7)。
+         * 逐条日志限流见 mconnect_log_exception。 */
+        mconnect_log_exception((unsigned long)e->dwException,
+                               (unsigned long)e->dwSendID,
+                               (unsigned long)e->dwIndex);
         break;
     }
 
@@ -716,6 +845,7 @@ static void reconnect_simconnect(void) {
     datadefs_register_aux();
     datadefs_register_ini_lights();
     datadefs_register_ai_atcid();
+    players_channels_reset();   /* 新 handle：灯/引擎通道要重新注册 */
     control_init();
     if (g_sc.EnumerateSimObjectsAndLiveries && g_sc.supports_modular)
         g_sc.EnumerateSimObjectsAndLiveries(
@@ -832,16 +962,24 @@ static void sim_loop(void) {
             g_sc.RequestSystemState(g_sc_handle, REQ_SYSSTATE, "Sim");
         }
 
-        /* 6) 心跳日志（10s），便于确认线程活着 */
+        /* 6) 心跳日志（10s），便于确认线程活着；顺带补异常日志限流的汇总行 */
         if (now - g_last_loop_log >= 10.0) {
             int ac = 0, pd = 0;
             g_last_loop_log = now;
             players_stats(&ac, &pd, NULL, NULL, 0);
             xc_logf("loop alive: ai_active=%d pending=%d client=%d catalog=%d",
                     ac, pd, has_client, catalog_count());
+            exc_log_pump();
         }
 
-        Sleep(10);   /* 100Hz 上限；实际由 SimConnect 数据到达节奏决定 */
+        /* 空闲降频：无客户端且无 AI 时主循环没有实时职责（断线检测看的是
+         * 数据新鲜度，25ms 的派发节奏足够），把唤醒频率从 100Hz 降到 40Hz。
+         * 有客户端（要 5Hz 发 flight_data、20Hz 驱动 AI）时保持 10ms。 */
+        {
+            int ac = 0, pd = 0;
+            players_stats(&ac, &pd, NULL, NULL, 0);
+            Sleep((has_client || ac || pd) ? 10 : 25);
+        }
     }
 }
 
@@ -1258,6 +1396,7 @@ int main(int argc, char** argv) {
     DeleteCriticalSection(&g_lock_players);
     DeleteCriticalSection(&g_lock_sock);
     xc_logf("==== MConnect end ====");
+    log_shutdown();
     return 0;
 }
 

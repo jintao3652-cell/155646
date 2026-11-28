@@ -75,6 +75,11 @@ class AppConfig:
     # 仅影响 MConnect 的 AI 涂装匹配；X-Plane 侧固定使用 X-CSL 模型库，
     # 不提供该项选择。切换后 MConnect 运行时立即生效（下一帧重建 AI 模型）。
     msfs_traffic_lib: str = "auto"
+    # 软件中心（飞行员中心）在线更新：API 根地址 + 客户端软件 uuid。
+    # 两者都填才会启用"软件中心模式"（`{api}/softwareVersion/latest/{uuid}`）；
+    # 留空则沿用 update_service.UPDATE_API_URL 整包地址，未配置即静默关闭。
+    software_api: str = ""
+    software_uuid: str = ""
 
     @classmethod
     def from_dict(cls, d: dict) -> "AppConfig":

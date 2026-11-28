@@ -1,6 +1,11 @@
 /* 轻量 JSON 助手：递归下降解析器 + 查询 API。
  * 仅实现 XConnect 所需子集（对象/数组/字符串/数字/布尔/null）。
  * 解析失败返回 NULL；所有字符串 UTF-8。
+ *
+ * 内存策略：json_parse 用块分配器（arena）——节点与字符串从 64KB 大块
+ * 里顺序分配，一份 256 玩家名单从 ~2.5 万次 malloc/free 降到 O(块数)。
+ * 根节点的 arena 字段指向块链表；json_free 据此整树一次释放。
+ * 非 arena 节点（手工构造的树）仍按旧的递归方式逐节点释放。
  */
 #ifndef XCONNECT_JSON_H
 #define XCONNECT_JSON_H
@@ -22,6 +27,7 @@ typedef struct Json {
     int bval;
     char* sval;
     struct Json* child;  /* 对象：首个成员；数组：首个元素 */
+    void* arena;         /* 仅根节点使用：指向块链表（json_free 识别用） */
 } Json;
 
 /* 解析一段 JSON 文本（text 可含尾随空白）。失败返回 NULL。 */

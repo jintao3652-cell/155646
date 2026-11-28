@@ -78,6 +78,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--software-uuid",
                    default=os.environ.get("XFLYSIM_SOFTWARE_UUID", ""),
                    help="软件标识 uuid（也可用 XFLYSIM_SOFTWARE_UUID）")
+    p.add_argument("--software-component", default="",
+                   choices=["", "client", "mconnect", "xconnect", "xshare"],
+                   help="按组件名取 uuid 与落盘根目录（内置管理中心目录："
+                        "mconnect/xconnect/xshare，client 需配 uuid）；"
+                        "--software-uuid 显式给出时优先")
+    p.add_argument("--xshare-dir",
+                   default=os.environ.get("XFLYSIM_XSHARE_DIR", ""),
+                   help="XShare 落盘根目录（也可用 XFLYSIM_XSHARE_DIR）")
     p.add_argument("--software-legacy", action="store_true",
                    help="用 /software/latest 旧路径代替 /softwareVersion/latest")
     p.add_argument("--software-history", action="store_true",
@@ -95,19 +103,27 @@ def _plan_report(plans: list[UpdatePlan]) -> dict:
     }
 
 
-def _software_flow(args, base: str, log, api: str, uuid: str) -> int:
-    """软件中心模式：读 latest -> 下载发布包 -> 按 zip/非 zip 规则落根目录。"""
+def _software_flow(args, base: str, log, api: str, uuid: str,
+                   component: str = "client", root: str | None = None) -> int:
+    """软件中心模式：读 latest -> 下载发布包 -> 按 zip/非 zip 规则落根目录。
+
+    `component` 决定版本写进 `xupdate-installed.json` 的哪个键；
+    `root` 是该组件的落盘根目录（默认客户端程序目录）。
+    """
     if not uuid:
         raise PreconditionError(
-            "软件中心模式需要 --software-uuid（或 XFLYSIM_SOFTWARE_UUID）")
+            "软件中心模式需要 uuid：--software-uuid / --software-component，"
+            "或环境变量 XFLYSIM_SOFTWARE_UUID / XFLYSIM_SOFTWARE_UUID_<组件>")
     api = api.strip().rstrip("/")
     legacy = args.software_legacy
+    root = os.path.abspath(root or base)
 
     if args.software_history:
         records = S.fetch_logs(api, uuid, default_fetch, args.timeout,
                                legacy=legacy)
         if args.json:
-            print(json.dumps({"mode": "history", "records": records},
+            print(json.dumps({"mode": "history", "component": component,
+                              "records": records},
                              ensure_ascii=False, indent=2))
         else:
             for r in records:
@@ -116,13 +132,15 @@ def _software_flow(args, base: str, log, api: str, uuid: str) -> int:
 
     release = S.fetch_release(api, uuid, default_fetch, args.timeout,
                               legacy=legacy)
-    installed = installed_versions(base).get("client")
+    installed = installed_versions(root).get(component, "")
     available = not same_version(installed, release.version)
 
     if not args.apply:
         report = {
             "mode": "check",
             "source": "software-center",
+            "component": component,
+            "root": root,
             "software": release.software_name,
             "version": release.version,
             "installed": installed,
@@ -134,7 +152,7 @@ def _software_flow(args, base: str, log, api: str, uuid: str) -> int:
         if args.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
-            log(f"[{release.software_name}] installed={installed} "
+            log(f"[{release.software_name or component}] installed={installed} "
                 f"target={release.version} md5={release.md5}", "INFO")
             if release.logs:
                 log(f"update notes: {release.logs}", "INFO")
@@ -143,10 +161,12 @@ def _software_flow(args, base: str, log, api: str, uuid: str) -> int:
         return 1 if available else 0
 
     data = S.download_package(release, default_fetch, args.timeout, api_base=api)
-    result = S.apply_package(release, data, base)
+    result = S.apply_package(release, data, root, component=component)
     report = {
         "mode": "apply",
         "source": "software-center",
+        "component": component,
+        "root": root,
         "version": release.version,
         **result.summary(),
     }
@@ -182,8 +202,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         api = (args.software_api or "").strip()
         if api:
-            return _software_flow(
-                args, base, log, api, (args.software_uuid or "").strip())
+            from xfly_client import software_center as C
+            component = (args.software_component or "client").strip().lower()
+            root = None
+            if args.software_component:
+                # 组件模式：root 由组件决定（XC 要 X-Plane 根、XShare 要单独目录）
+                root = C.install_root(
+                    component, base,
+                    xplane_dir=args.xplane_dir or "",
+                    mconnect_dir=args.mconnect_dir or "",
+                    xshare_dir=args.xshare_dir or "")
+            uuid = C.resolve_uuid(component, (args.software_uuid or "").strip()) \
+                if args.software_component else (args.software_uuid or "").strip()
+            return _software_flow(args, base, log, api, uuid, component, root)
 
         source = args.manifest or os.path.join(base, DEFAULT_MANIFEST)
         if not os.path.isfile(source) and "://" not in source:

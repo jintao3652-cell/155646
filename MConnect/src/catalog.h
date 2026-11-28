@@ -51,6 +51,10 @@ typedef struct {
 typedef struct {
     int  found;
     int  level;              /* 1=REG 2=AIRLINE 3=TYPE 4=FALLBACK，0=未命中 */
+    int  score;              /* 内部打分明细（越大越可信），日志与诊断用 */
+    /* 请求了航司但本机没有任何该航司涂装 → 只能降级成同型通用/替代涂装。
+     * 上层据此打一行明确日志（否则用户只会看到"给我画成别家航司"）。 */
+    int  airline_missing;
     char title[112];
     char livery[64];
     unsigned char modular;
@@ -75,6 +79,11 @@ int  catalog_ready(void);
 /* 条目数量（诊断用）。 */
 int  catalog_count(void);
 
+/* 目录内容版本号：任何条目新增/字段补全/模型库偏好变化都会推高。
+ * 调用方（players.c 的模型变更检测）用它判断"上次的匹配结果是否仍然
+ * 有效"，身份与版本都没变时直接复用，省掉对 1.2 万条目录的重复扫描。 */
+unsigned long catalog_version(void);
+
 /* 内置兜底表条目数。 */
 int  catalog_builtin_count(void);
 
@@ -82,6 +91,12 @@ int  catalog_builtin_count(void);
  * 找不到返回 level=0。线程安全。 */
 void catalog_match(const char* icao, const char* airline, const char* reg,
                    CatalogMatch* out);
+
+/* 带机型变体提示的匹配：family 来自对端 PI 的 CSL 包名（如 "7M8"/"B38M"），
+ * 用来在同一 ICAO 的多个容器之间挑对变体（B38M 同时存在 737 MAX 8 /
+ * MAX 200 / MAX 9 —— MAX200 包把 icao_type_designator 也写成 B38M）。 */
+void catalog_match_ex(const char* icao, const char* airline, const char* reg,
+                      const char* family, CatalogMatch* out);
 
 /* 由本机 TITLE 反查 ICAO（机型识别用）。找不到返回 NULL。
  * 内部顺序：目录精确匹配 → 内置表 → title 关键词猜测（见下）。 */

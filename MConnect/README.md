@@ -267,8 +267,14 @@ String32）——内置 ATC 语音会用它称呼远端航班。
   读用户机位置/姿态 SimVar 把注入 AI 投影为世界锚定的琥珀色呼号标签
 - 显隐控制：`--labels`（启动默认）或客户端设置开关（保存时发 `Send:LABELS`
   运行时翻转快照里的 `labels_on`，overlay 立即生效，无需重启）
-- v1 限制：仅驾驶舱视角可见；驾驶舱自由环视不补偿（标签会漂移）；
-  FOV 由 `COCKPIT_CAMERA_ZOOM` 近似换算（`xfly_labels.js` 顶部常量可调）；
+- 视角支持：驾驶舱（CAMERA STATE=2）用机头姿态投影；**外部视角
+  （=3，锁定追机位）用近似投影** —— SimVar 读不到外部相机的位置/朝向，
+  按"基准点在屏幕中心 + 机头航向 + 固定俯角 + 无横滚"近似（`xfly_labels.js`
+  顶部 `EXT_FOV_BASE_DEG`/`EXT_PITCH_DEG` 可校准），远距离误差 <3°，
+  近距离（<500m）与自由环绕视角会偏移；其余视角（Drone/固定机身/
+  Showcase/RTC/回放…）相机不注视用户机基准点，无法近似，不绘制
+- 其它限制：驾驶舱自由环视不补偿（标签会漂移）；
+  FOV 由 `COCKPIT_CAMERA_ZOOM` / `CHASE_CAMERA_ZOOM` 近似换算；
   MSFS 大版本更新后如原生 `InGameMarkers.html` 变更需重新合并覆盖文件
 
 ### 深度机模：三级写入通道
@@ -595,12 +601,18 @@ SimConnect 客户端**不是线程安全的**（官方文档明确说明），�
 - **仅 Windows**：SimConnect 只有 Windows 实现
 - **管制目标不渲染**：`Send:ATC` 里的塔台/管制没有可注入的对应模型，仅记录数量
 - **AI 飞机可能被模拟器回收**：撞地、超距、AI 交通密度设置过低时模拟器会
-  自己删除对象；`SetDataOnSimObject` 失败会自动重建
+  自己删除对象。`SetDataOnSimObject` 的同步返回值**不能**用来判断对象是否
+  还在（对象没了也返回 S_OK），因此现在每个对象每 2s 做一次**存活探针**
+  （`RequestDataOnSimObject` 单次请求）：2.5s 无回包才重建这一个玩家，
+  不再像旧版那样"一个对象死了就全体重建"（那会让引擎声每 3s 重启、贴图
+  反复重新流式加载）。重建前一定先发 `AIRemoveObject`，不留残影。
 - **他机动画受模拟器能力限制**：MConnect 已消费对端 `parts`（灯/起落架/襟翼/
-  扰流板/引擎），起落架、襟翼、扰流板、油门通过 `DEF_AI_PARTS` 写入，
-  灯光按 ObjectID 发 SimConnect 事件。两类写入都会探测能力：若当前 MSFS
-  版本/机型不接受，会打一条日志并全局禁用该通道，位置渲染不受影响。
-  因此"灯/动画不跟随"时先看日志里 `parts_writable` / `lights_ok`。
+  扰流板/引擎），起落架、襟翼、扰流板、油门通过 `DEF_AI_PARTS` 写入（**值变
+  化才写，10Hz 上限**），发动机开关走 `DEF_AI_ENGINE`，灯光走
+  `DEF_AI_LIGHTS`（`LIGHT ON STATES` 掩码）+ 逐灯事件双通道，且每 5s 重申
+  一次（模拟器 AI 会按昼夜自动点灯）。两类写入都会探测能力：若当前 MSFS
+  版本/机型不接受，会打一条日志并禁用该通道，位置渲染不受影响。因此
+  "灯/动画不跟随"时先看日志里 `parts_writable` / `lights_ok` / 掩码通道提示。
 - **反向控制受机模实现限制**：少数第三方机模不响应标准 COM/XPNDR 事件
   （需要走 LVAR/自定义事件）。MConnect 会退到 Input Events 通道，但**设置
   具体频率值**没有对应 InputEvent（面板按钮只能"转一档"），只有主备互换
@@ -608,8 +620,10 @@ SimConnect 客户端**不是线程安全的**（官方文档明确说明），�
 - **LVar 读不到（无 WASM 模块时）**：Input Events 只覆盖"写"（触发按钮）。
   读机模内部 LVar 需要 WASM 桥（③级），未装 MobiFlight WASM 模块时该通道
   停在 `failed`，不影响其余功能
-- 机型目录全量扫描需要 1~3 秒（取决于包数量）；扫描完成前用内置兜底表，
-  AI 创建会等待目录就绪（上限 90s 防扫描失败永不渲染）
+- 机型目录全量扫描需要数秒（取决于包数量，实测 12097 条约 40s）；扫描是
+  **增量**的，扫描期间就能匹配到已入库的机型并立即创建 AI，扫完后由
+  model-change 检测自动换成正确的 AIG/FSLTL 涂装（不再"等目录就绪 90s"，
+  那正是"上线一分多钟才看到隔壁机组"的来源）
 - **WASM 桥注册可能超时**：MobiFlight WASM 模块只响应已知客户端名时，
   `"mconnect"` 注册 5s 超时 → 判定通道不可用（回退机型档案/Input Events，
   不影响其余功能）；是否可用看日志 `wasm: 注册超时`
@@ -622,7 +636,7 @@ SimConnect 客户端**不是线程安全的**（官方文档明确说明），�
 两个测试都不需要模拟器：
 
 ```bash
-build\catalog_test.exe       # 机型四级匹配 / 别名回退（30 断言）
+build\catalog_test.exe       # 机型四级匹配 / 别名回退 / 变体与航司打分（62 断言）
 build\control_test.exe       # 频率 / BCD / 报文 / 队列 / 发射台 / INPUTEV（66 断言）
 build\inputev_test.exe       # InputEvent 布局 / 分页 / 查找 / 截断（24 断言）
 build\radio_test.exe         # 无线电报文 / 发射台推导 / JSON 字段（41 断言）
@@ -630,9 +644,19 @@ build\wasmbridge_test.exe    # WASM 命令 / 队列 / 状态机 / LVar（42 断�
 build\aircraftcaps_test.exe  # 语义分类 / 优先级 / 能力报文 / 变更检测（57 断言）
 build\aircraftdb_test.exe    # 机型档案识别 / 模板展开 / **应答机读写一致性**（115 断言）
 build\pmdgbridge_test.exe    # PMDG 737/777 双协议 / 重映射 / 旋钮差值（67 断言）
+build\net_test.exe           # 缓冲行读取：多行 / \r\n / 超长丢弃 / 跨缓冲续填 / reset（20 断言）
+build\players_test.exe       # roster 快照 JSON 合法性（呼号标签 overlay 数据源，17 断言）
 ```
 
-共 442 个断言。`ctest --test-dir build` 也可跑全部。
+共 511 个断言。`ctest --test-dir build` 也可跑全部。
+
+Python 侧另有源码不变量测试（不需要模拟器/编译器）：
+
+```bash
+python -m unittest tests.test_mconnect_ai_lifecycle   # 15 项：对象释放/探针/灯同步/部件去重/涂装打分
+python -m unittest tests.test_mconnect_ai_latency     # 4 项：创建路径不得等目录
+python -m unittest tests.test_bridge_hotpath          # 热路径优化不变量（异常限流/分类缓存/目录索引/缓冲读取）
+```
 
 `control_test.exe` 用桩替换 `TransmitClientEvent` 与 `SetDataOnSimObject`，
 断言"我们发出的事件 ID 与参数是对的"（事件是否真的被模拟器接受需要实机）。

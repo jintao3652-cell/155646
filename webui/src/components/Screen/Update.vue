@@ -22,6 +22,21 @@
     const currentVersion = computed(() => store.version || u.value.current || '—')
     const latestVersion = computed(() => u.value.latest || '—')
 
+    /* 三组件检查结果 → 一行展示。
+     * update_available: true=有新版本 / false=已最新 / null=已装版本未知 */
+    const LABELS = { client: 'CLIENT', mconnect: 'MC', xconnect: 'XC' }
+    const componentRows = computed(() => (store.components || []).map((c) => {
+      const name = LABELS[c.component] || String(c.component || '').toUpperCase()
+      let text
+      if (c.error) text = '?'
+      else if (c.note === '未配置更新源') text = '—'
+      else if (c.update_available === true) text = `${c.installed || '—'}→${c.latest}`
+      else if (c.update_available === false) text = c.installed || c.latest || '✓'
+      else text = c.latest || '?'
+      return { component: c.component, label: name, text,
+               update_available: c.update_available ?? null }
+    }))
+
     /* 有新版本可装（available）或上次装失败（error，含下载/校验失败）时显示"更新" */
     const canUpdate = computed(() => ['available', 'error'].includes(u.value.state))
     const downloading = computed(() => u.value.state === 'downloading')
@@ -80,6 +95,15 @@
               <el-scrollbar class="notes-scroll">
                 <div class="notes-inner">{{ notes }}</div>
               </el-scrollbar>
+            </div>
+            <!-- 启动时后端查的组件版本（client / XConnect / MConnect）。
+                 只展示结论，不在这里触发更新：XC/MC 由 XUpdate 单独处理。 -->
+            <div v-if="componentRows.length" class="lcd-row comp-row">
+              <span class="comp-title">{{ t('update.components') }}</span>
+              <span v-for="c in componentRows" :key="c.component" class="comp"
+                    :class="{ hit: c.update_available === true, dim: c.update_available === null }">
+                {{ c.label }} {{ c.text }}
+              </span>
             </div>
             <div v-if="downloading" class="lcd-row prog-row">
               <div class="bar">
@@ -169,6 +193,35 @@
       align-items: stretch;
       padding: 0;
       overflow: hidden;
+    }
+
+    /* 三组件版本行：CLIENT / MC / XC 各一格，有更新时高亮 */
+    .comp-row {
+      gap: 10px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      padding-top: 3px;
+    }
+
+    .comp-title {
+      color: #6d8a7c;
+      margin-right: 2px;
+    }
+
+    .comp {
+      color: #9fe6bf;
+      letter-spacing: 0.4px;
+    }
+
+    .comp.hit {
+      color: #ffc95e;
+      text-shadow: 0 0 8px rgba(255, 201, 94, 0.7);
+    }
+
+    .comp.dim {
+      color: #5f6f66;
     }
 
     .notes-scroll {

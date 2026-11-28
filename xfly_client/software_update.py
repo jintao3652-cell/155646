@@ -89,8 +89,35 @@ class PackageResult:
 
 # ---------------------------------------------------------------- 解析
 
+def _unwrap_envelope(data: dict) -> dict:
+    """剥掉服务端的 `{code,message,data}` 外壳。
+
+    线上实测（2026-11-27）：`GET /pilot/api/software/latest/{uuid}` 返回
+
+        {"code":20000,"message":"操作成功","data":{"uuid":…,"version":…}}
+
+    而契约文档给的是**裸对象**。两种都要能吃：`data` 里像"发布记录"
+    （有 version/records/softwareName）才剥，其它形状原样返回。
+    业务错误（如 code=51000 软件不存在）在这里转成异常，不再表现为
+    "latest response has no version" 这种误导性报错。
+    """
+    if not isinstance(data, dict):
+        return data
+    code = data.get("code")
+    if code is not None and str(code) not in ("200", "20000"):
+        msg = str(data.get("message") or "").strip()
+        raise SoftwareUpdateError(
+            f"服务端拒绝：code={code} {msg}".strip())
+    inner = data.get("data")
+    if isinstance(inner, dict) and any(
+            k in inner for k in ("version", "records", "softwareName")):
+        return inner
+    return data
+
+
 def parse_release(data: dict) -> Release:
-    """校验并规范化 ``latest`` 接口响应。"""
+    """校验并规范化 ``latest`` 接口响应（兼容裸对象与 code/data 外壳）。"""
+    data = _unwrap_envelope(data)
     if not isinstance(data, dict):
         raise SoftwareUpdateError("latest response must be a JSON object")
     version = str(data.get("version", "") or "").strip()
@@ -113,7 +140,8 @@ def parse_release(data: dict) -> Release:
 
 
 def parse_logs(data: dict) -> list[dict]:
-    """校验 ``logs`` 接口响应，返回版本记录列表。"""
+    """校验 ``logs`` 接口响应，返回版本记录列表（兼容 code/data 外壳）。"""
+    data = _unwrap_envelope(data)
     if not isinstance(data, dict) or not isinstance(data.get("records"), list):
         raise SoftwareUpdateError("logs response must contain records[]")
     out: list[dict] = []
@@ -132,6 +160,21 @@ def _endpoint(api_base: str, path: str) -> str:
     return f"{api_base.rstrip('/')}/{path}"
 
 
+def latest_endpoint(api_base: str, uuid: str, *, legacy: bool = False) -> str:
+    """`latest` 端点 URL（供 update_service / software_center 共用）。
+
+    旧路径 `/software/latest/{uuid}` 只作为别名保留：管理面板本身两套路径
+    都活，线上以 `/softwareVersion/` 为准。
+    """
+    path = _LEGACY_LATEST_PATH if legacy else _LATEST_PATH
+    return _endpoint(api_base, path.format(uuid=quote(uuid, safe="")))
+
+
+def logs_endpoint(api_base: str, uuid: str, *, legacy: bool = False) -> str:
+    path = _LEGACY_LOGS_PATH if legacy else _LOGS_PATH
+    return _endpoint(api_base, path.format(uuid=quote(uuid, safe="")))
+
+
 def fetch_json(url: str, fetch: Fetcher, timeout: int) -> dict:
     raw = fetch(url, timeout)
     try:
@@ -147,16 +190,16 @@ def fetch_json(url: str, fetch: Fetcher, timeout: int) -> dict:
 def fetch_release(api_base: str, uuid: str, fetch: Fetcher,
                   timeout: int = 20, *, legacy: bool = False) -> Release:
     """读取最新版本信息；legacy=True 用 ``/software/latest`` 旧路径。"""
-    path = _LEGACY_LATEST_PATH if legacy else _LATEST_PATH
-    url = _endpoint(api_base, path.format(uuid=quote(uuid, safe="")))
-    return parse_release(fetch_json(url, fetch, timeout))
+    return parse_release(
+        fetch_json(latest_endpoint(api_base, uuid, legacy=legacy),
+                   fetch, timeout))
 
 
 def fetch_logs(api_base: str, uuid: str, fetch: Fetcher,
                timeout: int = 20, *, legacy: bool = False) -> list[dict]:
-    path = _LEGACY_LOGS_PATH if legacy else _LOGS_PATH
-    url = _endpoint(api_base, path.format(uuid=quote(uuid, safe="")))
-    return parse_logs(fetch_json(url, fetch, timeout))
+    return parse_logs(
+        fetch_json(logs_endpoint(api_base, uuid, legacy=legacy),
+                   fetch, timeout))
 
 
 def resolve_download_url(api_base: str, link: str) -> str:
@@ -223,29 +266,26 @@ def package_files(data: bytes, link: str) -> list[tuple[str, bytes]]:
     return list(out.items())
 
 
-def apply_package(release: Release, data: bytes, root: str) -> PackageResult:
-    """落盘：非 zip 直接放根目录；zip 解压后按包内路径放根目录。
+# 单条目/总解压上限：防止 zip 炸弹把安装盘写满（发布包实测 < 300 MB）
+MAX_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
-    与 updater.apply_plans 一样先备份再原子替换，任何一步失败按逆序回滚。
+# 落盘时的写入器：writer(tmp_path) 负责把内容写进临时文件
+Writer = Callable[[str], None]
+
+
+def _commit_files(root: str, pairs: list[tuple[str, Writer]], *,
+                  version: str, component: str) -> PackageResult:
+    """逐文件备份 → 写临时 → 原子替换；任何一步失败按逆序回滚。
+
+    与 updater.apply_plans 同一套语义；成功后清理 `.xupdate-bak`。
+    `pairs` 是 `(相对根目录的路径, writer)`，路径已过 `updater.safe_rel`。
     """
     result = PackageResult()
-    result.zipped = is_zip(data)
-    if hashlib.md5(data).hexdigest().lower() == release.md5_hex:
-        result.md5_ok = True
-    else:
-        result.error = "md5 mismatch before apply"
-        return result
-
-    try:
-        files = package_files(data, release.link)
-    except (SoftwareUpdateError, U.UpdateError) as e:
-        result.error = str(e)
-        return result
-
     committed: list[tuple[str, str | None]] = []
+    root_abs = os.path.abspath(root)
     try:
-        root_abs = os.path.abspath(root)
-        for rel, payload in files:
+        for rel, writer in pairs:
             target = U.safe_join(root_abs, rel)
             backup = target + ".xupdate-bak"
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -259,10 +299,7 @@ def apply_package(release: Release, data: bytes, root: str) -> PackageResult:
             committed.append((target, backup if os.path.exists(backup) else None))
             tmp = target + ".xupdate-tmp"
             try:
-                with open(tmp, "wb") as f:
-                    f.write(payload)
-                    f.flush()
-                    os.fsync(f.fileno())
+                writer(tmp)
                 os.replace(tmp, target)
             except BaseException:
                 try:
@@ -273,14 +310,21 @@ def apply_package(release: Release, data: bytes, root: str) -> PackageResult:
             result.replaced.append(target)
 
         versions = U.installed_versions(root_abs)
-        versions["client"] = release.version
-        payload = {
-            "schema": "xflysim-update-installed",
-            "versions": versions,
-        }
-        U._atomic_write(os.path.join(root_abs, U.INSTALLED_FILE),
-                        json.dumps(payload, ensure_ascii=False,
-                                   indent=2).encode("utf-8"))
+        versions[component] = version
+        U._atomic_write(
+            os.path.join(root_abs, U.INSTALLED_FILE),
+            json.dumps({"schema": "xflysim-update-installed",
+                        "versions": versions},
+                       ensure_ascii=False, indent=2).encode("utf-8"))
+        # 更新成功：清掉本次留下的备份（失败路径还要用，不能提前删）
+        for target, backup in committed:
+            if not backup:
+                continue
+            try:
+                if os.path.exists(backup) and os.path.exists(target):
+                    os.remove(backup)
+            except OSError:
+                pass
     except BaseException as e:
         for target, backup in reversed(committed):
             try:
@@ -293,3 +337,174 @@ def apply_package(release: Release, data: bytes, root: str) -> PackageResult:
         result.error = str(e)
         result.replaced = []
     return result
+
+
+def apply_package(release: Release, data: bytes, root: str,
+                  *, component: str = "client") -> PackageResult:
+    """落盘：非 zip 直接放根目录；zip 解压后按包内路径放根目录。
+
+    `component` 决定写入 `xupdate-installed.json` 的版本键
+    （client / mconnect / xconnect / xshare）—— 旧实现硬编码 "client"，
+    用同一条流水线更新 MC/XC 时会把它们的版本号写到客户端名下。
+
+    `data` 是全内存版本（软件中心 `check/update` 用，包通常 < 百 MB）。
+    自更新助手手里是**磁盘上的大包**，走 :func:`apply_package_file` 流式落盘。
+    """
+    result = PackageResult()
+    result.zipped = is_zip(data)
+    if hashlib.md5(data).hexdigest().lower() != release.md5_hex:
+        result.error = "md5 mismatch before apply"
+        return result
+
+    try:
+        files = package_files(data, release.link)
+    except (SoftwareUpdateError, U.UpdateError) as e:
+        result.error = str(e)
+        return result
+
+    pairs: list[tuple[str, Writer]] = [
+        (rel, (lambda tmp, payload=payload: _write_bytes(tmp, payload)))
+        for rel, payload in files
+    ]
+    out = _commit_files(root, pairs, version=release.version,
+                        component=component)
+    out.zipped = result.zipped
+    out.md5_ok = True
+    return out
+
+
+def _write_bytes(tmp: str, payload: bytes) -> None:
+    with open(tmp, "wb") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _common_top(rels: list[str]) -> str:
+    """所有成员共有的第一级目录（没有则空串）。"""
+    tops = {r.split("/", 1)[0] for r in rels if "/" in r}
+    return tops.pop() if len(tops) == 1 and all("/" in r for r in rels) else ""
+
+
+def _strip_wrapper(pairs: list[tuple[str, str]], anchor: str
+                   ) -> list[tuple[str, str]]:
+    """剥掉"整包被套了一层目录"的外壳。
+
+    典型来源：把 `dist/` 文件夹右键压缩 → 包内全是 `XFlySimClient/dist/...`。
+    不剥的话 exe 会落到子目录里，客户端的 exe 没被替换，重启还是旧版。
+    只在**所有成员同属一个顶层目录、且该目录里确实有 anchor（目标 exe）**、
+    而根目录没有 anchor 时才剥，避免误伤本来就要装到子目录的包。
+    """
+    if not anchor:
+        return pairs
+    rels = [rel for rel, _ in pairs]
+    top = _common_top(rels)
+    if not top:
+        return pairs
+    want = anchor.lower()
+    if want in {r.lower() for r in rels}:
+        return pairs                       # 根目录已有 exe，不动
+    if f"{top.lower()}/{want}" not in {r.lower() for r in rels}:
+        return pairs
+    return [(rel[len(top) + 1:], member) for rel, member in pairs]
+
+
+def apply_package_file(release: Release, package_path: str, root: str,
+                       *, component: str = "client",
+                       link: str = "", anchor: str = "") -> PackageResult:
+    """与 :func:`apply_package` 同语义，但**从磁盘流式**落盘（自更新助手用）。
+
+    为什么单开一个入口：自更新包可能有几百 MB，整包 `read()` 进内存在
+    32/低内存机器上会 OOM。zip 成员用 `copyfileobj` 逐块写，单文件与
+    总量都有上限。
+
+    `anchor` 是"更新后要启动的 exe 文件名"（如 `XFlySimClient.exe`）：
+    给了它就会检测并剥掉"整包套一层目录"的外壳（见 :func:`_strip_wrapper`）。
+    """
+    result = PackageResult()
+    if not os.path.isfile(package_path):
+        result.error = f"package not found: {package_path}"
+        return result
+    actual = hashlib.md5()
+    with open(package_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            actual.update(chunk)
+    if actual.hexdigest().lower() != release.md5_hex:
+        result.error = "md5 mismatch before apply"
+        return result
+    result.md5_ok = True
+
+    pairs: list[tuple[str, Writer]] = []
+    if zipfile.is_zipfile(package_path):
+        result.zipped = True
+        members: list[tuple[str, str]] = []
+        try:
+            with zipfile.ZipFile(package_path) as zf:
+                total = 0
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = U.safe_rel(info.filename)
+                    if info.file_size > MAX_MEMBER_BYTES:
+                        raise SoftwareUpdateError(
+                            f"包内文件过大：{rel}（{info.file_size} 字节）")
+                    total += info.file_size
+                    if total > MAX_TOTAL_BYTES:
+                        raise SoftwareUpdateError("解压后总大小超限，疑似压缩炸弹")
+                    members.append((rel, info.filename))
+        except (zipfile.BadZipFile, OSError, RuntimeError) as e:
+            result.error = f"invalid zip package: {e}"
+            return result
+        except SoftwareUpdateError as e:
+            result.error = str(e)
+            return result
+        if not members:
+            result.error = "zip package contains no files"
+            return result
+        members = _strip_wrapper(members, anchor)
+        pairs = [(rel, _zip_writer(package_path, member))
+                 for rel, member in members]
+    else:
+        try:
+            name = os.path.basename(unquote(urlparse(link or "").path)).strip()
+            rel = U.safe_rel(name or os.path.basename(package_path))
+        except U.UpdateError as e:
+            result.error = str(e)
+            return result
+        pairs.append((rel, _file_writer(package_path)))
+
+    return _commit_files(root, pairs, version=release.version,
+                         component=component)
+
+
+def _zip_writer(zip_path: str, member: str) -> Writer:
+    def write(tmp: str) -> None:
+        with zipfile.ZipFile(zip_path) as zf, zf.open(member) as src, \
+                open(tmp, "wb") as dst:
+            # 逐块复制：不解压进内存，也不信任 ZipInfo.file_size
+            written = 0
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_MEMBER_BYTES:
+                    raise SoftwareUpdateError(
+                        f"包内文件解压超限：{member}")
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+    return write
+
+
+def _file_writer(path: str) -> Writer:
+    def write(tmp: str) -> None:
+        with open(path, "rb") as src, open(tmp, "wb") as dst:
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+    return write

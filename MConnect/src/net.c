@@ -71,6 +71,47 @@ int net_read_line(net_sock_t sock, char* buf, int size) {
     }
 }
 
+void net_reader_reset(net_line_reader* r) {
+    if (r) { r->len = 0; r->pos = 0; }
+}
+
+int net_read_line_buf(net_line_reader* r, net_sock_t sock, char* out, int outcap) {
+    int pos = 0;
+    int overflow = 0;
+
+    if (!r || !out || outcap < 1) return -1;
+
+    for (;;) {
+        /* 先消费缓冲里已有的字节 */
+        while (r->pos < r->len) {
+            char c = r->buf[r->pos++];
+            if (c == '\n') {
+                if (overflow) return -2;
+                if (pos > 0 && out[pos - 1] == '\r') pos--;
+                out[pos] = '\0';
+                return pos;
+            }
+            if (!overflow && c != '\r') {
+                if (pos >= outcap - 1) overflow = 1;   /* 超长：丢弃到换行 */
+                else out[pos++] = c;
+            }
+        }
+        /* 缓冲空了：整块再收一次 */
+        {
+            int n = recv(sock, r->buf, (int)sizeof(r->buf), 0);
+            if (n == 0) {
+                /* 对端关闭：残留的半行按旧行为交还给调用方 */
+                if (overflow) return -2;
+                if (pos > 0) { out[pos] = '\0'; return pos; }
+                return 0;
+            }
+            if (n < 0) return -1;
+            r->len = n;
+            r->pos = 0;
+        }
+    }
+}
+
 int net_write_all(net_sock_t sock, const char* buf, int len) {
     int off = 0;
     while (off < len) {

@@ -45,13 +45,6 @@ const router = createRouter({
       },
     },
     {
-      path: "/settings/cabin",
-      name: "cabin",
-      components: {
-        screen: () => import("../components/Screen/Settings/Cabin.vue"),
-      },
-    },
-    {
       path: "/settings",
       name: "settings",
       components: {

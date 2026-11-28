@@ -82,7 +82,15 @@ endfunction()
 mconnect_add_test(aircraftdb_test    src/aircraftdb.c src/json.c)
 mconnect_add_test(pmdgbridge_test    src/pmdgbridge.c)
 mconnect_add_test(inputev_test       src/inputev.c)
+# net_test 用真实回环 socket 验证缓冲行读取，需要 WinSock
+mconnect_add_test(net_test           src/net.c)
+target_link_libraries(net_test PRIVATE ws2_32)
 mconnect_add_test(wasmbridge_test    src/wasmbridge.c)
+# players_test：roster 快照 JSON 合法性（呼号标签 overlay 数据源），
+# 依赖集与 radio_test 相同，外加 players.c 本体
+mconnect_add_test(players_test
+    src/players.c src/datadefs.c src/catalog.c src/ini.c
+    src/aircraftdb.c src/pmdgbridge.c src/wasmbridge.c src/json.c)
 mconnect_add_test(catalog_test       src/catalog.c src/ini.c)
 mconnect_add_test(control_test
     src/control.c src/inputev.c src/aircraftdb.c src/wasmbridge.c

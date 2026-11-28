@@ -138,6 +138,9 @@ class FsdSession:
         self._acfg_full: Optional[dict] = None
         self._acfg_tokens = ACFG_CAPACITY
         self._acfg_refill_at = time.monotonic()
+        # 令牌桶会被两个线程用：桥线程（增量部件）与上报线程（全量重播）。
+        # `tokens -= 1` 这类读改写不加锁会丢令牌/超额放行，顺手锁上。
+        self._acfg_lock = threading.Lock()
         # 服务器是否接受"直发 SERVER 的 ACC"（收到 004 自动关，见
         # `_maybe_disable_unsupported`）
         self._acfg_server_ok = True
@@ -411,17 +414,34 @@ class FsdSession:
     # ---------- 机模配置 ACC 上报（swift 机制） ----------
 
     def _acfg_take_token(self) -> bool:
-        """令牌桶限速：容量 10、每 5s 补 1 token（懒补充）。"""
+        """令牌桶限速：容量 10、每 5s 补 1 token（懒补充）。
+
+        ⚠️ **必须把不足一个周期的余量留在 `_acfg_refill_at` 里**。
+        旧实现每次调用都 `_acfg_refill_at = now`，把不足 5s 的余量抹掉：
+        只要两次取令牌的间隔 < 5s（飞行中灯/起落架/油门一直在变，这是常态），
+        `int(间隔/5)` 恒为 0 → **桶在开局 10 个令牌用完后永不回血**，
+        之后的 ACC 增量全被丢弃，对端从此看不到灯光/起落架变化。
+        正确做法：只把"整周期"推进到 refill_at，余量继续累计。
+        """
         now = time.monotonic()
-        self._acfg_tokens = min(
-            ACFG_CAPACITY,
-            self._acfg_tokens
-            + int((now - self._acfg_refill_at) / ACFG_REFILL_INTERVAL))
-        self._acfg_refill_at = now
-        if self._acfg_tokens <= 0:
-            return False
-        self._acfg_tokens -= 1
-        return True
+        lock = getattr(self, "_acfg_lock", None)
+        if lock is None:                       # 测试里 __new__ 出来的实例
+            lock = threading.Lock()
+            self._acfg_lock = lock
+        with lock:
+            elapsed = now - self._acfg_refill_at
+            add = int(elapsed / ACFG_REFILL_INTERVAL)
+            if add > 0:
+                self._acfg_tokens = min(ACFG_CAPACITY, self._acfg_tokens + add)
+                if self._acfg_tokens >= ACFG_CAPACITY:
+                    # 桶满：不累计"欠账"，否则下次会瞬间放出一串
+                    self._acfg_refill_at = now
+                else:
+                    self._acfg_refill_at += add * ACFG_REFILL_INTERVAL
+            if self._acfg_tokens <= 0:
+                return False
+            self._acfg_tokens -= 1
+            return True
 
     # 兼容旧调用点；唯一真源在 aircraft_profile。
     _SERVER_LIGHT_KEYS = frozenset(SERVER_LIGHT_KEYS)
@@ -462,12 +482,19 @@ class FsdSession:
         `engine_count` > 0 且 `engines` 缺失时（桥当前帧没给引擎状态）
         按台数补一份"全关"掩码 —— 站点 `aircraft.engines` 缺键就是 null，
         宁可先报全关让下一帧覆盖，也不要留空。
+
+        ⚠️ 掩码**只补在全量上**（`is_full_data=True`）。增量缺 `engines` 的
+        含义是"引擎状态没变"，必须保持缺键：swift 按字段合并增量，往增量里
+        注入全关掩码会把对端（以及我们自己渲染远端 AI 时）的引擎错画成
+        关车 —— 襟翼/灯光的任何一次变化都会殃及引擎上报，违反
+        "各字段上报相互独立"。服务器的 engines 只来自全量（增量只发
+        @94836，服务器不采纳），所以这个门不影响站点 engines 非 null。
         """
         out = dict(cfg)
         eng = out.get("engines")
         if not isinstance(eng, dict) or not eng:
             n = int(engine_count or 0)
-            if n > 0:
+            if n > 0 and out.get("is_full_data"):
                 from ..report_identity import engine_mask
                 eng = engine_mask(n)
                 out["engines"] = eng
@@ -515,9 +542,16 @@ class FsdSession:
             return
         # 第 ② 级诊断：组装后的 ACC JSON（与插件 raw/anim 日志对照）
         self._log(f"[parts] acc json: {payload} is_full_data=false")
+        first_parts_frame = self._acfg_last_sent is None
         self._acfg_last_sent = norm
         self._acfg_full = norm
         self._send(pk.aircraft_config(self.callsign, ACFG_BROADCAST_TO, payload))
+        if first_parts_frame:
+            # 首帧部件到达：立即向 SERVER 补一条全量（站点 aircraft.engines
+            # 的唯一来源，见 ACFG_SERVER_TARGET）。否则要等重发调度走到下一
+            # 个点（最长 60s），期间站点 engines 一直是 null —— 正是
+            # "engines 显示 null" 的最后一条残余路径。
+            self._broadcast_full_aircraft_config()
 
     def _send_full_aircraft_config(self, to: str) -> None:
         """对端请求全量（{"request":"full"}）→ 应答完整配置（is_full_data=true）。"""
@@ -753,8 +787,14 @@ class FsdSession:
             return
         full = dict(self._acfg_full)
         full["is_full_data"] = True       # 重播必须整块覆盖，不能当增量
-        full["engines"] = (full.get("engines")
-                           or self._engine_mask_or_none())
+        if not full.get("engines"):
+            mask = self._engine_mask_or_none()
+            if mask:
+                full["engines"] = mask
+            else:
+                # 台数完全未知：宁可整键省略，也绝不发 "engines": null 字面量
+                #（服务器照抄进站点，反而把已存的引擎状态冲成 null）。
+                full.pop("engines", None)
         payload = self._acfg_dump(
             {"config": self._acfg_swift_shape(full, self._ensure_engines())})
         if payload is None:

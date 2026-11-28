@@ -1,6 +1,6 @@
 <script setup>
 import { useI18n } from 'vue-i18n'
-import { store, saveSettings, exportDiagnostics } from '../store.js'
+import { store, saveSettings } from '../store.js'
 const { t } = useI18n()
 
 const LANGS = [
@@ -65,32 +65,38 @@ async function queryAircraft(q, cb) {
         <label>{{ t('settings.pluginPort') }} <el-input v-model="store.set.xconnect_port" size="small" /></label>
         <el-checkbox v-model="store.set.debug">{{ t('settings.debugMode') }}</el-checkbox>
         <el-checkbox v-model="store.set.msfs_labels">{{ t('settings.msfsLabels') }}</el-checkbox>
-        <label>{{ t('settings.msfsTrafficLib') }}
+        <div class="set-row">
+          <span class="set-label">{{ t('settings.msfsTrafficLib') }}</span>
           <el-select v-model="store.set.traffic_lib" size="small">
             <el-option value="auto" :label="t('settings.trafficLibAuto')" />
             <el-option value="fsltl" :label="t('settings.trafficLibFsltl')" />
             <el-option value="aig" :label="t('settings.trafficLibAig')" />
           </el-select>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>{{ t('settings.updateSource') }}</legend>
+        <label>{{ t('settings.softwareApi') }}
+          <el-input v-model="store.set.software_api" size="small"
+                    :placeholder="t('settings.softwareApiPlaceholder')" />
         </label>
-        <p class="tip">{{ t('settings.pluginTip') }}</p>
-        <p class="tip">{{ t('settings.msfsTrafficLibTip') }}</p>
-        <p class="tip">{{ t('settings.msfsLabelsTip') }}</p>
+        <label>{{ t('settings.softwareUuid') }}
+          <el-input v-model="store.set.software_uuid" size="small"
+                    :placeholder="t('settings.softwareUuidPlaceholder')" />
+        </label>
+        <p class="tip">{{ t('settings.updateSourceTip') }}</p>
       </fieldset>
       <fieldset>
         <legend>{{ t('settings.language') }}</legend>
-        <label>{{ t('settings.language') }}
+        <div class="set-row">
+          <span class="set-label">{{ t('settings.language') }}</span>
           <el-select v-model="store.set.language" size="small">
             <el-option v-for="l in LANGS" :key="l.value" :label="l.label" :value="l.value" />
           </el-select>
-        </label>
-        <p class="tip">{{ t('settings.languageTip') }}</p>
+        </div>
       </fieldset>
     </div>
     <template #footer>
-      <el-button @click="exportDiagnostics">
-        <i class="fa-solid fa-file-arrow-down"></i>
-        {{ t('settings.exportDiagnostics') }}
-      </el-button>
       <el-button @click="store.overlays.set = false">{{ t('settings.cancel') }}</el-button>
       <el-button type="primary" @click="saveSettings">
         <i class="fa-solid fa-check"></i> {{ t('settings.save') }}

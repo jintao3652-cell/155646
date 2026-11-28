@@ -50,7 +50,10 @@
 #define LISTEN_PORT_ALT2      51004
 
 #define PLAYER_MAX            256
-#define PLAYER_TIMEOUT        30.0   /* 秒：玩家超时清理 */
+/* 玩家超时（墙钟兜底）。主清理路径是 roster 缺席计数（连续 3 帧≈3s），
+ * 这里只防"客户端不再推名单"的异常情况；旧值 30s 与客户端自己的 30s
+ * 超时叠加，会让断线残影最长挂 60s（实测 22:55:57 断线、22:57 还在）。 */
+#define PLAYER_TIMEOUT        12.0
 #define DATA_INTERVAL         0.2    /* 秒：flight_data 发送间隔（5Hz） */
 #define LOOP_INTERVAL         0.02   /* 秒：派发/渲染节拍（50Hz 平滑） */
 #define CPU_LOAD_EVERY        1.0    /* 秒：SimConnect CPU 负载探测间隔 */

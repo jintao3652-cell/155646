@@ -26,6 +26,23 @@ net_sock_t net_accept(net_sock_t lsock);
  * -2 = 超长行已丢弃（调用方继续读下一条）。 */
 int net_read_line(net_sock_t sock, char* buf, int size);
 
+/* ---------------- 按块缓冲的行读取（性能） ----------------
+ *
+ * net_read_line 每个字节一次 recv：一份 256 玩家名单（~40KB JSON）就是
+ * 4 万次系统调用，客户端 1s 推一次。net_read_line_buf 先把内核缓冲整块
+ * 搬进用户态缓冲再逐行消费 —— 系统调用数从 O(字节数) 降到 O(字节数/8KB)。
+ *
+ * 返回值语义与 net_read_line 完全一致。每条新连接先 net_reader_reset
+ * （结构体内存可复用）。 */
+typedef struct {
+    char buf[8192];
+    int  len;   /* 缓冲内有效字节数 */
+    int  pos;   /* 下一个待消费字节 */
+} net_line_reader;
+
+void net_reader_reset(net_line_reader* r);
+int  net_read_line_buf(net_line_reader* r, net_sock_t sock, char* out, int outcap);
+
 /* 发送全部字节。返回 0 成功。 */
 int net_write_all(net_sock_t sock, const char* buf, int len);
 

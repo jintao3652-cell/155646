@@ -478,6 +478,22 @@ body,
   display: flex;
   margin-top: 10px;
 }
+/* 设置行（标签左、控件右）：下拉类设置项（MSFS 他机模型库 / 界面语言） */
+.fp-grid .set-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--dim);
+}
+.fp-grid .set-row .set-label {
+  flex: 0 0 auto;
+}
+.fp-grid .set-row .el-select {
+  flex: 1 1 auto;
+  margin-top: 0;
+}
 .fp-grid .hhmm {
   display: flex;
   gap: 8px;

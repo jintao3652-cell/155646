@@ -59,25 +59,35 @@ static void lock_init(void) {
 static void lock_done(void) {
     LOCK_DONE(g_players_lock);
     LOCK_DONE(g_sock_lock);
+    /* 日志锁由 log_shutdown 自清理（之后若有迟到的日志调用会重新初始化） */
 }
 
+/* ---------------- 日志（性能） ----------------
+ *
+ * 旧实现每条日志 fopen+fclose，外加每秒一次 fopen 做 size 检查。
+ * 改为常开句柄 + 行级 fflush（崩溃不丢现场）+ 临界区串行化（网络线程
+ * 与主循环/绘制回调都会写日志）。轮转检查直接用常开句柄 fseek/ftell，
+ * 不再额外开文件。 */
+static FILE* g_log_fp = NULL;
+static LOCK_TYPE g_log_lock;
+static int g_log_lock_init = 0;
+
 /* 日志滚动：>8MB 时 xconnect.log -> .1 -> .2 -> .3。
- * 每秒最多检查一次，避免频繁 stat；并发轮转的窗口极小。 */
+ * 每秒最多检查一次；轮转期间关闭并重开常开句柄。持锁调用。 */
 static void maybe_rotate_log(void) {
     static double last_check = 0.0;
     double now = xc_now_sec();
-    FILE* f;
     long sz;
     char a[2100], b[2100];
     int i;
+    if (!g_log_fp) return;
     if (now - last_check < 1.0) return;
     last_check = now;
-    f = fopen(g_log_path, "rb");
-    if (!f) return;
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
-    fclose(f);
+    if (fseek(g_log_fp, 0, SEEK_END) != 0) return;
+    sz = ftell(g_log_fp);
     if (sz < 8L * 1024L * 1024L) return;
+    fclose(g_log_fp);
+    g_log_fp = NULL;
     snprintf(a, sizeof(a), "%s.%d", g_log_path, 3);
     remove(a);
     for (i = 2; i >= 1; i--) {
@@ -89,26 +99,51 @@ static void maybe_rotate_log(void) {
     snprintf(b, sizeof(b), "%s.1", g_log_path);
     remove(b);
     rename(g_log_path, b);
+    g_log_fp = fopen(g_log_path, "a");
 }
 
 /* 写诊断日志（插件目录 xconnect.log）。飞行的每一步关键入口都记录，
  * 崩溃后可从最后一行定位阶段。 */
 void xconnect_logf(const char* fmt, ...) {
-    FILE* f;
     char ts[32];
     va_list ap;
     if (!g_log_path[0]) return;
-    maybe_rotate_log();
-    f = fopen(g_log_path, "a");
-    if (!f) return;
-    snprintf(ts, sizeof(ts), "%.0f", xc_now_sec());
-    fputs(ts, f);
-    fputs(" ", f);
-    va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fputs("\n", f);
-    fclose(f);
+    if (!g_log_lock_init) {
+        LOCK_INIT(&g_log_lock);
+        g_log_lock_init = 1;
+    }
+    LOCK_ENTER(&g_log_lock);
+    if (!g_log_fp) g_log_fp = fopen(g_log_path, "a");
+    if (g_log_fp) {
+        maybe_rotate_log();
+        if (g_log_fp) {
+            snprintf(ts, sizeof(ts), "%.0f", xc_now_sec());
+            fputs(ts, g_log_fp);
+            fputs(" ", g_log_fp);
+            va_start(ap, fmt);
+            vfprintf(g_log_fp, fmt, ap);
+            va_end(ap);
+            fputs("\n", g_log_fp);
+            fflush(g_log_fp);
+        }
+    }
+    LOCK_LEAVE(&g_log_lock);
+}
+
+/* 插件卸载时落盘并关闭日志句柄（网络线程已退出后调用）。
+ * 之后若仍有日志调用会重新初始化锁与句柄，不会悬空。 */
+static void log_shutdown(void) {
+    if (g_log_lock_init) {
+        LOCK_ENTER(&g_log_lock);
+        if (g_log_fp) {
+            fflush(g_log_fp);
+            fclose(g_log_fp);
+            g_log_fp = NULL;
+        }
+        LOCK_LEAVE(&g_log_lock);
+        LOCK_DONE(&g_log_lock);
+        g_log_lock_init = 0;
+    }
 }
 
 /* ---------------- 网络线程 ---------------- */
@@ -585,15 +620,21 @@ static THREAD_RET net_thread(THREAD_ARG arg) {
             "\"plugin\":\"XConnect\",\"version\":\"" XCONNECT_VERSION "\","
             "\"sim\":\"xplane\",\"capabilities\":[" XCONNECT_CAPABILITIES "]}");
 
-        for (;;) {
+        {
+            /* 按块缓冲的行读取：recv 一次拿满缓冲再逐行消费（旧实现逐字节
+             * recv，一份 256 玩家名单是 ~4 万次系统调用）。 */
+            static net_line_reader rx;
             /* 玩家列表单行 JSON 可能很大（数百玩家），放宽到 256KB */
             static char line[256 * 1024];
-            int n;
-            if (!g_running) break;   /* 卸载中：尽快退出连接循环 */
-            n = net_read_line(sock, line, sizeof(line));
-            if (n == -2) continue;          /* 超长行已丢弃，继续读下一条 */
-            if (n <= 0) break;
-            handle_client_line(line);
+            net_reader_reset(&rx);
+            for (;;) {
+                int n;
+                if (!g_running) break;   /* 卸载中：尽快退出连接循环 */
+                n = net_read_line_buf(&rx, sock, line, (int)sizeof(line));
+                if (n == -2) continue;          /* 超长行已丢弃，继续读取下一条 */
+                if (n <= 0) break;
+                handle_client_line(line);
+            }
         }
 
         LOCK_ENTER(g_sock_lock);
@@ -905,6 +946,7 @@ PLUGIN_API void XPluginStop(void) {
     csl_shutdown();
     lock_done();
     xconnect_logf("XPluginStop done");
+    log_shutdown();
 }
 
 /* SDK 430：XPluginEnable 返回 int，1 = 启用成功；返回 0 会导致

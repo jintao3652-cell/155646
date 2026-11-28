@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import struct
@@ -199,6 +200,200 @@ class TestRunJob(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn(b"new", read(self.target))
         self.assertEqual(US.read_installed_version(), "1.0.1")
+
+
+class TestPackageMode(unittest.TestCase):
+    """全量包（zip）自更新：软件中心发的是压缩包，不是裸 exe。
+
+    文档原写"只支持单个 exe"，而软件中心是"全量包 + zip 解压铺根目录"。
+    这里锁定新行为：助手按 zip 展开覆盖安装目录，且**落盘前**就确认包里带
+    目标 exe 且是 PE，避免"覆盖完了才发现包里没有 exe"。
+    """
+
+    def setUp(self):
+        import zipfile
+
+        self.tmp = tempfile.mkdtemp(prefix="xfu-tree-")
+        self.appdir = os.path.join(self.tmp, "app")
+        os.makedirs(self.appdir)
+        self.target = os.path.join(self.appdir, "XFlySimClient.exe")
+        make_pe(self.target, b"old")
+        # 老版本自带一个待覆盖的 webui 文件
+        os.makedirs(os.path.join(self.appdir, "webui", "dist"))
+        with open(os.path.join(self.appdir, "webui", "dist", "index.html"),
+                  "w", encoding="utf-8") as f:
+            f.write("old-ui")
+
+        # 造一个全量包：exe + webui/dist + 一个子目录
+        new_exe = os.path.join(self.tmp, "new.exe")
+        make_pe(new_exe, b"new")
+        self.package = os.path.join(self.tmp, "pkg.zip")
+        with zipfile.ZipFile(self.package, "w") as zf:
+            zf.write(new_exe, "XFlySimClient.exe")
+            zf.writestr("webui/dist/index.html", "new-ui")
+            zf.writestr("webui/dist/assets/app.js", "console.log(1)")
+        self._env = unittest.mock.patch.dict(
+            os.environ, {"APPDATA": os.path.join(self.tmp, "appdata"),
+                         "XDG_CONFIG_HOME": os.path.join(self.tmp, "xdg")})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _job(self, **over):
+        data = {"package": self.package, "target": self.target,
+                "version": "1.0.1",
+                "md5": hashlib.md5(read(self.package)).hexdigest(),
+                "wait_pid": 0, "restart": False,
+                "mode": "package", "root": self.appdir, "component": "client"}
+        data.update(over)
+        return US.UpdateJob(**data)
+
+    def test_zip_package_overwrites_install_tree(self):
+        job_path = os.path.join(self.tmp, "job.json")
+        US.write_job(self._job(), job_path)
+        rc = UA.run_job_file(job_path, log=lambda *a, **k: None)
+        self.assertEqual(rc, 0)
+        self.assertIn(b"new", read(self.target))          # exe 已换
+        ui = os.path.join(self.appdir, "webui", "dist", "index.html")
+        self.assertEqual(read(ui), b"new-ui")             # 静态资源也换
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.appdir, "webui", "dist", "assets", "app.js")))
+        self.assertEqual(US.read_installed_version(), "1.0.1")
+
+    def test_partial_package_updates_only_listed_files(self):
+        """部分包（只带 webui）是合法发布形态：不能因为"没有 exe"就拒绝。
+
+        截图实测：服务端上传的包只有 `webui/dist/index.html`；客户端应只覆盖
+        这个文件、保留旧 exe，然后照常重启。
+        """
+        import zipfile
+
+        partial = os.path.join(self.tmp, "ui-only.zip")
+        with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("webui/dist/index.html", "partial-ui")
+        job_path = os.path.join(self.tmp, "job-ui.json")
+        US.write_job(self._job(package=partial,
+                               md5=hashlib.md5(read(partial)).hexdigest()),
+                     job_path)
+        rc = UA.run_job_file(job_path, log=lambda *a, **k: None)
+        self.assertEqual(rc, 0)
+        ui = os.path.join(self.appdir, "webui", "dist", "index.html")
+        self.assertEqual(read(ui), b"partial-ui")
+        self.assertIn(b"old", read(self.target))     # exe 原样保留
+
+    def test_partial_package_without_installed_exe_is_rejected(self):
+        """没有旧 exe 又收到部分包 → 装完就没程序可跑了，必须在落盘前拒绝。"""
+        import zipfile
+
+        os.remove(self.target)
+        partial = os.path.join(self.tmp, "ui-only2.zip")
+        with zipfile.ZipFile(partial, "w") as zf:
+            zf.writestr("webui/dist/index.html", "x")
+        job_path = os.path.join(self.tmp, "job-ui2.json")
+        US.write_job(self._job(package=partial,
+                               md5=hashlib.md5(read(partial)).hexdigest()),
+                     job_path)
+        rc = UA.run_job_file(job_path, log=lambda *a, **k: None)
+        self.assertEqual(rc, 2)
+        ui = os.path.join(self.appdir, "webui", "dist", "index.html")
+        self.assertEqual(read(ui), b"old-ui")        # 一个文件都没动
+
+    def test_non_pe_exe_in_zip_is_rejected(self):
+        import zipfile
+
+        bad = os.path.join(self.tmp, "badpe.zip")
+        with zipfile.ZipFile(bad, "w") as zf:
+            zf.writestr("XFlySimClient.exe", "<html>404</html>")
+        job_path = os.path.join(self.tmp, "job3.json")
+        US.write_job(self._job(package=bad,
+                               md5=hashlib.md5(read(bad)).hexdigest()),
+                     job_path)
+        rc = UA.run_job_file(job_path, log=lambda *a, **k: None)
+        self.assertEqual(rc, 2)
+        self.assertIn(b"old", read(self.target))
+
+    def test_deflated_zip_with_pe_is_accepted(self):
+        """真实打包工具默认 deflate；预检不能因为压缩就判成"不是 PE"。"""
+        import zipfile
+
+        new_exe = os.path.join(self.tmp, "d.exe")
+        make_pe(new_exe, b"deflated")
+        pkg = os.path.join(self.tmp, "deflate.zip")
+        with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(new_exe, "XFlySimClient.exe")
+        job_path = os.path.join(self.tmp, "job-deflate.json")
+        US.write_job(self._job(package=pkg,
+                               md5=hashlib.md5(read(pkg)).hexdigest()),
+                     job_path)
+        rc = UA.run_job_file(job_path, log=lambda *a, **k: None)
+        self.assertEqual(rc, 0)
+        self.assertIn(b"deflated", read(self.target))
+
+    def test_wrapper_directory_is_stripped(self):
+        """把 dist 文件夹右键压缩 → 包内是 `XFlySimClientClient/…`，必须剥壳。
+
+        不剥的话 exe 会落到子目录，重启的还是旧 exe（用户看到"更新成功但版本没变"）。
+        """
+        import zipfile
+
+        new_exe = os.path.join(self.tmp, "w.exe")
+        make_pe(new_exe, b"wrapped")
+        pkg = os.path.join(self.tmp, "wrapped.zip")
+        with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(new_exe, "XFlySimClient-v1.0.1/XFlySimClient.exe")
+            zf.writestr("XFlySimClient-v1.0.1/webui/dist/index.html", "wrapped-ui")
+        job_path = os.path.join(self.tmp, "job-wrap.json")
+        US.write_job(self._job(package=pkg,
+                               md5=hashlib.md5(read(pkg)).hexdigest()),
+                     job_path)
+        rc = UA.run_job_file(job_path, log=lambda *a, **k: None)
+        self.assertEqual(rc, 0)
+        self.assertIn(b"wrapped", read(self.target))
+        self.assertEqual(
+            read(os.path.join(self.appdir, "webui", "dist", "index.html")),
+            b"wrapped-ui")
+        self.assertFalse(os.path.isdir(
+            os.path.join(self.appdir, "XFlySimClient-v1.0.1")))
+
+    def test_zero_byte_exe_reports_the_real_reason(self):
+        """截图里的失败：包里 exe 是 0 字节，必须直接说明而不是笼统"不是 PE"。"""
+        import zipfile
+
+        pkg = os.path.join(self.tmp, "zero.zip")
+        with zipfile.ZipFile(pkg, "w") as zf:
+            zf.writestr("XFlySimClient.exe", b"")
+        job_path = os.path.join(self.tmp, "job-zero.json")
+        US.write_job(self._job(package=pkg,
+                               md5=hashlib.md5(read(pkg)).hexdigest()),
+                     job_path)
+        rc = UA.run_job_file(job_path, log=lambda *a, **k: None)
+        self.assertEqual(rc, 2)
+        res = US.read_result()
+        self.assertFalse(res["ok"])
+        self.assertIn("0 字节", res.get("message", ""))
+        self.assertIn(b"old", read(self.target))
+
+    def test_job_roundtrip_keeps_package_fields(self):
+        job_path = os.path.join(self.tmp, "job4.json")
+        US.write_job(self._job(link="https://host/pkg.zip"), job_path)
+        back = US.read_job(job_path)
+        self.assertEqual(back.mode, "package")
+        self.assertEqual(back.root, self.appdir)
+        self.assertEqual(back.component, "client")
+        self.assertEqual(back.link, "https://host/pkg.zip")
+
+    def test_read_job_rejects_unknown_mode(self):
+        job_path = os.path.join(self.tmp, "job5.json")
+        US.write_job(self._job(), job_path)
+        with open(job_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["mode"] = "carrier-pigeon"
+        with open(job_path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        with self.assertRaises(US.UpdateError):
+            US.read_job(job_path)
 
 
 if __name__ == "__main__":

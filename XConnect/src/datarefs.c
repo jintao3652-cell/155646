@@ -1324,31 +1324,38 @@ void build_flight_data(char* out, int size) {
 /* ---------------- 诊断转储 / dataref 扫描 ---------------- */
 
 /* ToLiss/机型自定义应答机校准转储（前缀 "xpdrv:"）。
- * 每秒输出全部候选 dataref 的原始值（浮点，%.3g），不依赖"变化检测"——
- * 无论值是整数枚举还是连续浮点，旋钮拨动都会体现在转储中。
+ * 每秒检查一次全部候选 dataref 的原始值（浮点，%.3g），**仅在值变化时**
+ * 落一行日志 —— 旋钮拨动立即体现在转储中，而静止时不产生任何 I/O
+ * （旧实现无条件每秒一行，与校准无关的巡航时段也在持续写盘）。
  * 用于标定数值→标签映射（如 XPDRPower 0/1/2/3 对应 OFF/STBY/AUTO/ON）。 */
 void dump_xpdr_values(void) {
     static double last_dump = -1.0;
+    static char last_line[256] = "";
+    char line[256];
     const double now = xc_now_sec();
     if (now - last_dump < 1.0) return;
     last_dump = now;
-    xconnect_logf("xpdrv: sys=%.3g pwr=%.3g tcm=%.3g tca=%.3g alt=%.3g "
-                  "x1=%.3g x2=%.3g x3=%.3g x4=%.3g tcstat=%.3g "
-                  "anim(sys=%.3g pwr=%.3g alt=%.3g mode=%.3g)",
-                  dref_float(g_drefs[DR_XPDR_SYS]),
-                  dref_float(g_drefs[DR_XPDR_PWR]),
-                  dref_float(g_drefs[DR_XPDR_TCAS_MODE]),
-                  dref_float(g_drefs[DR_XPDR_TCAS_ALT]),
-                  dref_float(g_drefs[DR_XPDR_ALTITUDE]),
-                  dref_float(g_drefs[DR_XPDR_1]),
-                  dref_float(g_drefs[DR_XPDR_2]),
-                  dref_float(g_drefs[DR_XPDR_3]),
-                  dref_float(g_drefs[DR_XPDR_4]),
-                  dref_float(g_drefs[DR_TCAS_STATUS]),
-                  dref_float(g_drefs[DR_CKPT_XPDR_SYS]),
-                  dref_float(g_drefs[DR_CKPT_XPDR_PWR]),
-                  dref_float(g_drefs[DR_CKPT_XPDR_ALT]),
-                  dref_float(g_drefs[DR_CKPT_XPDR_MODE]));
+    snprintf(line, sizeof(line),
+             "sys=%.3g pwr=%.3g tcm=%.3g tca=%.3g alt=%.3g "
+             "x1=%.3g x2=%.3g x3=%.3g x4=%.3g tcstat=%.3g "
+             "anim(sys=%.3g pwr=%.3g alt=%.3g mode=%.3g)",
+             dref_float(g_drefs[DR_XPDR_SYS]),
+             dref_float(g_drefs[DR_XPDR_PWR]),
+             dref_float(g_drefs[DR_XPDR_TCAS_MODE]),
+             dref_float(g_drefs[DR_XPDR_TCAS_ALT]),
+             dref_float(g_drefs[DR_XPDR_ALTITUDE]),
+             dref_float(g_drefs[DR_XPDR_1]),
+             dref_float(g_drefs[DR_XPDR_2]),
+             dref_float(g_drefs[DR_XPDR_3]),
+             dref_float(g_drefs[DR_XPDR_4]),
+             dref_float(g_drefs[DR_TCAS_STATUS]),
+             dref_float(g_drefs[DR_CKPT_XPDR_SYS]),
+             dref_float(g_drefs[DR_CKPT_XPDR_PWR]),
+             dref_float(g_drefs[DR_CKPT_XPDR_ALT]),
+             dref_float(g_drefs[DR_CKPT_XPDR_MODE]));
+    if (strcmp(line, last_line) == 0) return;   /* 无变化：不写盘 */
+    snprintf(last_line, sizeof(last_line), "%s", line);
+    xconnect_logf("xpdrv: %s", line);
 }
 
 /* dataref 扫描：枚举全部已注册 dataref，把名称含应答机/TCAS 关键词的路径

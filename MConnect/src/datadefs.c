@@ -429,6 +429,96 @@ void datadefs_fill_ai_parts(AiPartsRaw* out, int gear_down,
         out->throttle[i] = (engines_mask & (1u << i)) ? throttle_ratio : 0.0;
 }
 
+/* LIGHT ON STATES 位定义（与 SimConnect SDK 的 Lights 枚举一致）。
+ * 读写共用：读取侧用于 AUX 遥测，写入侧用于 DEF_AI_LIGHTS 掩码。 */
+#define LT_BIT_NAV     0
+#define LT_BIT_BEACON  1
+#define LT_BIT_LANDING 2
+#define LT_BIT_TAXI    3
+#define LT_BIT_STROBE  4
+#define LT_BIT_RECOG   6
+#define LT_BIT_WING    7
+#define LT_BIT_LOGO    8
+#define LT_BIT_CABIN   9
+
+/* ---------------- AI 灯光总线 / 发动机燃烧位 ---------------- */
+
+/* 本项目的 6 位灯掩码（bit0 beacon … bit5 logo）→ MSFS LIGHT ON STATES 位。
+ * 位定义见上方 LT_BIT_*（FSX/MSFS SDK 的 Lights 枚举）。 */
+static long lights_to_mask(unsigned light_bits)
+{
+    long m = 0;
+    if (light_bits & (1u << 0)) m |= 1L << LT_BIT_BEACON;
+    if (light_bits & (1u << 1)) m |= 1L << LT_BIT_LANDING;
+    if (light_bits & (1u << 2)) m |= 1L << LT_BIT_TAXI;
+    if (light_bits & (1u << 3)) m |= 1L << LT_BIT_NAV;
+    if (light_bits & (1u << 4)) m |= 1L << LT_BIT_STROBE;
+    if (light_bits & (1u << 5)) m |= 1L << LT_BIT_LOGO;
+    return m;
+}
+
+int datadefs_register_ai_lights(void) {
+    HRESULT hr;
+    if (!g_sc_handle) return -1;
+    hr = add(g_sc_handle, DEF_AI_LIGHTS, "LIGHT ON STATES", "Mask",
+             SC_DATATYPE_INT32);
+    if (FAILED(hr)) {
+        xc_logf("datadefs: AI lights definition failed hr=0x%08lx "
+                "(light mask channel disabled)", (unsigned long)hr);
+        return -1;
+    }
+    xc_logf("datadefs: AI lights definition ready (%d bytes)",
+            (int)sizeof(AiLightsRaw));
+    return 0;
+}
+
+int datadefs_write_ai_lights(DWORD object_id, unsigned mask) {
+    AiLightsRaw raw;
+    HRESULT hr;
+    if (!g_sc_handle || !g_sc.SetDataOnSimObject || !object_id) return -1;
+    raw.light_mask = lights_to_mask(mask);
+    hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
+                                 object_id, DEF_AI_LIGHTS, 1,
+                                 (DWORD)sizeof(AiLightsRaw), &raw);
+    return SUCCEEDED(hr) ? 0 : 1;
+}
+
+int datadefs_register_ai_engine(void) {
+    HRESULT hr = S_OK;
+    int i;
+    if (!g_sc_handle) return -1;
+    for (i = 1; i <= 4; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "GENERAL ENG COMBUSTION:%d", i);
+        hr |= add(g_sc_handle, DEF_AI_ENGINE, name, "Bool", SC_DATATYPE_INT32);
+    }
+    if (FAILED(hr)) {
+        xc_logf("datadefs: AI engine definition failed hr=0x%08lx "
+                "(engine on/off channel disabled)", (unsigned long)hr);
+        return -1;
+    }
+    xc_logf("datadefs: AI engine definition ready (%d bytes)",
+            (int)sizeof(AiEngineRaw));
+    return 0;
+}
+
+int datadefs_write_ai_engines(DWORD object_id, unsigned engines_on,
+                              int engine_count) {
+    AiEngineRaw raw;
+    HRESULT hr;
+    int i;
+    if (!g_sc_handle || !g_sc.SetDataOnSimObject || !object_id) return -1;
+    if (engine_count < 1) engine_count = 1;
+    if (engine_count > 4) engine_count = 4;
+    memset(&raw, 0, sizeof(raw));
+    for (i = 0; i < engine_count; ++i)
+        raw.combustion[i] = (engines_on & (1u << i)) ? 1 : 0;
+    hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
+                                 object_id, DEF_AI_ENGINE, 1,
+                                 (DWORD)sizeof(AiEngineRaw), &raw);
+    return SUCCEEDED(hr) ? 0 : 1;
+}
+
 /* ---------------- 辅助遥测（可选字段，失败不影响主遥测） ----------------
  *
  * flight_id / COM RECEIVE:n / 扩展灯光（LOGO/WING/RECOGNITION/CABIN）。
@@ -456,16 +546,7 @@ typedef struct {
 } FlightAuxPkt;
 #pragma pack(pop)
 
-/* LIGHT ON STATES 位定义（与 SimConnect SDK 的 Lights 枚举一致） */
-#define LT_BIT_NAV     0
-#define LT_BIT_BEACON  1
-#define LT_BIT_LANDING 2
-#define LT_BIT_TAXI    3
-#define LT_BIT_STROBE  4
-#define LT_BIT_RECOG   6
-#define LT_BIT_WING    7
-#define LT_BIT_LOGO    8
-#define LT_BIT_CABIN   9
+/* LIGHT ON STATES 的位定义已提到文件上方（读写共用，见 LT_BIT_*）。
 
 /* 逐灯 Bool ∨ 掩码位：只增不减。
  * 为什么用"或"而不是"以掩码为准"：掩码在部分机模上恒 0（不实现），

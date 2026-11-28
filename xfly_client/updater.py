@@ -24,7 +24,7 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
 from urllib.parse import quote, urljoin, urlparse
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from .logutil import DailyLogWriter, default_log_dir, format_log_line, redact
 from .version import CLIENT_VERSION
@@ -35,6 +35,11 @@ UPDATER_VERSION = "1.0.0"
 INSTALLED_FILE = "xupdate-installed.json"
 DEFAULT_MANIFEST = os.path.join("update", "manifest.json")
 COMPONENTS = ("client", "xconnect", "mconnect")
+
+# 统一的 User-Agent：站点前置 Cloudflare 会**403 掉没有 UA 的请求**
+# （实测裸 urlopen：403；带任意常规 UA：200）。所有更新/软件中心的下载
+# 都必须走这个，否则表现为"接口明明在、客户端报检查失败"。
+USER_AGENT = f"XFlySim-Client/{CLIENT_VERSION}"
 _HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _MAX_FILE = 2 * 1024 ** 3          # 单文件上限 2 GB（插件包远小于此）
 _CHUNK = 1 << 20
@@ -269,7 +274,12 @@ def default_fetch(url: str, timeout: int = 20) -> bytes:
         with open(path, "rb") as f:
             return f.read(_MAX_FILE + 1)
     try:
-        with urlopen(url, timeout=timeout) as r:
+        req = Request(url, headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json, application/zip, */*",
+            "Cache-Control": "no-cache",
+        })
+        with urlopen(req, timeout=timeout) as r:
             data = r.read(_MAX_FILE + 1)
     except Exception as e:
         raise UpdateError(f"download failed: {redact(url)} ({e})") from e

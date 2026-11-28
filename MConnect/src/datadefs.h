@@ -42,6 +42,18 @@
  * 拆开后：主包长度固定，LVar 读不到只影响 A350 灯光覆盖。 */
 #define DEF_INI_LIGHTS  9
 #define REQ_INI_LIGHTS  9
+/* AI 灯光总线（LIGHT ON STATES 掩码写入）。
+ * 为什么需要它：按 ObjectID 发 `*_LIGHTS_ON/OFF` 事件在 MSFS 上对注入 AI
+ * 不一定生效（事件默认作用于用户机），而模拟器的 AI 逻辑还会按昼夜**自动
+ * 点灯**——实测夜里对方上报灯光全灭，本机却看到着陆灯亮着。总线掩码是
+ * 权威状态，能把它按回去。与事件通道互为备份，任一可用即可。 */
+#define DEF_AI_LIGHTS   10
+/* AI 发动机燃烧位（GENERAL ENG COMBUSTION:1..4）。
+ * 为什么需要它：AICreate 出来的 AI 飞机**引擎默认就是运转的**，只写油门
+ * 杆不会熄火 —— 对方冷舱停着，本机却在听它怠速；对象一旦被重建，声音
+ * 立刻从头再来一遍，听起来就是"一卡一卡"。把燃烧位按对端 engines 掩码
+ * 写下去，才是真正的引擎开关。 */
+#define DEF_AI_ENGINE   11
 
 /* AI 飞机位置写入结构。**字段顺序必须与 ai_define_position() 完全一致**，
  * 否则 SetDataOnSimObject 会报 SIZE_MISMATCH。
@@ -63,7 +75,7 @@ typedef struct {
 } AiPoseRaw;
 
 /* AI 部件写入结构。字段顺序必须与 datadefs_register_ai_parts() 一致。
- * 全部 FLOAT64；灯不走这里（SimVar 只读），走 TransmitClientEvent。 */
+ * 全部 FLOAT64；灯走 DEF_AI_LIGHTS 掩码 + TransmitClientEvent 双通道。 */
 typedef struct {
     double gear_handle;       /* Bool 0/1 */
     double flaps_left;        /* Percent Over 100, 0..1 */
@@ -71,6 +83,17 @@ typedef struct {
     double spoilers;          /* Percent Over 100, 0..1 */
     double throttle[4];       /* Percent Over 100, 0..1，按引擎掩码 */
 } AiPartsRaw;
+
+/* LIGHT ON STATES 掩码写入（INT32，单位 Mask）。
+ * 位定义与读取侧一致：0 NAV 1 BEACON 2 LANDING 3 TAXI 4 STROBE 8 LOGO。 */
+typedef struct {
+    long light_mask;
+} AiLightsRaw;
+
+/* 发动机燃烧位写入（INT32 × 4，0/1）。 */
+typedef struct {
+    long combustion[4];
+} AiEngineRaw;
 
 /* 本机数据快照（从 SIMOBJECT_DATA 解析出的原始值，未做协议换算） */
 typedef struct {
@@ -172,6 +195,20 @@ void datadefs_fill_ai_parts(AiPartsRaw* out, int gear_down,
                             int flaps_pct, int spoilers_out,
                             unsigned engines_mask, int engine_count,
                             double throttle_ratio);
+
+/* 注册 AI 灯光总线写入定义（DEF_AI_LIGHTS）。返回 0 成功。 */
+int  datadefs_register_ai_lights(void);
+
+/* 注册 AI 发动机燃烧位写入定义（DEF_AI_ENGINE）。返回 0 成功。 */
+int  datadefs_register_ai_engine(void);
+
+/* 写 AI 对象的 LIGHT ON STATES 掩码。位按 LT_BIT_* 约定。
+ * 返回 0 成功；非 0 = 该 SimVar 对 AI 对象不可写（调用方应停用本通道）。 */
+int  datadefs_write_ai_lights(DWORD object_id, unsigned mask);
+
+/* 写 AI 对象的发动机燃烧位（engines_on 位0..3 = 1..4 号发）。 */
+int  datadefs_write_ai_engines(DWORD object_id, unsigned engines_on,
+                               int engine_count);
 
 /* 处理 SIMCONNECT_RECV_SIMOBJECT_DATA（由派发回调转交）。 */
 void datadefs_on_simobject_data(const void* pkt, DWORD cbData);
