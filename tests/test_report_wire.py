@@ -65,6 +65,16 @@ class TestPlaneInfoWire(unittest.TestCase):
         s.airline_icao = ""
         self.assertIn("AIRLINE=CCA", s._pi_line("SERVER"))
 
+    def test_clear_fix_stops_position_reporting_gate(self):
+        """桥断开必须清 _has_fix：否则 @/VI/^ 持续广播最后已知位置
+        —— 对端会看到一架永远停在原地的僵尸飞机。"""
+        s = _session()
+        s.update_flight_state(31.0, 121.0, 1000, 250, 0, 0, 0, 0,
+                              "N", "2000")
+        self.assertTrue(s._has_fix)
+        s.clear_fix()
+        self.assertFalse(s._has_fix)
+
 
 class TestFullAccWire(unittest.TestCase):
     def _prime(self, s: FsdSession) -> None:

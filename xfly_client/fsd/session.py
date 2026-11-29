@@ -100,6 +100,16 @@ class FsdSession:
         self._vs_fpm = 0.0
         self._on_ground = False
         self._gear_deploy = 0.0
+        # ---- 位置保真（见 docs/位置保真-三家对拍与整改.md）----
+        # 速度向量（m/s，+东/+上/+南）与角速度（rad/s）；冻结时强制清零。
+        self._vel_ms = (0.0, 0.0, 0.0)
+        self._rates_rad = (0.0, 0.0, 0.0)
+        self._vel_valid = False
+        self._sim_paused = False
+        self._sim_replay = False
+        # 前轮实际转角（度）。桥没给时用 gear_deploy 的 0/1 兜底：
+        # 1.0 度在视觉上就是直轮，不会把前轮掰歪。
+        self._nose_gear_deg = 0.0
 
         # 服务器不一定支持 ^ / #SB VI；收到 004 Syntax error 时按最近发送的
         # 报文类型自动关闭，避免 5Hz 错误刷屏。
@@ -395,7 +405,13 @@ class FsdSession:
                             xpdr_mode: str, squawk: str,
                             on_ground: bool = False,
                             alt_agl_ft: float = -1.0, vs_fpm: float = 0.0,
-                            gear_deploy: float = 0.0) -> None:
+                            gear_deploy: float = 0.0,
+                            vel_ms: tuple = (0.0, 0.0, 0.0),
+                            rates_rad: tuple = (0.0, 0.0, 0.0),
+                            vel_valid: bool = False,
+                            paused: bool = False,
+                            replay: bool = False,
+                            nose_gear_deg: float | None = None) -> None:
         self._lat = lat
         self._lon = lon
         self._alt_ft = alt_true_ft
@@ -409,7 +425,37 @@ class FsdSession:
         self._vs_fpm = vs_fpm
         self._on_ground = on_ground
         self._gear_deploy = gear_deploy
+        # 速度向量/角速度：只在"模拟器真的在推进"时采信。
+        # 冻结（暂停/回放）时模拟器会把 local_v* 停在最后一帧，照抄出去就是
+        # 给对端一个"还在飞"的错误依据 —— xPilot 用零速包、vPilot 3.1.0 用
+        # "Zero out velocities when paused"，都是同一个修法。
+        #
+        # vel_valid=False（桥没采到速度）：**退回"地速×航向"合成**，而不是
+        # 报零速。零速会被对端当成"它停住了"，比一个近似的方向更糟。
+        if paused or replay:
+            self._vel_ms = (0.0, 0.0, 0.0)
+            self._rates_rad = (0.0, 0.0, 0.0)
+            self._vel_valid = True          # "确实没在动"，这是可信的零
+        else:
+            self._vel_ms = tuple(vel_ms)
+            self._rates_rad = tuple(rates_rad)
+            self._vel_valid = bool(vel_valid)
+        self._sim_paused = bool(paused)
+        self._sim_replay = bool(replay)
+        if nose_gear_deg is not None:
+            # 桥给了真实前轮转角就用它（xPilot 同款字段）；坏值忽略
+            v = float(nose_gear_deg)
+            if -90.0 < v < 90.0:
+                self._nose_gear_deg = v
         self._has_fix = True
+
+    def clear_fix(self) -> None:
+        """数据源（桥）断开：停位置上报。
+
+        `@`/`#SB VI`/`^` 都以 _has_fix 为闸。桥断开后模拟器数据不再更新，
+        继续上报等于把最后已知位置每 5s 广播一次 —— 对端会看到一架永远
+        停在原地的"僵尸飞机"。桥重连后的第一帧飞行数据会重新置位。"""
+        self._has_fix = False
 
     # ---------- 机模配置 ACC 上报（swift 机制） ----------
 
@@ -728,16 +774,39 @@ class FsdSession:
             # swift 的 ^ 视觉位置：200ms 一次（不判断服务器能力，先发）
             if (self._has_fix and self._link.connected
                     and not self._visual_pos_disabled and now >= next_vis):
-                h = math.radians(self._heading_deg)
-                gs_ms = self._gs_kt * 0.514444
                 agl = self._alt_agl_ft if self._alt_agl_ft >= 0.0 else 0.0
-                nose = 1.0 if (self._on_ground or self._gear_deploy > 0.5) else 0.0
+                # 前轮转角：有真值就用真值（度），否则退回"放下/收起"的 0/1
+                if self._nose_gear_deg:
+                    nose = self._nose_gear_deg
+                else:
+                    nose = 1.0 if (self._on_ground or self._gear_deploy > 0.5) else 0.0
+                vx, vy, vz = self._vel_ms
+                pr, hr, br = self._rates_rad
+                # 冻结兜底：update_flight_state 已经清过一次，这里再清一次，
+                # 防止"暂停前最后一帧"的速度被留在一个不经过 update 的路径上。
+                if self._sim_paused or self._sim_replay:
+                    vx = vy = vz = 0.0
+                    pr = hr = br = 0.0
+                elif not self._vel_valid:
+                    # 桥没采到速度（老 XP / MSFS AUX 未注册）：退回"地速×航向"
+                    # 合成。方向是近似值（侧风时偏），但**非零**——比报零速好，
+                    # 零速会让对端以为飞机原地停住。
+                    h = math.radians(self._heading_deg)
+                    gs_ms = self._gs_kt * 0.514444
+                    vx = gs_ms * math.sin(h)
+                    vy = self._vs_fpm * 0.00508
+                    vz = -gs_ms * math.cos(h)
+                    pr = hr = br = 0.0
+                still = (abs(vx) + abs(vy) + abs(vz) < 1e-4
+                         and abs(pr) + abs(hr) + abs(br) < 1e-6)
                 self._send(pk.visual_position(
                     self.callsign, self._lat, self._lon,
                     float(self._alt_ft), agl, self._pbh,
-                    gs_ms * math.sin(h), self._vs_fpm * 0.00508,
-                    -gs_ms * math.cos(h), 0.0, 0.0, 0.0, nose))
-                next_vis = now + VISUAL_POSITION_INTERVAL
+                    vx, vy, vz, pr, hr, br, nose))
+                # 静止时降频到 1 Hz（swift 干脆停发并只发一包 stopped）。
+                # 目的不是省带宽，而是让对端明确"最后一个样本就是零速"，
+                # 不能靠反复发同样的零速包来维持"在动"的错觉。
+                next_vis = now + (1.0 if still else VISUAL_POSITION_INTERVAL)
             # swift 的 #SB VI 中间位置：1s 一次，给对端更密的插值样本
             if (self._has_fix and self._link.connected
                     and not self._interim_pos_disabled and now >= next_interim):

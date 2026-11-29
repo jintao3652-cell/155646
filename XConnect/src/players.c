@@ -22,6 +22,31 @@ static double lerp_angle(double a, double b, double t) {
     return a + angle_delta(a, b) * t;
 }
 
+/* 经度插值：必须在 [-180,180] 上走最短弧。
+ *
+ * 旧实现直接 lerp(a->lon, b->lon)，跨 180° 经线（如 179.9 → -179.9）会插出
+ * 一条 359.8° 的弧 —— 模型在地球另一侧，5 秒内横穿太平洋再被拉回。
+ * great_circle_m() 用的是 haversine，跳变判定本身是对的（不会误吸附），
+ * 所以这种航段一定走插值分支，也就一定会看到绕球。
+ *
+ * swift 用归一化向量空间的样条天然免疫；我们保持线性插值，但把经度差先
+ * 归一化到 (-180,180] —— 等价效果，两行代码。 */
+static double lerp_lon(double a, double b, double t) {
+    double d = b - a;
+    double v;
+    while (d > 180.0) d -= 360.0;
+    while (d < -180.0) d += 360.0;
+    v = a + d * t;
+    while (v > 180.0) v -= 360.0;
+    while (v < -180.0) v += 360.0;
+    return v;
+}
+
+/* 速度向量 → (dlat, dlon, dalt) 的每秒变化量。
+ * X-Plane 轴系：x=+东, y=+上, z=+南。纬度北增 → dlat = -vz；经度东增 → dlon = +vx。
+ * 这个换算必须和上行 `^` 包的约定一致，否则对端推算方向会反。 */
+#define M_PER_DEG_LAT 111320.0
+
 /* 大圆距离（米），Haversine。用于判定网络跳变。 */
 static double great_circle_m(const PositionFix* a, const PositionFix* b) {
     const double r = 6371000.0;
@@ -48,7 +73,10 @@ const PositionFix* fix_at(const Player* p, int i) {
  * 同时以 EWMA 更新帧到达平均间隔（供自适应渲染滞后使用）。 */
 void push_fix(Player* p, double lat, double lon, double alt_m,
               double heading, double pitch, double roll, double gs,
-              double agl_m, int on_ground, double now) {
+              double agl_m, int on_ground,
+              double vx, double vy, double vz,
+              double p_rate, double q_rate, double r_rate,
+              int has_vel, double now) {
     const PositionFix* newest = fix_at(p, 0);
     PositionFix* slot;
 
@@ -72,6 +100,13 @@ void push_fix(Player* p, double lat, double lon, double alt_m,
             n->gs = gs;
             n->agl = agl_m;
             n->on_ground = on_ground;
+            /* 位置没变也要刷新速度：悬停/停机时速度从非零落到 0 正是一次
+             * "位置不变但状态变了"的更新，丢掉它就等于让对端一直按旧速度外推。 */
+            if (has_vel) {
+                n->vx = vx; n->vy = vy; n->vz = vz;
+                n->p_rate = p_rate; n->q_rate = q_rate; n->r_rate = r_rate;
+                n->has_vel = 1;
+            }
             return;
         }
     }
@@ -99,6 +134,9 @@ void push_fix(Player* p, double lat, double lon, double alt_m,
     slot->gs = gs;
     slot->agl = agl_m;
     slot->on_ground = on_ground;
+    slot->vx = vx; slot->vy = vy; slot->vz = vz;
+    slot->p_rate = p_rate; slot->q_rate = q_rate; slot->r_rate = r_rate;
+    slot->has_vel = has_vel;
     slot->ts = now;
 }
 
@@ -130,11 +168,80 @@ static void snap_to(const PositionFix* f, Player* p) {
 static void lerp_fix_to(const PositionFix* a, const PositionFix* b,
                         double t, Player* p) {
     p->cur_lat = lerp(a->lat, b->lat, t);
-    p->cur_lon = lerp(a->lon, b->lon, t);
+    p->cur_lon = lerp_lon(a->lon, b->lon, t);   /* 跨 ±180° 走最短弧 */
     p->cur_alt = lerp(a->alt, b->alt, t);
     p->cur_heading = lerp_angle(a->heading, b->heading, t);
     p->cur_pitch = lerp(a->pitch, b->pitch, t);
     p->cur_roll = lerp(a->roll, b->roll, t);
+}
+
+/* vPilot/xPilot 式误差收敛（vPilot 3.0.7 "Fix rubber banding bug"）：
+ * 断流恢复/外推耗尽后，渲染点从当前位置向目标按 τ=AI_CONVERGE_SEC
+ * 指数收敛（帧率无关：alpha = 1-exp(-dt/τ)，dt 按 0.25s 限幅防卡顿帧
+ * 一步到位），而不是瞬移。大跳（>SNAP_DIST_M，重连/重生）仍瞬移。 */
+static void converge_to(Player* p, const PositionFix* target, double now) {
+    PositionFix cur;
+    double dt, alpha, dist;
+
+    memset(&cur, 0, sizeof(cur));
+    cur.lat = p->cur_lat;
+    cur.lon = p->cur_lon;
+    dist = great_circle_m(&cur, target);
+    if (dist > SNAP_DIST_M) {
+        snap_to(target, p);           /* 重连/重生：瞬移 */
+        p->last_conv_ts = now;
+        return;
+    }
+    if (p->last_conv_ts <= 0.0 || now <= p->last_conv_ts)
+        dt = 0.05;                    /* 首步：按一帧计 */
+    else {
+        dt = now - p->last_conv_ts;
+        if (dt > 0.25) dt = 0.25;
+    }
+    p->last_conv_ts = now;
+    alpha = 1.0 - exp(-dt / AI_CONVERGE_SEC);
+    p->cur_lat += (target->lat - p->cur_lat) * alpha;
+    p->cur_lon = lerp_lon(p->cur_lon, target->lon, alpha);
+    p->cur_alt += (target->alt - p->cur_alt) * alpha;
+    p->cur_heading = lerp_angle(p->cur_heading, target->heading, alpha);
+    p->cur_pitch += (target->pitch - p->cur_pitch) * alpha;
+    p->cur_roll += (target->roll - p->cur_roll) * alpha;
+}
+
+/* 速度是否可信：起飞/降落数据、遥测脏值不参与外推。
+ * 上限取 400 m/s（≈ 780 kt，协和级余量）与 3 rad/s（≈ 172°/s）。 */
+static int velocity_plausible(const PositionFix* f) {
+    const double v = fabs(f->vx) + fabs(f->vy) + fabs(f->vz);
+    const double r = fabs(f->p_rate) + fabs(f->q_rate) + fabs(f->r_rate);
+    return v <= 400.0 * 3.0 && r <= 9.0;
+}
+
+/* 用遥测速度向量外推（swift / xPilot 的做法）。
+ *
+ * 相比"沿最近两帧位移方向匀速外推"，它不把弦当切线：转弯中两帧连线的方向
+ * 系统性偏向内侧，速度向量才是真实切线。角速度同理，姿态也能推进。
+ *
+ * X-Plane 轴系：x=+东, y=+上, z=+南 → dlat = -vz·dt，dlon = +vx·dt。 */
+static void extrapolate_by_velocity(const PositionFix* f, double ahead, Player* p) {
+    const double d2r = 3.14159265358979323846 / 180.0;
+    const double coslat = cos(f->lat * d2r);
+    double dlon = 0.0;
+
+    if (fabs(coslat) > 1e-6)
+        dlon = f->vx * ahead / (M_PER_DEG_LAT * coslat);
+
+    p->cur_lat = f->lat - f->vz * ahead / M_PER_DEG_LAT;
+    p->cur_lon = lerp_lon(f->lon, f->lon + dlon, 1.0);
+    /* 在地面时不按垂直速度推算高度：轮挡/滑行时 vy 是噪声，推出去就是"陷地/悬空" */
+    p->cur_alt = f->on_ground ? f->alt : f->alt + f->vy * ahead;
+    p->cur_heading = f->heading + f->r_rate * ahead / d2r;
+    p->cur_pitch = f->pitch + f->q_rate * ahead / d2r;
+    p->cur_roll = f->roll + f->p_rate * ahead / d2r;
+
+    while (p->cur_lon > 180.0) p->cur_lon -= 360.0;
+    while (p->cur_lon < -180.0) p->cur_lon += 360.0;
+    while (p->cur_heading >= 360.0) p->cur_heading -= 360.0;
+    while (p->cur_heading < 0.0) p->cur_heading += 360.0;
 }
 
 /* 核心：按时间轴计算当前渲染位置。
@@ -171,9 +278,17 @@ void interpolate_player(Player* p, double now) {
     }
 
     older = fix_at(p, 1);
-    if (older && great_circle_m(older, newest) > SNAP_DIST_M) {
-        snap_to(newest, p);   /* 网络跳变/重生：不做长距离滑行 */
-        return;
+    if (older) {
+        const double d = great_circle_m(older, newest);
+        const double dt = newest->ts - older->ts;
+        /* 跳变判据：纯距离阈值 + 物理速度阈值。
+         * 只按距离（原 60 km）会把"换机场/重载机模前移动 59 km"当成正常位移
+         * 一路插值过去；只按速度又会在两帧间隔极小时误判，所以 dt 太小不做
+         * 速度判定。 */
+        if (d > SNAP_DIST_M || (dt >= 0.05 && d / dt > SNAP_SPEED_MPS)) {
+            snap_to(newest, p);   /* 网络跳变/重生：不做长距离滑行 */
+            return;
+        }
     }
     if (!older) {
         snap_to(newest, p);
@@ -196,24 +311,42 @@ void interpolate_player(Player* p, double now) {
         }
     }
 
-    /* 4) t_render 早于最旧帧：停在最旧帧等待窗口推进（不向过去外推，避免倒跳） */
+    /* 4) t_render 早于最旧帧：断流恢复 → 向最旧帧收敛而非瞬移
+     *    （不向过去外推，避免倒跳） */
     oldest = fix_at(p, p->fix_count - 1);
     if (oldest && t_render < oldest->ts) {
-        snap_to(oldest, p);
+        converge_to(p, oldest, now);
         return;
     }
 
-    /* 5) t_render 越过最新帧（下一帧迟到）：沿最近两帧短时外推，
-     *    超过 EXTRAP_MAX_SEC 视为数据停滞 → 停在最新帧 */
-    seg_dt = newest->ts - older->ts;
-    if (seg_dt > 1e-6 && t_render > newest->ts &&
+    /* 5) t_render 越过最新帧（下一帧迟到）：短时外推，超过 EXTRAP_MAX_SEC
+     *    视为数据停滞 → 停在最新帧。
+     *
+     *    优先用遥测速度向量（`^` 携带）。没有速度（对端只发 @/VI）才退回
+     *    "最近两帧匀速外推"。两者都不做无界外推 —— swift 失联后也是停住。 */
+    if (t_render > newest->ts &&
         t_render - newest->ts <= EXTRAP_MAX_SEC) {
-        lerp_fix_to(older, newest, (t_render - older->ts) / seg_dt, p);
-        return;
+        /* 地面低速不外推（与 MConnect 同构）：滑行转弯中直行外推会切出
+         * 滑行道边。低速原地保持肉眼无感；着陆滑跑不受此限。 */
+        if (newest->on_ground && newest->gs < GROUND_EXTRAP_HOLD_KT) {
+            snap_to(newest, p);
+            p->last_conv_ts = now;
+            return;
+        }
+        const double ahead = t_render - newest->ts;
+        if (newest->has_vel && velocity_plausible(newest)) {
+            extrapolate_by_velocity(newest, ahead, p);
+            return;
+        }
+        seg_dt = newest->ts - older->ts;
+        if (seg_dt > 1e-6) {
+            lerp_fix_to(older, newest, (t_render - older->ts) / seg_dt, p);
+            return;
+        }
     }
 
-    /* 数据停滞：停在最新帧，不做无界外推 */
-    snap_to(newest, p);
+    /* 数据停滞：向最新帧收敛，不做无界外推（vPilot 式防橡皮筋） */
+    converge_to(p, newest, now);
 }
 
 /* ---------------- CSL 渲染驱动 ---------------- */
@@ -228,6 +361,12 @@ void update_players(double now) {
      * 限流后玩家模型在 ~2 秒内陆续出现（20Hz），单帧最多卡一次；
      * 同变体的 OBJ 又有缓存（csl.c obj cache），实际大多数是缓存命中秒开。 */
     int new_loads = 0;
+    /* 本机位置 dataref（显示范围门用；缓存 FindDataRef 结果） */
+    static XPLMDataRef s_own_lat_ref = NULL, s_own_lon_ref = NULL;
+    if (!s_own_lat_ref) {
+        s_own_lat_ref = XPLMFindDataRef("sim/flightmodel/position/latitude");
+        s_own_lon_ref = XPLMFindDataRef("sim/flightmodel/position/longitude");
+    }
     static XPLMDataRef s_sim_time_ref = NULL;
     static XPLMDataTypeID s_sim_time_type = xplmType_Unknown;
     if (!s_sim_time_ref) {
@@ -254,6 +393,7 @@ void update_players(double now) {
     for (i = 0; i < PLAYER_MAX; i++) {
         Player* p = &g_players[i];
         const PositionFix* f;
+        int range_ok = 1;   /* 本机位置不可用时不设门 */
         if (!p->active) continue;
 
         /* 超时清理：无活跃玩家时循环体为空，遍历开销可忽略 */
@@ -262,9 +402,40 @@ void update_players(double now) {
             p->active = 0;
             continue;
         }
+
+        /* 显示范围门（借鉴 vPilot 默认 40nm 绘制距离，见 AI_DRAW_DIST_M）：
+         * 已加载实例超出释放阈值（42nm，含滞回）→ 释放（回范围内自动
+         * 重载）；未加载的在创建门外不加载。玩家表项保留，机型/涂装
+         * 缓存不动。 */
+        f = fix_at(p, 0);
+        if (s_own_lat_ref && s_own_lon_ref && f) {
+            PositionFix own;
+            double dist;
+            memset(&own, 0, sizeof(own));
+            own.lat = XPLMGetDatad(s_own_lat_ref);
+            own.lon = XPLMGetDatad(s_own_lon_ref);
+            dist = great_circle_m(f, &own);
+            if (p->model.inst_count > 0 && dist > AI_DRAW_REMOVE_M) {
+                xconnect_logf("csl: %s 超出绘制距离 %.0fkm（>40nm），"
+                              "释放实例（回范围内自动重载）",
+                              p->callsign, dist / 1000.0);
+                csl_release_node(&p->model);
+                p->model.tried = 0;
+            } else if (p->model.inst_count <= 0 &&
+                       dist > AI_DRAW_DIST_M &&
+                       now - p->last_range_log > 60.0) {
+                p->last_range_log = now;
+                xconnect_logf("csl: %s 在绘制距离外 %.0fkm，不加载 CSL",
+                              p->callsign, dist / 1000.0);
+            }
+            range_ok = (dist <= AI_DRAW_DIST_M);
+        }
+
         if (p->model.inst_count <= 0) {
             if (!p->model.tried) {
-                if (new_loads >= 1) continue;   /* 本 tick 加载预算已用完，下帧再试 */
+                if (!range_ok) {
+                    /* 绘制距离外：不加载也不置 tried，回范围自动重载 */
+                } else if (new_loads >= 1) continue;   /* 本 tick 加载预算已用完，下帧再试 */
                 new_loads++;
                 csl_load(&p->model, p->icao, p->family, p->airline, p->reg,
                          p->callsign);
@@ -380,7 +551,7 @@ void update_players(double now) {
             spoiler = (p->has_parts && p->spoilers_out) ? 1.0f : 0.0f;
             anim[5] = spoiler;
             anim[6] = spoiler;
-            if (p->has_parts) {
+            if (p->has_parts && p->has_lights) {
                 anim[14] = (p->lights & 4u) ? 1.0f : 0.0f;   /* taxi    */
                 anim[15] = (p->lights & 2u) ? 1.0f : 0.0f;   /* landing */
                 /* 防撞灯/频闪灯由插件闪烁：CSL 的灯对象只跟随开关，
@@ -392,13 +563,21 @@ void update_players(double now) {
                 anim[18] = (p->lights & 8u) ? 1.0f : 0.0f;   /* nav     */
                 anim[35] = (p->lights & 32u) ? 1.0f : 0.0f;  /* logo    */
             } else {
-                /* 没有 ACC 的客户端：维持原启发值（全亮），至少夜里可见 */
+                /* 没有 ACC/灯光数据的客户端：维持原启发值（全亮），至少夜里可见 */
                 anim[14] = 1.0f;
                 anim[15] = 1.0f;
                 anim[16] = 1.0f;
                 anim[17] = 1.0f;
                 anim[18] = 1.0f;
                 anim[35] = 1.0f;
+            }
+            /* 前轮转向：libxplanemp/controls/nws_ratio 是 -1..1 的比例，
+             * 满偏约 ±70°（xPilot 发的是度，这里换算成比例给 CSL）。 */
+            {
+                double nws = p->nose_gear_deg / 70.0;
+                if (nws > 1.0) nws = 1.0;
+                if (nws < -1.0) nws = -1.0;
+                anim[19] = (float)nws;
             }
 
             /* 轮胎转动/压缩/触地：由地速与 on_ground 驱动 */
@@ -442,12 +621,33 @@ void update_players(double now) {
                 default:  rpm = 1200.0; break;
                 }
 
-                /* 推力比例：优先用远端 ACC 的 throttle_ratio（任务：机组推油门
-                 * 时对端扇叶/推力观感跟着变）。未上报（旧客户端）时维持 0.8 兜底。 */
-                anim[9] = any_engine
-                              ? (float)((p->has_parts && p->has_throttle)
-                                        ? p->throttle : 0.8)
-                              : 0.0f;
+                /* 推力比例：优先用远端 ACC 的转速百分比（rpm_pct）推导
+                 * （rpm/70 → 0..1，与 MConnect 同一映射；swift 已验证的
+                 * 接收端做法），其次 throttle_ratio，都未上报时维持 0.8 兜底。
+                 * 只有当**所有运转中的**引擎都带 rpm 时才启用 —— 半真半假
+                 * （有的发真实、有的发兜底）比统一兜底更糟。 */
+                {
+                    unsigned running = p->has_parts
+                                           ? ((unsigned)p->engines_on & 0xFFu) : 0u;
+                    double thrust = -1.0;
+                    if (p->has_parts && running != 0 &&
+                        (p->rpm_known & running) == running) {
+                        double t = 0.0;
+                        for (i = 0; i < 4; ++i) {
+                            if (!(running & (1u << i))) continue;
+                            double ti = p->eng_rpm[i] / 70.0;
+                            if (ti > t) t = ti;
+                        }
+                        if (t < 0.0) t = 0.0;
+                        if (t > 1.0) t = 1.0;
+                        thrust = t;
+                    }
+                    anim[9] = any_engine
+                                  ? (float)((thrust >= 0.0) ? thrust
+                                            : ((p->has_parts && p->has_throttle)
+                                                   ? p->throttle : 0.8))
+                                  : 0.0f;
+                }
                 /* CSL OBJ 的 ANIM_rotate 周期有 0.1/0.9/1/5s 多种，
                  * 必须传累计运行时间让 OBJ 自己取模。 */
                 anim[34] = any_engine ? (float)sim_time : 0.0f;
@@ -456,8 +656,19 @@ void update_players(double now) {
                     int on = p->has_parts
                                  ? ((p->engines_on >> i) & 1)
                                  : any_engine;
+                    /* 转速缩放：该发带 rpm_pct 时按真实转速缩放扇叶速度
+                     * （怠速慢转、起飞全速）。角度仍按类型基准计算 ——
+                     * 扇叶在这个转速区间本就是糊的，缩放角度没有视觉收益，
+                     * 反而会在 rpm 变化时因为非积分而跳变。 */
+                    float scale = 1.0f;
+                    if (on && i < 4 && (p->rpm_known & (1u << i))) {
+                        double r = p->eng_rpm[i];
+                        if (r < 0.0) r = 0.0;
+                        if (r > 100.0) r = 100.0;
+                        scale = (float)(0.2 + 0.8 * (r / 100.0));
+                    }
                     float ang = on ? (float)fmod(now * rpm, 360.0) : 0.0f;
-                    float spd = on ? (float)(rpm / 60.0) : 0.0f;
+                    float spd = on ? (float)(rpm / 60.0) * scale : 0.0f;
                     int ai, si, pi;
                     if (i == 0) {
                         ai = 23; si = 25; pi = 21;   /* [0] 与通用键 */
@@ -483,19 +694,36 @@ void update_players(double now) {
         }
         /* 4-13 操纵面/推力/反推、19-33 轮胎/风扇/触地：保持 0 */
 
-        /* 地面吸附：远程上报的高度是飞机参考点（重心）海拔，而 X-CSL 模型原点
-         * 在轮胎接地点；且部分客户端（swift/旧 SB）上报的是气压/指示高度基准，
-         * QNH 偏离 1013 时与真高可差数百英尺 —— 直接渲染就会"整机悬空"。
-         * 因此：
-         *   1) 遥测 onGround 为真且速度不高 → 忽略高度偏差，直接落到地形高度；
-         *      遥测 AGL（^/#SL/#ST 包）≈0 也视为在地面；
-         *   2) 否则近地（AGL ≤ GROUND_CLAMP_AGL_M）同样贴地，消除重心偏移；
-         *   3) 地形探针仅在地面/近地场景调用（巡航目标跳过，省开销）。
-         */
+        /* 模型锚点：远程上报的高度是**飞机参考点**（重心）海拔，而 CSL 模型
+         * 原点在**轮胎接地点**，两者差一个 CG 高度（窄体 ~2 m、宽体 ~4 m）。
+         *
+         * 旧做法是"只要 AGL ≤ 8 m 就把高度改成地形高度"，能治悬空，但把着陆
+         * 最后 26 ft 的垂直轨迹整段抹平（接地率、接地点、拉平曲线全错），低空
+         * 通场/悬停还会被吸到地面。三家都不这么做：
+         *   - vPilot：static_cg_height 进 ACCONFIG，ground clamping 用 AGL + CG；
+         *   - swift ：verticalOffsetsMeters + groundFactor，向模拟器要地形与 CG。
+         * 现在改成：**上报高度不动**，只在确定在地面时把模型下移一个 CG；
+         * 地形探针降级为"防下陷保底"（alt 低于地形才抬），不再改写正常高度。 */
         {
             double alt = p->cur_alt;
             int ground = f->on_ground ? 1 : 0;
             if (!ground && f->agl >= 0.0 && f->agl <= 1.5) ground = 1;
+
+            /* CG 高度：优先用对端自报的 AGL —— 它表示"对端参考点离地多高"，
+             * 停机时恰好等于**它那套 CSL 模型**的轮胎接地点偏移，比任何静态表准。
+             * 其次用 roster 的 cg_height（vPilot static_cg_height 语义），
+             * 都没有才回退默认值。 */
+            if (ground) {
+                double cg;
+                if (f->agl > 0.05 && f->agl < 12.0) {
+                    cg = f->agl;
+                } else if (p->has_cg && p->cg_height > 0.0) {
+                    cg = p->cg_height;
+                } else {
+                    cg = GROUND_ANCHOR_CG_M;
+                }
+                alt -= cg;
+            }
 
             if (ground || f->gs < 80.0 || p->cur_alt < 300.0) {
                 int hit;
@@ -515,24 +743,19 @@ void update_players(double now) {
                  * 首次探针成功时 terrain 未初始化，AGL/贴地判断读到随机值。 */
                 terrain = p->probe_msl;
                 if (hit) {
-                    double agl = alt - terrain;
-                    double snapped = 0.0;
-                    if (ground && f->gs < GROUND_SNAP_MAX_GS &&
-                        agl > -GROUND_SNAP_WINDOW_M && agl < GROUND_SNAP_WINDOW_M) {
-                        snapped = agl;
-                        alt = terrain;   /* onGround：以地形为准（压掉高度基准偏差） */
-                    } else if (agl <= GROUND_CLAMP_AGL_M &&
-                               agl > -GROUND_CLAMP_SINK_M) {
-                        snapped = agl;
-                        alt = terrain;   /* 近地：消除重心/接地点偏移 */
-                    }
-                    /* 偏差较大时留痕（节流 10s），便于确认"机组悬空"是否被修正 */
-                    if (snapped != 0.0 && fabs(snapped) > 15.0 &&
-                        now - p->last_snap_log > 10.0) {
-                        p->last_snap_log = now;
-                        xconnect_logf("ground-snap %s agl=%.0fm -> terrain "
-                                      "(onGround=%d gs=%.0f)",
-                                      p->callsign, snapped, ground, f->gs);
+                    /* 保底钳制：锚点后仍明显穿地才抬到地形。
+                     * 不再"无条件 alt = terrain" —— 那会吃掉真实垂直轨迹。 */
+                    double sunk = terrain - alt;
+                    if (sunk > GROUND_FLOOR_TOL_M) {
+                        alt = terrain;
+                        if (now - p->last_snap_log > 10.0) {
+                            p->last_snap_log = now;
+                            xconnect_logf("ground-floor %s sunk=%.1fm "
+                                          "(onGround=%d gs=%.0f cg=%.1f)",
+                                          p->callsign, sunk, ground, f->gs,
+                                          (p->has_cg ? p->cg_height
+                                                     : GROUND_ANCHOR_CG_M));
+                        }
                     }
                 }
             }

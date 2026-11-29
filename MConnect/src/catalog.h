@@ -79,6 +79,11 @@ int  catalog_ready(void);
 /* 条目数量（诊断用）。 */
 int  catalog_count(void);
 
+/* 指定来源（CAT_SRC_FSLTL/AIG/OTHER）的条目数，0 = 该库还没扫到。
+ * 初始加载门用：偏好库一条都没有时不创建 AI，避免"先用别的库建出来、
+ * 偏好库条目到达后又整架删除重建"的翻模 churn。 */
+int  catalog_source_count(int source);
+
 /* 目录内容版本号：任何条目新增/字段补全/模型库偏好变化都会推高。
  * 调用方（players.c 的模型变更检测）用它判断"上次的匹配结果是否仍然
  * 有效"，身份与版本都没变时直接复用，省掉对 1.2 万条目录的重复扫描。 */

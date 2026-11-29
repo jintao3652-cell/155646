@@ -236,3 +236,6 @@ assets/.workbuddy/
 *diagnostics*.json
 # 发布打包产物（pack_release / 手工打包，不入库）
 MConnect.zip
+.pylibs/
+build_pyi.log
+build_upd.log

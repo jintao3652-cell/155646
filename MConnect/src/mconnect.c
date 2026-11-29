@@ -196,7 +196,14 @@ static void jstr(const Json* obj, const char* key, char* dst, int cap) {
 }
 
 /* 解析客户端下发的 canonical parts（与 XConnect 完全同一 schema）。
- * 只在网络线程调用，持 g_players_lock；不碰 SimConnect。 */
+ * 只在网络线程调用，持 g_players_lock；不碰 SimConnect。
+ *
+ * ⚠️ has_parts 只在**真实部件键**（lights/gear_down/flaps_pct/
+ * spoilers_out/throttle_ratio/engines）出现时置位。roster 里永远带 parts
+ * 对象（guessed 源也有 engine_count/gear_type 这些档案字段）——旧逻辑
+ * 无条件 has_parts=1，导致没发 ACC 的机组被按"全 0 部件"写入：灯全灭、
+ * 引擎被写熄火、襟翼恒 0。has_parts=0 时部件写入全部跳过，AI 对象由
+ * 模拟器自主管理（按飞行阶段自己放起落架/襟翼/灯光），观感正确。 */
 static void parse_player_parts(const Json* el, Player* p) {
     const Json* parts = json_get(el, "parts");
     const Json* lights;
@@ -205,9 +212,9 @@ static void parse_player_parts(const Json* el, Player* p) {
     double v;
     unsigned mask = 0;
     unsigned emask = 0;
+    int real = 0;
 
     if (!parts || parts->type != JSON_OBJ) return;
-    p->has_parts = 1;
 
     lights = json_get(parts, "lights");
     if (lights && lights->type == JSON_OBJ) {
@@ -218,38 +225,68 @@ static void parse_player_parts(const Json* el, Player* p) {
         if (jnum(lights, "strobe_on", &v) && v != 0.0) mask |= 16u;
         if (jnum(lights, "logo_on", &v) && v != 0.0) mask |= 32u;
         p->lights = mask;
+        real = 1;
     }
     if (jnum(parts, "gear_down", &v)) {
         p->gear_down = v != 0.0;
         p->has_gear = 1;
+        real = 1;
     }
     if (jnum(parts, "flaps_pct", &v)) {
         int fp = (int)(v + 0.5);
         if (fp < 0) fp = 0;
         if (fp > 100) fp = 100;
         p->flaps_pct = fp;
+        real = 1;
     }
-    if (jnum(parts, "spoilers_out", &v)) p->spoilers_out = v != 0.0;
+    if (jnum(parts, "spoilers_out", &v)) {
+        p->spoilers_out = v != 0.0;
+        real = 1;
+    }
     /* 远端油门（ACC throttle_ratio 0..1）：写 AI 引擎油门杆 */
     if (jnum(parts, "throttle_ratio", &v)) {
         if (v < 0.0) v = 0.0;
         if (v > 1.0) v = 1.0;
         p->throttle = v;
         p->has_throttle = 1;
+        real = 1;
     }
 
     engines = json_get(parts, "engines");
     if (engines && engines->type == JSON_OBJ) {
         for (e = engines->child; e; e = e->next) {
             int idx;
+            double rpm;
             if (!e->key || e->type != JSON_OBJ) continue;
             idx = atoi(e->key);
             if (idx >= 1 && idx <= 8 &&
                 jnum(e, "on", &v) && v != 0.0)
                 emask |= 1u << (idx - 1);
+            /* vPilot 3.12.0 / swift 0.16.0 起 ACC engines 值带转速百分比
+             * （swift 键名 rpm_pct，整数 0..100，来源 GENERAL ENG PCT MAX
+             * RPM）。收到就存下 —— 接收端推导油门杆位驱动引擎声音/转速
+             * （AI 不能直写转速，swift 已验证路径）；没带的引擎 rpm_known
+             * 位不置，该发走油门 0.8 兜底。 */
+            if (idx >= 1 && idx <= 4 &&
+                (jnum(e, "rpm_pct", &rpm) || jnum(e, "rpm", &rpm) ||
+                 jnum(e, "n1", &rpm)) &&
+                rpm >= 0.0 && rpm <= 100.0) {
+                p->eng_rpm[idx - 1] = rpm;
+                p->rpm_known |= 1u << (idx - 1);
+            }
         }
         p->engines_on = emask;
+        real = 1;
     }
+    /* static_cg_height（vPilot 3.3.1 起 ACC 携带，英尺）：地面钳制用
+     * CG 高度把轮子精确放到地面（alt = 场面标高 + CG），而不是把 CG
+     * 当轮子埋掉起落架下半截。 */
+    if (jnum(parts, "static_cg_height", &v) && v > 0.0 && v < 40.0) {
+        p->static_cg_height_ft = v;
+        p->has_static_cg = 1;
+    }
+    p->has_parts = real;
+
     if (jnum(parts, "engine_count", &v)) {
         int n = (int)(v + 0.5);
         p->engine_count = (n >= 0 && n <= 8) ? n : 0;
@@ -259,9 +296,10 @@ static void parse_player_parts(const Json* el, Player* p) {
     jstr(parts, "parts_source", p->parts_source, sizeof(p->parts_source));
 
     if (g_verbose_flag)
-        xc_logf("parts: %s src=%s gear=%d(has=%d) flaps=%d eng=%d/%d(%s) lights=%u",
+        xc_logf("parts: %s src=%s real=%d gear=%d(has=%d) flaps=%d "
+                "eng=%d/%d(%s) lights=%u",
                 p->callsign, p->parts_source[0] ? p->parts_source : "-",
-                p->gear_down, p->has_gear, p->flaps_pct,
+                real, p->gear_down, p->has_gear, p->flaps_pct,
                 (int)p->engines_on, p->engine_count,
                 p->engine_type[0] ? p->engine_type : "?", p->lights);
 }
@@ -284,6 +322,10 @@ static void handle_player_list(const Json* root) {
         double lat = 0, lon = 0, alt_ft = 0, pitch = 0, bank = 0, hdg = 0, gs = 0;
         double agl_ft = -1.0;
         int on_ground = 0;
+        /* 对端速度向量/角速度（`^` 携带，协议轴系 +东/+上/+南） */
+        double vx = 0, vy = 0, vz = 0;
+        double p_rate = 0, q_rate = 0, r_rate = 0;
+        int has_vel_seen = 0;
 
         if (!el) continue;
         jstr(el, "callsign", callsign, sizeof(callsign));
@@ -352,6 +394,20 @@ static void handle_player_list(const Json* root) {
         jnum(el, "ground_speed", &gs);
         if (jnum(el, "altitude_agl", &v) && v >= 0.0) agl_ft = v;
         if (jnum(el, "on_ground", &v)) on_ground = v != 0.0;
+        /* 速度向量与角速度（对端 `^` 携带）。has_vel 必须与三个分量一起看：
+         * 只发 @/VI 的对端没有速度，客户端会显式送 has_vel=false。 */
+        {
+            double nv = 0.0;
+            int has_vel = 0;
+            if (jnum(el, "has_vel", &v)) has_vel = v != 0.0;
+            if (jnum(el, "vx", &nv)) vx = nv;
+            if (jnum(el, "vy", &nv)) vy = nv;
+            if (jnum(el, "vz", &nv)) vz = nv;
+            if (jnum(el, "p_rate", &nv)) p_rate = nv;
+            if (jnum(el, "q_rate", &nv)) q_rate = nv;
+            if (jnum(el, "r_rate", &nv)) r_rate = nv;
+            has_vel_seen = has_vel ? 1 : 0;
+        }
         parse_player_parts(el, p);
 
         /* 机型串清洗：他机可能发 "B738/W"、"b738 " 这类脏值 */
@@ -373,7 +429,8 @@ static void handle_player_list(const Json* root) {
         p->roster_miss = 0;
         p->last_seen = now;
         push_fix(p, lat, lon, alt_ft * 0.3048, hdg, pitch, bank, gs,
-                 agl_ft * 0.3048, on_ground, now);
+                 agl_ft * 0.3048, on_ground,
+                 vx, vy, vz, p_rate, q_rate, r_rate, has_vel_seen, now);
         updated++;
     }
     LOCK_LEAVE(g_players_lock);
@@ -500,6 +557,25 @@ static void serve_http_snapshot(net_sock_t sock) {
             xc_logf("http: roster snapshot served players=%d", n);
             s_last_logged = n;
             s_last_log_t = xc_now_sec();
+        }
+        /* 心跳（60s 一条）：区分"overlay JS 根本没在轮询"（InGameMarkers
+         * 覆盖页没被 MSFS 加载 —— layout.json 尺寸/日期不符、MSFS 未重启
+         * 都会导致，症状是呼号标签永不显示）和"在轮询但没有玩家"。
+         * 排查呼号不显示时先看这条。 */
+        {
+            static int s_polls_since_beat = 0;
+            static double s_last_beat = 0.0;
+            s_polls_since_beat++;
+            if (s_last_beat <= 0.0 || xc_now_sec() - s_last_beat >= 60.0) {
+                if (s_polls_since_beat > 0)
+                    xc_logf("http: overlay 轮询存活（60s 内 %d 次，players=%d）",
+                            s_polls_since_beat, n);
+                else if (control_labels_overlay_on())
+                    xc_logf("http: overlay 60s 内零轮询 —— InGameMarkers 页面"
+                            "未加载或 MSFS 未重启，呼号标签不会显示");
+                s_polls_since_beat = 0;
+                s_last_beat = xc_now_sec();
+            }
         }
     }
 }

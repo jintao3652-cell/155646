@@ -208,10 +208,16 @@ def visual_position(callsign: str, lat: float, lon: float,
     """`^` 视觉位置（每 200ms，swift VISUPDATE/Velocity 协议）。
 
     格式：^呼号:lat:lon:altTrue:altAGL:pbh:vx:vy:vz:pitchRate:hdgRate:bankRate:noseGear
+
+    轴系（与 X-Plane 一致，也与 swift/xPilot 一致）：vx=+东、vy=+上、vz=+南。
+    **不要用 `地速 × 航向` 合成**速度：侧风、大迎角、转弯时方向就是错的，
+    对端拿这个向量做 dead-reckoning 会越推越偏。真值在 `local_vx/vy/vz`。
+
+    角速度单位 rad/s（swift 线序里是 pitch → heading → bank）。
     """
     return (f"^{callsign}:{lat:.7f}:{lon:.7f}:{alt_true_ft:.2f}:"
-            f"{alt_agl_ft:.2f}:{int(pbh)}:{vx_ms:.1f}:{vy_ms:.1f}:{vz_ms:.1f}:"
-            f"{pitch_rate:.2f}:{heading_rate:.2f}:{bank_rate:.2f}:"
+            f"{alt_agl_ft:.2f}:{int(pbh)}:{vx_ms:.4f}:{vy_ms:.4f}:{vz_ms:.4f}:"
+            f"{pitch_rate:.4f}:{heading_rate:.4f}:{bank_rate:.4f}:"
             f"{nose_gear:.2f}")
 
 

@@ -9,6 +9,9 @@
 
 Player g_players[PLAYER_MAX];
 
+/* 详细日志开关（mconnect.c 定义，--verbose）。 */
+extern int g_verbose_flag;
+
 /* AI 创建请求 ID 池：从 1000 起，与固定请求 ID（1/3/4）错开，
  * 且每个玩家独占一段，回包时靠 request_id → 玩家槽位反查。 */
 #define AI_REQ_BASE 1000
@@ -24,6 +27,21 @@ DWORD players_next_request_id(void) {
  * 而全量扫描要 40s+；探针用内置 C172 即可）。 */
 static int g_skip_catalog_wait = 0;
 void players_set_probe_mode(int on) { g_skip_catalog_wait = on; }
+
+/* 探针富定义（DEF_AI_PROBE）能力：1 = 燃烧位/灯光掩码可回读。
+ * 必须在 players_on_probe_reply 之前声明（回包解析里用它门控回读比对）。 */
+static int g_ai_probe_tried = 0;
+static int g_ai_probe_ok = 0;
+
+/* 探针定义 ID：富定义注册成功用 DEF_AI_PROBE（可回读燃烧位/灯光掩码），
+ * 否则退回 DEF_AI_POS（仅存活/位置漂移探针）。 */
+static DWORD ai_probe_def_id(void) {
+    if (!g_ai_probe_tried) {
+        g_ai_probe_tried = 1;
+        g_ai_probe_ok = (datadefs_register_ai_probe() == 0);
+    }
+    return g_ai_probe_ok ? DEF_AI_PROBE : DEF_AI_POS;
+}
 
 /* ---------------- UNRECOGNIZED_ID 风暴检测 ----------------
  *
@@ -90,7 +108,10 @@ const PositionFix* fix_at(const Player* p, int i) {
 
 void push_fix(Player* p, double lat, double lon, double alt_m,
               double heading, double pitch, double roll, double gs,
-              double agl_m, int on_ground, double now) {
+              double agl_m, int on_ground,
+              double vx, double vy, double vz,
+              double p_rate, double q_rate, double r_rate,
+              int has_vel, double now) {
     const PositionFix* newest = fix_at(p, 0);
     PositionFix* slot;
 
@@ -117,7 +138,53 @@ void push_fix(Player* p, double lat, double lon, double alt_m,
     slot->gs = gs;
     slot->agl = agl_m;
     slot->on_ground = on_ground;
+    slot->vx = vx; slot->vy = vy; slot->vz = vz;
+    slot->p_rate = p_rate; slot->q_rate = q_rate; slot->r_rate = r_rate;
+    slot->has_vel = has_vel;
     slot->ts = now;
+}
+
+/* 经度插值走最短弧。跨 ±180° 时直接 lerp 会插出 359.8° 的弧 —— 模型出现在
+ * 地球另一侧（太平洋航线必现）。haversine 跳变判据本身是对的，所以这种航段
+ * 一定走插值分支，也就一定会绕球。 */
+static double lerp_lon(double a, double b, double t) {
+    double d = b - a;
+    double v;
+    while (d > 180.0) d -= 360.0;
+    while (d < -180.0) d += 360.0;
+    v = a + d * t;
+    while (v > 180.0) v -= 360.0;
+    while (v < -180.0) v += 360.0;
+    return v;
+}
+
+/* 速度是否可信（与 XConnect 同阈值） */
+static int velocity_plausible(const PositionFix* f) {
+    const double v = fabs(f->vx) + fabs(f->vy) + fabs(f->vz);
+    const double r = fabs(f->p_rate) + fabs(f->q_rate) + fabs(f->r_rate);
+    return v <= 1200.0 && r <= 9.0;
+}
+
+/* 用遥测速度向量外推：转弯中两帧连线是弦，速度向量才是切线。 */
+static void extrapolate_by_velocity(const PositionFix* f, double ahead, Player* p) {
+    const double d2r = 3.14159265358979323846 / 180.0;
+    const double coslat = cos(f->lat * d2r);
+    double dlon = 0.0;
+
+    if (fabs(coslat) > 1e-6)
+        dlon = f->vx * ahead / (M_PER_DEG_LAT * coslat);
+
+    p->cur_lat = f->lat - f->vz * ahead / M_PER_DEG_LAT;
+    p->cur_lon = lerp_lon(f->lon, f->lon + dlon, 1.0);
+    p->cur_alt = f->on_ground ? f->alt : f->alt + f->vy * ahead;
+    p->cur_heading = f->heading + f->r_rate * ahead / d2r;
+    p->cur_pitch = f->pitch + f->q_rate * ahead / d2r;
+    p->cur_roll = f->roll + f->p_rate * ahead / d2r;
+
+    while (p->cur_lon > 180.0) p->cur_lon -= 360.0;
+    while (p->cur_lon < -180.0) p->cur_lon += 360.0;
+    while (p->cur_heading >= 360.0) p->cur_heading -= 360.0;
+    while (p->cur_heading < 0.0) p->cur_heading += 360.0;
 }
 
 static double player_delay(const Player* p) {
@@ -144,11 +211,46 @@ static void snap_to(const PositionFix* f, Player* p) {
 static void lerp_fix_to(const PositionFix* a, const PositionFix* b,
                         double t, Player* p) {
     p->cur_lat = lerp(a->lat, b->lat, t);
-    p->cur_lon = lerp(a->lon, b->lon, t);
+    p->cur_lon = lerp_lon(a->lon, b->lon, t);
     p->cur_alt = lerp(a->alt, b->alt, t);
     p->cur_heading = lerp_angle(a->heading, b->heading, t);
     p->cur_pitch = lerp(a->pitch, b->pitch, t);
     p->cur_roll = lerp(a->roll, b->roll, t);
+}
+
+/* vPilot/xPilot 式误差收敛（vPilot 3.0.7 "Fix rubber banding bug"）：
+ * 断流恢复/外推耗尽后，渲染点从当前位置向目标按 τ=AI_CONVERGE_SEC
+ * 指数收敛（帧率无关：alpha = 1-exp(-dt/τ)，dt 按 0.25s 限幅防卡顿帧
+ * 一步到位），而不是瞬移 —— 瞬移正是"橡皮筋"观感的来源。逐帧调用
+ * 直到条件消失（修复点追上缓冲），交接处位置连续无缝。
+ * 大跳（>SNAP_DIST_M，重连/重生）仍然瞬移。 */
+static void converge_to(Player* p, const PositionFix* target, double now) {
+    PositionFix cur;
+    double dt, alpha, dist;
+
+    memset(&cur, 0, sizeof(cur));
+    cur.lat = p->cur_lat;
+    cur.lon = p->cur_lon;
+    dist = great_circle_m(&cur, target);
+    if (dist > SNAP_DIST_M) {
+        snap_to(target, p);           /* 重连/重生：瞬移 */
+        p->last_conv_ts = now;
+        return;
+    }
+    if (p->last_conv_ts <= 0.0 || now <= p->last_conv_ts)
+        dt = 0.05;                    /* 首步：按一帧计 */
+    else {
+        dt = now - p->last_conv_ts;
+        if (dt > 0.25) dt = 0.25;
+    }
+    p->last_conv_ts = now;
+    alpha = 1.0 - exp(-dt / AI_CONVERGE_SEC);
+    p->cur_lat += (target->lat - p->cur_lat) * alpha;
+    p->cur_lon = lerp_lon(p->cur_lon, target->lon, alpha);
+    p->cur_alt += (target->alt - p->cur_alt) * alpha;
+    p->cur_heading = lerp_angle(p->cur_heading, target->heading, alpha);
+    p->cur_pitch += (target->pitch - p->cur_pitch) * alpha;
+    p->cur_roll += (target->roll - p->cur_roll) * alpha;
 }
 
 void interpolate_player(Player* p, double now) {
@@ -157,7 +259,7 @@ void interpolate_player(Player* p, double now) {
     const PositionFix* oldest;
     const PositionFix* seg_a;
     const PositionFix* seg_b;
-    double t_render, seg_dt, t;
+    double t_render, seg_dt, t, ahead;
     int i;
 
     newest = fix_at(p, 0);
@@ -170,9 +272,13 @@ void interpolate_player(Player* p, double now) {
     }
 
     older = fix_at(p, 1);
-    if (older && great_circle_m(older, newest) > SNAP_DIST_M) {
-        snap_to(newest, p);
-        return;
+    if (older) {
+        const double d = great_circle_m(older, newest);
+        const double dt = newest->ts - older->ts;
+        if (d > SNAP_DIST_M || (dt >= 0.05 && d / dt > SNAP_SPEED_MPS)) {
+            snap_to(newest, p);
+            return;
+        }
     }
     if (!older) {
         snap_to(newest, p);
@@ -195,18 +301,37 @@ void interpolate_player(Player* p, double now) {
 
     oldest = fix_at(p, p->fix_count - 1);
     if (oldest && t_render < oldest->ts) {
-        snap_to(oldest, p);
+        /* 断流恢复：渲染点落后于缓冲 → 向最旧帧收敛而非瞬移 */
+        converge_to(p, oldest, now);
         return;
     }
 
-    seg_dt = newest->ts - older->ts;
-    if (seg_dt > 1e-6 && t_render > newest->ts &&
+    if (t_render > newest->ts &&
         t_render - newest->ts <= EXTRAP_MAX_SEC) {
-        lerp_fix_to(older, newest, (t_render - older->ts) / seg_dt, p);
-        return;
+        /* 地面低速不外推：包间隙按最后速度直行外推，滑行转弯中正好切出
+         * 跑道/滑行道边 —— 实测 CHH7956 脱离跑道时赶上断流，游戏内直行
+         * 冲出跑道上草地（站点航迹是正常脱离进机位的）。低速原地保持
+         * 肉眼无感，"拐弯拐到草地"明显错误；着陆滑跑 >此值时跑道是直的，
+         * 照常外推更自然，不受此限。 */
+        if (newest->on_ground && newest->gs < GROUND_EXTRAP_HOLD_KT) {
+            snap_to(newest, p);
+            return;
+        }
+        ahead = t_render - newest->ts;
+        /* 优先用遥测速度（`^` 携带）：转弯中两帧连线是弦，速度才是切线。 */
+        if (newest->has_vel && velocity_plausible(newest)) {
+            extrapolate_by_velocity(newest, ahead, p);
+            return;
+        }
+        seg_dt = newest->ts - older->ts;
+        if (seg_dt > 1e-6) {
+            lerp_fix_to(older, newest, (t_render - older->ts) / seg_dt, p);
+            return;
+        }
     }
 
-    snap_to(newest, p);
+    /* 外推耗尽（断流持续）：向最新帧收敛而非冻结后瞬移 */
+    converge_to(p, newest, now);
 }
 
 /* ---------------- 出生高度兜底 ----------------
@@ -245,6 +370,7 @@ static double players_ground_clamped_alt(const Player* p, const PositionFix* f,
                                          double alt_ft) {
     int have_field = 0;
     double field;
+    double target;
     double d;
 
     if (!f || !f->on_ground) return alt_ft;
@@ -253,10 +379,15 @@ static double players_ground_clamped_alt(const Player* p, const PositionFix* f,
     if (dist_m_latlon(f->lat, f->lon, g_flight.lat_deg, g_flight.lon_deg) > 12000.0)
         return alt_ft;                      /* 不在同一机场，不猜 */
     if (f->agl >= 0.0 && f->agl < 120.0) return alt_ft;   /* 有 AGL 且合理，信它 */
-    d = alt_ft - field;
+    /* vPilot 3.3.1/3.4.1 借鉴（static_cg_height + "Use static CG height
+     * for ground clamping"）：对端机模 CG 离地高度已知时，钳制目标 =
+     * 场面标高 + CG —— 轮子精确落地；否则把 CG 当轮子，起落架埋进
+     * 地面一小截（引擎吊舱被地形切掉）。 */
+    target = field + (p->has_static_cg ? p->static_cg_height_ft : 0.0);
+    d = alt_ft - target;
     if (d > 150.0 || d < -150.0) {
         /* 只在"明显不合理"时纠正；偏差小的照旧，避免人为跳变 */
-        return field;
+        return target;
     }
     return alt_ft;
 }
@@ -288,8 +419,18 @@ static void ai_remove(Player* p) {
     p->catalog_miss = 0;
     /* 新对象、新灯光、新部件：所有"已同步"状态作废 */
     p->lights_sent = LIGHTS_UNSYNCED;
+    p->lights_refresh_at = 0.0;
     p->parts_sent_valid = 0;
+    p->last_engine_write = 0.0;  /* 新对象引擎默认运转，燃烧位必须立刻下发 */
+    p->last_conv_ts = 0.0;
+    p->eng_rb_drift = 0;
+    p->light_rb_drift = 0;
+    p->flaps_rb_drift = 0;
+    p->spoiler_rb_drift = 0;
+    p->atcid_rb_drift = 0;
+    p->grace_flushed = 0;
     p->probe_pending = 0;
+    p->drift_strikes = 0;
     p->activated_at = 0.0;
 }
 
@@ -310,6 +451,37 @@ static void ai_create(Player* p) {
     const PositionFix* f = fix_at(p, 0);
 
     if (!g_sc_handle) return;
+
+    /* 初始加载门：偏好库（FSLTL/AIG）一条都没扫到时先不创建。
+     *
+     * 为什么：目录是增量扫描的，启动头几秒只有先扫到的库可用 —— 实测
+     * 23:15 会话：偏好已设 FSLTL，但创建时 FSLTL 条目还没扫到，匹配落到
+     * AIG（lvl=2 score=78）；9 秒后 FSLTL 条目到达 → model change → 整架
+     * 删除重建（翻模 churn，对象还经历了一轮异常风暴）。等首选库首批
+     * 条目到达（通常几秒）一次建成正确模型。
+     *
+     * 上限 15s：真没有该库就按现有目录建（匹配缺失时回退其它库），
+     * 避免重现旧问题 —— 在 `catalog_ready()`（全量扫完，40s+）之前
+     * 干等，"用户上线一分多钟才看到隔壁机组"。
+     * 1s 重查且**不动** catalog_miss 长退避：这是"再等等"，不是"匹配
+     * 失败"。 */
+    if (catalog_lib() != CAT_LIB_AUTO && !catalog_ready() &&
+        catalog_source_count(catalog_lib()) == 0) {
+        if (p->lib_wait_since <= 0.0) {
+            p->lib_wait_since = xc_now_sec();
+            xc_logf("ai: %s 等待首选库 %s 首批条目（最多 15s，避免先建后翻）",
+                    p->callsign, catalog_lib_name(catalog_lib()));
+        }
+        if (xc_now_sec() - p->lib_wait_since < 15.0) {
+            p->state = AI_STATE_FAILED;
+            p->retry_at = xc_now_sec() + 1.0;
+            return;
+        }
+        xc_logf("ai: %s 等待首选库超时 15s，按现有目录创建", p->callsign);
+        p->lib_wait_since = 0.0;
+    } else {
+        p->lib_wait_since = 0.0;
+    }
 
     /* 机型目录扫描未完成时**仍然立即创建**（用当前已有条目 + 内置兜底表）。
  *
@@ -381,7 +553,14 @@ static void ai_create(Player* p) {
             pos.Bank = f->roll;
             pos.Heading = f->heading;
             pos.OnGround = f->on_ground ? 1 : 0;
-            pos.Airspeed = (DWORD)(f->gs > 0.0 ? f->gs : 0.0);
+            /* vPilot 3.11.3 借鉴（Ross 完整复盘 "gear not being down for
+             * arrivals"）：INITPOSITION 的 Airspeed 高于机模上限
+             * （FSLTL A320 = 209kt）时，之后 GEAR_DOWN 事件/放轮动作
+             * 在 MSFS 2024 上被静默吞掉 —— 空中重建的飞机（巡航地速
+             * 400+kt）起落架从此放不下来。vPilot 的修复就是初始
+             * Airspeed 改 0；运动由我们 50Hz 的位置/速度写入接管，
+             * 这个值只在对象出生的头几百毫秒有物理意义。 */
+            pos.Airspeed = 0;
         }
         snprintf(p->spawn_tail, sizeof(p->spawn_tail), "%s", tail);
     }
@@ -466,20 +645,32 @@ void players_on_assigned_object(DWORD request_id, DWORD object_id) {
         p->activated_at = now;          /* 出生沉降：先让模型/LOD 流式加载 */
         p->probe_pending = 0;
         p->probe_sent = 0.0;
+        p->drift_strikes = 0;
+        /* AI 系统对"空中/移动中创建"的对象保留控制权：不先申请释放，
+         * SetDataOnSimObject 全部 S_OK 无效 —— 对象冻结在出生点，机组
+         * 飞走后残留（实测 FDX4599 反复冻结、CSN7556 卡在 ZBAA）。
+         * 申请控制权移交是 vPilot/xPilot 注入 AI 的标准流程。 */
+        if (g_sc.AIReleaseControl) {
+            DWORD rel = players_next_request_id();
+            HRESULT rhr = g_sc.AIReleaseControl(g_sc_handle, object_id, rel);
+            xc_logf("ai: %s release control req=%lu -> 0x%08lx",
+                    p->callsign, (unsigned long)rel, (unsigned long)rhr);
+        }
         xc_logf("ai: %s object assigned id=%lu (req=%lu) tail=\"%s\" title=\"%s\"",
                 p->callsign, (unsigned long)object_id,
                 (unsigned long)request_id, p->spawn_tail, p->model_title);
         return;
     }
-    xc_logf("ai: ASSIGNED_OBJECT_ID req=%lu id=%lu 无匹配玩家（可能已超时清理）",
-            (unsigned long)request_id, (unsigned long)object_id);
+    if (g_verbose_flag)
+        xc_logf("ai: ASSIGNED_OBJECT_ID req=%lu id=%lu 无匹配玩家"
+                "（可能已超时清理 / AIReleaseControl 回包）",
+                (unsigned long)request_id, (unsigned long)object_id);
 }
 
 /* ---------------- 存活探针 ---------------- */
 
 void players_on_probe_reply(DWORD request_id, const void* data, DWORD cbData) {
     int slot;
-    int i;
     if (request_id < AI_PROBE_REQ_BASE) return;
     slot = (int)(request_id - AI_PROBE_REQ_BASE);
     if (slot < 0 || slot >= PLAYER_MAX) return;
@@ -489,18 +680,128 @@ void players_on_probe_reply(DWORD request_id, const void* data, DWORD cbData) {
         if (p->active && p->object_id) {
             p->probe_pending = 0;
             p->probe_alive_seen++;
-            /* 顺手做一次"写入是否真的生效"的漂移诊断：回包里的位置是我们
-             * 刚写下去的值还是对象自己在飞？漂移大说明写入没落地。 */
-            if (cbData >= sizeof(AiPoseRaw) && p->probe_alive_seen % 15 == 0) {
+            /* 回读位置 vs 我们正在写入的位置：写入生效时两者只差毫秒级
+             * 传输延迟（几十米）。持续大偏差 = 对象被模拟器冻结（写入
+             * S_OK 但不动）——旧探针只检测"死对象"（无回包），冻结对象
+             * 会永远残留在出生点（实测 CSN7556 卡在 ZBAA，机组已飞走，
+             * 模型与呼号自然也"不在该在的位置"）。连续 2 次超阈值即
+             * 重建：ai_remove 先删不留残影，退避 2s 后在新位置重造。 */
+            if (cbData >= sizeof(SC_RECV_SIMOBJECT_DATA) - sizeof(DWORD) +
+                          sizeof(AiPoseRaw)) {
                 const AiPoseRaw* pose = (const AiPoseRaw*)data;
                 double dlat = fabs(pose->latitude - p->cur_lat);
                 double dlon = fabs(pose->longitude - p->cur_lon);
-                if (dlat > 0.01 || dlon > 0.01) {
-                    xc_logf("ai: %s 位置漂移 %.4f/%.4f°（写入可能未生效）",
-                            p->callsign, dlat, dlon);
+                /* 控制权移交宽限期内写入无效是正常的，不计数 */
+                if (xc_now_sec() - p->activated_at < AI_RELEASE_GRACE_SEC) {
+                    /* 宽限期：只等 */
+                } else if (dlat > AI_DRIFT_MAX_DEG || dlon > AI_DRIFT_MAX_DEG) {
+                    p->drift_strikes++;
+                    if (p->drift_strikes == 1 || p->drift_strikes % 15 == 0)
+                        xc_logf("ai: %s 位置漂移 %.4f/%.4f°（写入未生效，"
+                                "连续 %d 次）", p->callsign, dlat, dlon,
+                                p->drift_strikes);
+                    if (p->drift_strikes >= AI_DRIFT_REBUILD_STRIKES) {
+                        p->obj_deaths++;
+                        xc_logf("ai: %s 写入连续 %d 次未生效，重建对象 id=%lu"
+                                "（对象卡在 %.3f/%.3f）",
+                                p->callsign, p->drift_strikes,
+                                (unsigned long)p->object_id,
+                                pose->latitude, pose->longitude);
+                        ai_remove(p);
+                        p->state = AI_STATE_FAILED;
+                        p->retry_at = xc_now_sec() + 2.0;
+                        p->last_rebuild = xc_now_sec();
+                    }
+                } else {
+                    p->drift_strikes = 0;
                 }
             }
-            i = 0; (void)i;
+            /* 部件生效性回读（仅富探针 DEF_AI_PROBE）：写下去的引擎/灯状态
+             * 到底有没有被 AI 接受。SetDataOnSimObject 的 S_OK 只代表"请求
+             * 已排入"，被模拟器无视/盖回时 HRESULT 照样成功 —— 只有读回来
+             * 才能发现。漂移 → 清零 last_*_write 触发立刻重写（引擎连续
+             * 漂移还会升级 K 事件兜底，见 ai_write_engines）。宽限期内同样
+             * 不计数，避免把"控制权还没移交完"当成漂移。 */
+            if (g_ai_probe_ok && p->has_parts &&
+                cbData >= sizeof(SC_RECV_SIMOBJECT_DATA) - sizeof(DWORD) +
+                          sizeof(AiProbeRaw) &&
+                xc_now_sec() - p->activated_at >= AI_RELEASE_GRACE_SEC) {
+                const AiProbeRaw* rb = (const AiProbeRaw*)data;
+                unsigned actual_eng =
+                    (unsigned)((rb->combustion[0] ? 1u : 0u) |
+                               (rb->combustion[1] ? 2u : 0u) |
+                               (rb->combustion[2] ? 4u : 0u) |
+                               (rb->combustion[3] ? 8u : 0u));
+                if (actual_eng != (p->engines_on & 0xFu)) {
+                    p->eng_rb_drift++;
+                    p->last_engine_write = 0.0;   /* 下一帧立刻重写 */
+                    if (p->eng_rb_drift == 1 || p->eng_rb_drift % 15 == 0)
+                        xc_logf("ai: %s 燃烧位回读 0x%x ≠ 想写 0x%x（累计 %u 次，"
+                                "掩码写入疑似被模拟器无视）",
+                                p->callsign, actual_eng,
+                                p->engines_on & 0xFu, p->eng_rb_drift);
+                }
+                if (p->lights != datadefs_lights_from_mask(rb->light_mask)) {
+                    p->light_rb_drift++;
+                    p->last_light_write = 0.0;    /* 下一帧立刻重写 */
+                    if (p->light_rb_drift == 1 || p->light_rb_drift % 15 == 0)
+                        xc_logf("ai: %s 灯光回读 %08lx ≠ 想写 %u（累计 %u 次，"
+                                "掩码写入疑似被模拟器无视）",
+                                p->callsign, (unsigned long)rb->light_mask,
+                                p->lights, p->light_rb_drift);
+                }
+                /* 襟翼/扰流板回读：宽限期丢弃 + 模拟器盖回都表现为"回读
+                 * 偏离想写值"。漂移即作废一次去重状态 → 下一帧全量重写
+                 * （0.5Hz 的漂移驱动重写，远低于 10Hz 同值重灌 —— 不会
+                 * 复发 fycyc C919 起落架对每次写入都响应的问题）。 */
+                {
+                    double want_flaps = p->flaps_pct / 100.0;
+                    if (want_flaps < 0.0) want_flaps = 0.0;
+                    if (want_flaps > 1.0) want_flaps = 1.0;
+                    if (fabs(rb->flaps - want_flaps) > 0.02) {
+                        p->flaps_rb_drift++;
+                        p->parts_sent_valid = 0;   /* 下一帧全量重写部件 */
+                        if (p->flaps_rb_drift == 1 || p->flaps_rb_drift % 15 == 0)
+                            xc_logf("ai: %s 襟翼回读 %.2f ≠ 想写 %.2f（累计 %u 次，"
+                                    "写入疑似被模拟器丢弃/盖回）",
+                                    p->callsign, rb->flaps, want_flaps,
+                                    p->flaps_rb_drift);
+                    }
+                }
+                {
+                    double want_spoiler = p->spoilers_out ? 1.0 : 0.0;
+                    if (fabs(rb->spoilers - want_spoiler) > 0.05) {
+                        p->spoiler_rb_drift++;
+                        p->parts_sent_valid = 0;
+                        if (p->spoiler_rb_drift == 1 || p->spoiler_rb_drift % 15 == 0)
+                            xc_logf("ai: %s 扰流板回读 %.2f ≠ 想写 %.2f（累计 %u 次，"
+                                    "写入疑似被模拟器丢弃/盖回）",
+                                    p->callsign, rb->spoilers, want_spoiler,
+                                    p->spoiler_rb_drift);
+                    }
+                }
+                /* ATC ID 回读：呼号标签写入生效性。比较前去掉定长缓冲的
+                 * 尾部填充（NUL/空格），只比有效字符。 */
+                {
+                    char id[24];
+                    int n = 0, i;
+                    for (i = 0; i < 32 && rb->atc_id[i] && n < 23; ++i) {
+                        if (rb->atc_id[i] != ' ') id[n++] = rb->atc_id[i];
+                    }
+                    id[n] = '\0';
+                    if (strcmp(id, p->callsign) != 0) {
+                        p->atcid_rb_drift++;
+                        p->atcid_written = 0;   /* 下一帧重写呼号 */
+                        if (p->atcid_rb_drift == 1 ||
+                            p->atcid_rb_drift % 15 == 0)
+                            xc_logf("ai: %s 呼号回读 \"%s\" ≠ 想写 \"%s\""
+                                    "（累计 %u 次，标签写入疑似被丢弃）",
+                                    p->callsign,
+                                    id[0] ? id : "(空)", p->callsign,
+                                    p->atcid_rb_drift);
+                    }
+                }
+            }
         }
     }
     LOCK_LEAVE(g_players_lock);
@@ -654,17 +955,65 @@ static int g_ai_light_mask_tried = 0;
 static void ai_write_lights(Player* p, double now) {
     int i;
     int need_all;
+    int evt_all;
     unsigned sent;
 
     if (!p->has_parts || !g_sc_handle || !p->object_id) return;
 
-    need_all = (p->lights_sent == LIGHTS_UNSYNCED);
-    if (!need_all) {
-        if (p->lights == p->lights_sent &&
-            now - p->last_light_write < AI_LIGHT_REASSERT) return;
-        if (now - p->last_light_write < 0.2) return;   /* 同帧内不重复刷 */
+    /* vPilot 2.8.4 借鉴（Ross 原话）："if I send the SimConnect command to
+     * set the lights immediately after the aircraft model is created, the
+     * command seems to be ignored by MSFS. I have to wait a few seconds
+     * before sending the command." —— 模型刚创建的 ~5s 内灯光命令被
+     * 静默忽略（灯光回读累计千次漂移的机制）。创建后 5s 内不写灯；
+     * 到点先全灭、0.1s 后点亮真实状态（OFF→ON 强制翻转，MSFS 需要一次
+     * 状态变化才登记），之后周期重申。 */
+    if (p->activated_at > 0.0 &&
+        now - p->activated_at < AI_LIGHTS_READY_SEC) return;
+
+    /* Phase B：全灭刷新。lights_sent==UNSYNCED 表示从未写成功过
+     * （新对象或 grace_flushed 作废后）—— 全灭后 0.1s 进入 Phase C。 */
+    if (p->lights_sent == LIGHTS_UNSYNCED && p->lights_refresh_at <= 0.0) {
+        ai_light_events_init();
+        if (g_ai_light_events_ok && g_sc.TransmitClientEvent) {
+            for (i = 0; i < 6; ++i) {
+                HRESULT hr = g_sc.TransmitClientEvent(
+                    g_sc_handle, p->object_id, kAiLightOn[i] + 1u, 0,
+                    SC_GROUP_PRIORITY_HIGHEST,
+                    SC_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                if (FAILED(hr)) {
+                    g_ai_light_events_ok = 0;
+                    xc_logf("ai: light event failed hr=0x%08lx on %s "
+                            "(lights disabled)", (unsigned long)hr,
+                            p->callsign);
+                    break;
+                }
+            }
+        }
+        p->lights_refresh_at = now + 0.1;   /* 0.1s 后点亮真实状态 */
+        return;
     }
-    sent = need_all ? 0u : p->lights_sent;
+    /* Phase C：全灭刷新后的点亮（无视重申节流，evt_all 全量发） */
+    if (p->lights_refresh_at > 0.0) {
+        if (now < p->lights_refresh_at) return;
+        p->lights_refresh_at = 0.0;
+        need_all = 1;
+        evt_all = 1;
+        sent = 0u;
+    } else {
+        need_all = (p->lights_sent == LIGHTS_UNSYNCED);
+        if (!need_all) {
+            if (p->lights == p->lights_sent &&
+                now - p->last_light_write < AI_LIGHT_REASSERT) return;
+            if (now - p->last_light_write < 0.2) return;   /* 同帧内不重复刷 */
+        }
+        sent = need_all ? 0u : p->lights_sent;
+        /* 掩码通道 HRESULT 永远 S_OK，不代表生效 —— 探针回读是唯一裁判。
+         * 累计漂移 ≥ AI_LIGHT_EVT_DRIFT（实测 FSLTL A333 对 LIGHT ON
+         * STATES 写入完全无视）或掩码通道不可用时，事件通道每次重申
+         * 全量发（老逻辑"只在变化时发"，首轮之后一次都不发）。 */
+        evt_all = (!g_ai_light_mask_ok ||
+                   p->light_rb_drift >= AI_LIGHT_EVT_DRIFT);
+    }
 
     /* 通道 A：总线掩码（最可靠，一次调用搞定全部灯） */
     if (!g_ai_light_mask_tried) {
@@ -680,12 +1029,12 @@ static void ai_write_lights(Player* p, double now) {
         }
     }
 
-    /* 通道 B：逐灯事件（保留，作为掩码不可用时的兜底） */
+    /* 通道 B：逐灯事件（掩码不可用 / 回读证明掩码被无视时的权威通道） */
     ai_light_events_init();
     if (g_ai_light_events_ok && g_sc.TransmitClientEvent) {
         for (i = 0; i < 6; ++i) {
             unsigned bit = 1u << i;
-            if ((p->lights & bit) == (sent & bit)) continue;
+            if (!evt_all && (p->lights & bit) == (sent & bit)) continue;
             {
                 HRESULT hr = g_sc.TransmitClientEvent(
                     g_sc_handle, p->object_id,
@@ -701,6 +1050,12 @@ static void ai_write_lights(Player* p, double now) {
             }
         }
     }
+    if (evt_all && g_ai_light_mask_ok) {
+        /* 首次降级到事件全量时提示一次，便于确认哪个机模的掩码失效 */
+        if (p->light_rb_drift == AI_LIGHT_EVT_DRIFT)
+            xc_logf("ai: %s 灯光掩码回读持续漂移，事件通道改为全量重申",
+                    p->callsign);
+    }
     p->lights_sent = p->lights;
     p->last_light_write = now;
 }
@@ -708,6 +1063,94 @@ static void ai_write_lights(Player* p, double now) {
 /* 引擎燃烧位通道能力 */
 static int g_ai_engine_ok = 0;
 static int g_ai_engine_tried = 0;
+/* ENGINE_AUTO_SHUTDOWN/START K 事件兜底（掩码通道被模拟器无视时用） */
+#define CEV_AI_ENGINE_AUTO_OFF 320   /* 320/321：与灯光 300..311、control.h 201..220 错开 */
+#define CEV_AI_ENGINE_AUTO_ON  321
+static int g_ai_engine_evt_ok = 0;
+static int g_ai_engine_evt_tried = 0;
+
+static void ai_engine_events_init(void) {
+    HRESULT hr;
+    if (g_ai_engine_evt_tried) return;
+    g_ai_engine_evt_tried = 1;
+    if (!g_sc_handle || !g_sc.MapClientEventToSimEvent) return;
+    hr = g_sc.MapClientEventToSimEvent(g_sc_handle, CEV_AI_ENGINE_AUTO_OFF,
+                                       "ENGINE_AUTO_SHUTDOWN");
+    hr |= g_sc.MapClientEventToSimEvent(g_sc_handle, CEV_AI_ENGINE_AUTO_ON,
+                                        "ENGINE_AUTO_START");
+    if (FAILED(hr)) {
+        xc_logf("ai: ENGINE AUTO 事件映射失败 hr=0x%08lx（引擎事件兜底禁用）",
+                (unsigned long)hr);
+        return;
+    }
+    g_ai_engine_evt_ok = 1;
+}
+
+/* 引擎燃烧位下发（从 ai_write_parts 拆出独立通道）。
+ *
+ * 三条经验：
+ *   1) AICreate 的 AI 引擎默认运转，只写油门杆不会熄火 → 写 COMBUSTION；
+ *   2) 只在网络值变化时写一次不够：模拟器 AI 系统会把状态盖回"默认运转"
+ *      （与 AI 自动点灯同一类问题，AI_LIGHT_REASSERT 即为此而生），必须
+ *      按 AI_ENGINE_REASSERT 周期重申；探针回读漂移时 last_engine_write
+ *      被清零 → 下一帧立刻重写；
+ *   3) HRESULT S_OK 不代表生效（SetDataOnSimObject 只确认"请求已排入"）：
+ *      回读连续漂移 ≥ AI_ENGINE_EVT_DRIFT 或掩码通道不可用时，全关/全开
+ *      两个边界态改发 ENGINE_AUTO_SHUTDOWN/START K 事件兜底。 */
+static void ai_write_engines(Player* p, double now) {
+    int engine_changed;
+    int due;
+
+    if (!p->has_parts || !g_sc_handle || !p->object_id) return;
+
+    engine_changed = (!p->parts_sent_valid ||
+                      p->parts_sent_engines != p->engines_on ||
+                      p->parts_sent_count != p->engine_count);
+    due = (engine_changed || p->last_engine_write <= 0.0 ||
+           now - p->last_engine_write >= AI_ENGINE_REASSERT);
+    if (!due || now - p->last_engine_write < 0.2) return;
+
+    if (!g_ai_engine_tried) {
+        g_ai_engine_tried = 1;
+        g_ai_engine_ok = (datadefs_register_ai_engine() == 0);
+        if (!g_ai_engine_ok)
+            xc_logf("ai: 引擎燃烧位通道不可用（对端熄火时本机仍会听到怠速）");
+    }
+    if (g_ai_engine_ok) {
+        if (datadefs_write_ai_engines(p->object_id, p->engines_on,
+                                      p->engine_count ? p->engine_count : 1) != 0) {
+            g_ai_engine_ok = 0;
+            xc_logf("ai: 引擎燃烧位写入失败，禁用该通道（声音将跟随模拟器默认）");
+        }
+    }
+    /* vPilot 3.12.0 / swift 0.16.0 的转速百分比在 ai_write_parts 里按发
+     * 推导成油门杆位（datadefs_fill_ai_parts，swift 已验证"AI 不能直写
+     * 转速"），燃烧位开关仍走本函数的独立通道。 */
+    if ((!g_ai_engine_ok || p->eng_rb_drift >= AI_ENGINE_EVT_DRIFT) &&
+        g_sc.TransmitClientEvent) {
+        ai_engine_events_init();
+        if (g_ai_engine_evt_ok) {
+            DWORD evt = 0;
+            if (p->engines_on == 0)
+                evt = CEV_AI_ENGINE_AUTO_OFF;
+            else if (p->engine_count > 0 &&
+                     p->engines_on == ((1u << p->engine_count) - 1u))
+                evt = CEV_AI_ENGINE_AUTO_ON;
+            if (evt) {
+                HRESULT ehr = g_sc.TransmitClientEvent(
+                    g_sc_handle, p->object_id, evt, 0,
+                    SC_GROUP_PRIORITY_HIGHEST,
+                    SC_EVENT_FLAG_GROUPID_IS_PRIORITY);
+                if (FAILED(ehr)) {
+                    g_ai_engine_evt_ok = 0;
+                    xc_logf("ai: ENGINE AUTO 事件失败 hr=0x%08lx "
+                            "（引擎事件兜底禁用）", (unsigned long)ehr);
+                }
+            }
+        }
+    }
+    p->last_engine_write = now;
+}
 
 /* 写部件。**只在值真的变了才写、且最多 10Hz**。
  *
@@ -723,7 +1166,26 @@ static void ai_write_parts(Player* p, const PositionFix* f, double now) {
     int changed;
 
     if (!p->has_parts || !g_sc_handle || !p->object_id) return;
-    if (!g_ai_parts_writable || !g_sc.SetDataOnSimObject) return;
+    if (!g_sc.SetDataOnSimObject) return;
+
+    /* AIReleaseControl 宽限期内写入会被模拟器静默丢弃（players.h
+     * AI_RELEASE_GRACE_SEC 注释）。位置有探针漂移兜底、引擎/灯光有周期
+     * 重申兜底，部件结构没有 —— 而首份 ACC（含襟翼/扰流板）几乎总在宽限
+     * 期内到达：写入被丢弃后值不再变化就永远不重写，落地机襟翼/扰流板
+     * 全收起。宽限期一过，作废一次去重状态，全量重发一轮。 */
+    if (!p->grace_flushed && p->activated_at > 0.0 &&
+        now - p->activated_at >= AI_RELEASE_GRACE_SEC) {
+        p->grace_flushed = 1;
+        p->parts_sent_valid = 0;
+        p->lights_sent = LIGHTS_UNSYNCED;
+        p->last_engine_write = 0.0;
+        /* ATC ID（呼号标签）同样只写一次、同样死在宽限期内：首次写入
+         * 在激活后 ~0.6s（AI_SPAWN_SETTLE），远早于 8s 移交完成。写入
+         * 被丢弃后 atcid_written=1 → 永不重写 → 标签永不显示。 */
+        p->atcid_written = 0;
+        xc_logf("ai: %s 控制权移交宽限期结束，部件/灯光/引擎/呼号全量重发",
+                p->callsign);
+    }
 
     gear = p->has_gear ? p->gear_down : ((f && f->on_ground) ? 1 : 0);
     if (!p->has_gear && p->gear_type[0] == 'f') gear = 1;
@@ -736,38 +1198,36 @@ static void ai_write_parts(Player* p, const PositionFix* f, double now) {
                p->parts_sent_engines != p->engines_on ||
                p->parts_sent_count != p->engine_count ||
                fabs(p->parts_sent_throttle - throttle_in) > 0.02);
-    if (!changed && now - p->last_parts_write < AI_PARTS_INTERVAL) return;
-
-    datadefs_fill_ai_parts(&raw, gear, p->flaps_pct, p->spoilers_out,
-                           p->engines_on, p->engine_count, throttle_in);
-
-    hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
-                                 p->object_id, DEF_AI_PARTS, 1,
-                                 (DWORD)sizeof(AiPartsRaw), &raw);
-    g_ai_parts_write_tried = 1;
-    if (SUCCEEDED(hr)) g_ai_parts_write_ok = 1;
-    if (FAILED(hr)) {
-        g_ai_parts_writable = 0;
-        xc_logf("ai: parts SetDataOnSimObject failed hr=0x%08lx on %s "
-                "(parts disabled, struct=%d)",
-                (unsigned long)hr, p->callsign, (int)sizeof(AiPartsRaw));
-    }
-
-    /* 引擎开关：AICreate 出来的 AI 引擎默认运转，只写油门杆不会熄火。
-     * 对端冷舱时本机却一直听到怠速声、且每次重建声音重来一遍。 */
-    if (!g_ai_engine_tried) {
-        g_ai_engine_tried = 1;
-        g_ai_engine_ok = (datadefs_register_ai_engine() == 0);
-        if (!g_ai_engine_ok)
-            xc_logf("ai: 引擎燃烧位通道不可用（对端熄火时本机仍会听到怠速）");
-    }
-    if (g_ai_engine_ok) {
-        if (datadefs_write_ai_engines(p->object_id, p->engines_on,
-                                      p->engine_count ? p->engine_count : 1) != 0) {
-            g_ai_engine_ok = 0;
-            xc_logf("ai: 引擎燃烧位写入失败，禁用该通道（声音将跟随模拟器默认）");
+    /* 部件结构通道（起落架/襟翼/扰流板/油门杆）：只在值真的变了才写
+     * （与本函数头的契约一致）。旧条件 `if (!changed && 距上次 <10Hz)
+     * return` 让未变化的部件也被 10Hz 重写：默认机重写同值无副作用，但
+     * fycyc C919 这类自定义机模的起落架系统对每次 GEAR HANDLE 写入都会
+     * 响应 —— 同值 10Hz 重灌就是"起落架动画一直循环"的根因。
+     *
+     * ⚠️ 此通道失败只禁用本通道（g_ai_parts_writable=0）。旧实现
+     * `if (!g_ai_parts_writable) return` 在函数顶 early-return，会把后面的
+     * 引擎燃烧位一起带走：某架机模导致一次写入失败后，**所有**飞机的
+     * 引擎开关静默失效 —— 正是"对端熄火、本机引擎照转"的一条根因。 */
+    if (changed && g_ai_parts_writable) {
+        datadefs_fill_ai_parts(&raw, gear, p->flaps_pct, p->spoilers_out,
+                               p->engines_on, p->engine_count, throttle_in,
+                               p->rpm_known, p->eng_rpm);
+        hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
+                                     p->object_id, DEF_AI_PARTS, 1,
+                                     (DWORD)sizeof(AiPartsRaw), &raw);
+        g_ai_parts_write_tried = 1;
+        if (SUCCEEDED(hr)) g_ai_parts_write_ok = 1;
+        if (FAILED(hr)) {
+            g_ai_parts_writable = 0;
+            xc_logf("ai: parts SetDataOnSimObject failed hr=0x%08lx on %s "
+                    "(parts disabled, struct=%d)",
+                    (unsigned long)hr, p->callsign, (int)sizeof(AiPartsRaw));
         }
     }
+
+    /* 引擎燃烧位是独立定义/独立通道（见 ai_write_engines 注释）：
+     * 周期重申 + K 事件兜底，不随部件结构通道的生死起落。 */
+    ai_write_engines(p, now);
 
     p->parts_sent_valid = 1;
     p->parts_sent_gear = gear;
@@ -789,6 +1249,10 @@ void players_channels_reset(void) {
     g_ai_light_mask_ok = 0;
     g_ai_engine_tried = 0;
     g_ai_engine_ok = 0;
+    g_ai_engine_evt_tried = 0;
+    g_ai_engine_evt_ok = 0;
+    g_ai_probe_tried = 0;
+    g_ai_probe_ok = 0;
 }
 /* ---------------- 主更新循环 ---------------- */
 
@@ -842,6 +1306,31 @@ void update_players(double now) {
             continue;
         }
 
+        /* 显示范围门（借鉴 vPilot 默认 40nm 绘制距离，见 AI_DRAW_DIST_M）：
+         * 本机位置可用时，已建/待建对象超出移除阈值（42nm，含滞回）→
+         * 移除（回范围内自动重建，机型匹配缓存保留）；范围外玩家照常
+         * 跟踪 roster，只是不建/不画。本机数据无效时不设门（桥刚连上
+         * 还没有本机位置时照常渲染，与旧行为一致）。 */
+        f = fix_at(p, 0);
+        if (g_flight.valid && f) {
+            double dist = dist_m_latlon(f->lat, f->lon,
+                                        g_flight.lat_deg, g_flight.lon_deg);
+            if ((p->state == AI_STATE_ACTIVE || p->state == AI_STATE_PENDING) &&
+                dist > AI_DRAW_REMOVE_M) {
+                xc_logf("ai: %s 超出绘制距离 %.0fkm（>40nm），移除 AI"
+                        "（回范围内自动重建）", p->callsign, dist / 1000.0);
+                ai_remove(p);
+            } else if (p->state != AI_STATE_ACTIVE &&
+                       p->state != AI_STATE_PENDING &&
+                       dist > AI_DRAW_DIST_M &&
+                       now - p->last_range_log > 60.0) {
+                p->last_range_log = now;
+                if (g_verbose_flag)
+                    xc_logf("ai: %s 在绘制距离外 %.0fkm，不建 AI",
+                            p->callsign, dist / 1000.0);
+            }
+        }
+
         /* 机型/涂装变化 → 换模型（先删后建） */
         if (p->state == AI_STATE_ACTIVE || p->state == AI_STATE_PENDING) {
             int changed = 0;
@@ -892,8 +1381,14 @@ void update_players(double now) {
         if (p->state == AI_STATE_IDLE || p->state == AI_STATE_FAILED) {
             if (p->state == AI_STATE_FAILED && now < p->retry_at) {
                 /* 退避期内不重试 */
-            } else if (!fix_at(p, 0)) {
+            } else if (!f) {
                 /* 还没有位置数据，等一帧再建（否则会先出现在 0,0） */
+            } else if (g_flight.valid &&
+                       dist_m_latlon(f->lat, f->lon,
+                                     g_flight.lat_deg, g_flight.lon_deg)
+                       > AI_DRAW_DIST_M) {
+                /* 绘制距离外不建 AI（vPilot 40nm 门）——不消耗创建退避
+                 * 计数，回范围内后按正常流程创建 */
             } else {
                 ai_create(p);
             }
@@ -922,7 +1417,7 @@ void update_players(double now) {
                 now - p->probe_sent > AI_PROBE_INTERVAL) {
                 DWORD req = AI_PROBE_REQ_BASE + (DWORD)(p - g_players);
                 HRESULT phr = g_sc.RequestDataOnSimObject(
-                    g_sc_handle, req, DEF_AI_POS, p->object_id,
+                    g_sc_handle, req, ai_probe_def_id(), p->object_id,
                     SC_PERIOD_ONCE, SC_DATA_REQUEST_FLAG_DEFAULT, 0, 0, 0);
                 if (SUCCEEDED(phr)) {
                     p->probe_sent = now;

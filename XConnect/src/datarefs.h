@@ -74,8 +74,57 @@ typedef enum {
     DR_LT_BEACON_BRI,/* beacon_brightness_ratio float[4] */
     DR_LT_STROBE_BRI,/* strobe_brightness_ratio float[4] */
     DR_LT_GEN_BRI,   /* generic_lights_brightness_ratio float[128] */
+
+    /* ---------------- 位置保真：冻结判据 + 真速度向量 + 高度基准 ----------------
+     *
+     * 这一组是照 swift / xPilot / vPilot 三家共同的教训加的，解决"轨迹不准"
+     * 的四个根因里最要命的那三个（见 docs/位置保真-三家对拍与整改.md）：
+     *
+     * 1) 冻结判据：模拟器暂停/回放时，位置与速度 dataref 会停在最后一帧。
+     *    客户端若照旧按 5s/1s/200ms 上报，对端拿到的是"位置不动但速度非零"
+     *    —— 它的 dead-reckoning 会继续把飞机往前推，5s 后新包回来再橡皮筋
+     *    拉回。xPilot 用 sim/time/paused 清零速度（`SendZeroVelocityFastPositionPacket`），
+     *    vPilot 3.1.0 同样"Zero out velocities when paused"。我们也必须能读到。
+     *
+     * 2) 真速度向量：`^` 包的速度字段若用 `地速 × 航向` 合成，侧风/大迎角/转弯
+     *    时方向就是错的；角速度恒 0 则对端无法预测姿态。swift 用的是模拟器
+     *    给的 velocity（含 P/Q/R 角速度），我们也直接读 dataref。
+     *
+     * 3) 高度基准：`@` 包第 10 字段的语义是 **压力高度 − 真高**（swift
+     *    `PilotDataUpdate::toTokens` 末位、xPilot `PDUPilotPosition` 末位），
+     *    不是"指示高度 − 真高"。XP12 的 elevation 又是按 ISA 温度修正过的真高，
+     *    xPilot 上行时把修正量加回去（`m_altitudeDelta`）、下行时再按垂直距离
+     *    衰减减掉。这两个量都得采。 */
+    DR_PAUSED,       /* sim/time/paused (int 0/1) */
+    DR_REPLAY,       /* sim/operation/prefs/replay_mode (int, >0 = 回放中) */
+    DR_PRESS_ALT,    /* sim/flightmodel2/position/pressure_altitude (ft) */
+    DR_TEMP_ERR,     /* sim/weather/aircraft/altimeter_temperature_error (ft) */
+    DR_VX,           /* sim/flightmodel/position/local_vx：+东 m/s */
+    DR_VY,           /* sim/flightmodel/position/local_vy：+上 m/s */
+    DR_VZ,           /* sim/flightmodel/position/local_vz：+南 m/s */
+    DR_P_RATE,       /* Prad：滚转率 rad/s（绕机体纵轴） */
+    DR_Q_RATE,       /* Qrad：俯仰率 rad/s */
+    DR_R_RATE,       /* Rrad：偏航率 rad/s（绕机体竖轴） */
+
+    /* ---------------- 平台识别 + 前轮转向（对齐 xPilot） ----------------
+     *
+     * xPilot 用 `sim/version/xplane_internal_version` 判 IsXplane12()，
+     * 并据版本切换高度基准算法（XP12 的 elevation 带温度修正）。我们同样
+     * 需要它：日志里要能一眼分出 xp11 / xp12，否则现场只能靠猜。
+     *
+     * `tire_steer_actual_deg[0]` 是前轮实际转角（度，左负右正）。xPilot 3.0.1
+     * "Send nose gear angle" 就是把它放进 fast position；CSL 侧对应
+     * `libxplanemp/controls/nws_ratio`（-1..1）。 */
+    DR_XP_VERSION,   /* sim/version/xplane_internal_version（int，12000+ = XP12）*/
+    DR_NWS,          /* sim/flightmodel2/gear/tire_steer_actual_deg[0]（度）*/
+
     DR_COUNT
 } DrIndex;
+
+/* 平台标识（"xp12" / "xp11" / "xp?"）+ 原始版本号。
+ * 日志与 flight_data 都用它，避免"不知道用户跑的是哪个版本"。 */
+const char* xconnect_platform(void);
+int xconnect_version_raw(void);
 
 /* 解析 kDrefNames 并填充内部 g_drefs（XPluginStart 调用） */
 void load_all_datarefs(void);

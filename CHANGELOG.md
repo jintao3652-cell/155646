@@ -4,8 +4,208 @@
 
 ## Unreleased
 
+### Added
+
+- **断流恢复误差收敛控制器（vPilot 3.0.7 "Fix rubber banding bug" 借鉴）**：
+  vPilot/xPilot 的核心优点：**绝不瞬移渲染中的飞机**。旧实现外推耗尽后
+  直接 `snap_to()`——包间隙恢复的瞬间飞机跳到恢复位置，观感就是橡皮筋。
+  现在 MConnect/XConnect 两处兜底路径（渲染点早于缓冲最旧帧 / 外推耗尽
+  停在最新帧）改为向目标按 τ=AI_CONVERGE_SEC（2s）**帧率无关指数收敛**
+  （alpha = 1-exp(-dt/τ)，dt 按 0.25s 限幅防卡顿帧一步到位）：首步落在
+  "外推位置与目标之间"，随后逐帧单调逼近，修复点追上缓冲时位置连续
+  无缝交接。大跳（>SNAP_DIST_M，重连/重生）仍瞬移；配合地面低速保持
+  （<20kt 不外推），滑行断流不再又冲出跑道又橡皮筋。
+  测试：players_test [7] 收敛回归（首步介于中间 / 40 帧后贴住目标）；
+  C 10/10、XConnect 编译通过、Python 全绿。
+- **机组显示范围对齐 vPilot 默认值（40nm 距离门 + 2nm 滞回）**：
+  我们此前没有任何距离门 —— roster 全员建 AI/加载 CSL，满员场景上百个
+  对象（模型加载/LOD/物理）白白拖累性能。vPilot 默认绘制距离 40 NM
+  （Ross Carlson：注入的飞机同时是 TCAS 目标，"many TCAS systems can
+  draw targets out to that distance"；不关心 TCAS 可缩到夜间灯光可见
+  距离 ~20nm），数量超限时保留最近的 N 架。
+  - **MConnect**：update_players 加距离门 —— 本机位置可用时，创建门
+    40nm（AI_DRAW_DIST_M，不消耗创建退避计数），已建/待建对象超出
+    42nm（+2nm 滞回防边界抖动）→ 移除 AI，回范围内自动重建（机型
+    匹配缓存保留）。范围外玩家照常跟踪 roster，只是不画。本机数据
+    无效时不设门（桥刚连上还没有本机位置时照常渲染）。
+  - **XConnect**：同构距离门 —— CSL 加载门外不加载（不置 tried、不
+    消耗每 tick 加载预算），已加载实例超 42nm 释放（tried 复位，回
+    范围自动重载）。
+  - 数量上限"最近 N 架"暂不做：40nm 门 + PLAYER_MAX(256) 已覆盖
+    vPilot 默认场景，其"最近 N"只在用户把数量上限设得很低时才起作用。
+  测试：C 10/10、XConnect 编译通过、Python 全绿。
+- **借鉴 vPilot 的模型操控（RPM 油门推导 + CG 精确地面钳制 + 初始加载三修）**：
+  vPilot 闭源，但其 ChangeLog、开发者论坛复盘（Ross Carlson 原话）与
+  swift 的同协议实现足以还原操控设计：
+  1. **发动机转速进 ACC（vPilot 3.12.0 / swift 0.16.0）**：ACC engines
+     值带 `rpm_pct`（swift 键名，整数百分比，来源 GENERAL ENG PCT MAX
+     RPM，发送端带 -30 怠速偏移）。接收侧宽容解析（rpm_pct/rpm/n1），
+     随 roster 透传；**swift 已验证"AI 不能直写转速"，接收端写由 rpm
+     推导的油门杆位**（过原点线性 rpm/70 → 0..1，怠速 0、70%+ 满杆）
+     —— 引擎声音/转速动画随对端真实状态，取代油门 0.8 恒兜底。⚠️
+     我们**上报**的 ACC 不加 rpm_pct —— 服务器多一个未知键整块丢弃。
+  2. **static_cg_height + CG 地面钳制（vPilot 3.3.1/3.4.1）**：ACC 可带
+     `static_cg_height`（英尺，0..40 合法窗）。地面钳制目标从"场面标高"
+     升级为"标高 + CG"—— 轮子精确落地，不再把 CG 当轮子把起落架埋进
+     地面一小截（引擎吊舱被地形切掉）。仍是"明显不合理才纠正"
+     （±150ft），不引入跳变。
+  3. **初始 Airspeed=0（vPilot 3.11.3，"gear not being down for arrivals"
+     根因）**：INITPOSITION 的 Airspeed 高于机模上限（FSLTL A320=209kt）
+     时，MSFS 2024 之后静默吞掉放轮动作 —— 空中重建的飞机（巡航地速
+     400+kt）起落架从此放不下。vPilot 的修复就是初始 Airspeed 改 0；
+     运动由 50Hz 位置/速度写入接管。
+  4. **灯光就绪窗口 + OFF→ON 刷新（vPilot 2.8.4，Ross 原话）**：模型
+     创建后 ~5s 内灯光命令被 MSFS 静默忽略（灯光回读累计千次漂移的
+     机制）。创建 5s 内不写灯；到点全灭、0.1s 后点亮真实状态（MSFS
+     需要一次状态变化才登记），之后周期重申 + 回读漂移降级事件全量。
+  5. **初始加载门（等首选库就位，消除"先建后翻"churn）**：目录增量
+     扫描头几秒只有先扫到的库可用 —— 实测偏好 FSLTL 但创建时 FSLTL
+     未扫到 → 先建 AIG（含一轮异常风暴），9s 后翻模重建。现在偏好库
+     首批条目到达前不创建（1s 重查、不动长退避、上限 15s 超时按现有
+     目录建），一次建成正确模型。
+  测试：aircraft_profile +4（rpm_pct 解析/越界丢弃/增量合并/上报形状无
+  rpm 键）；players_test [8] 油门推导 4 断言；lifecycle 灯光守卫更新；
+  C 10/10（players_test 26/26）、Python 全绿。
+
 ### Fixed
 
+- **MSFS 呼号标签依旧不显示（ATC ID 死在宽限期内 + overlay 心跳取证）**：
+  两条呼号显示路径、两个问题：
+  1. **内置机模标签（ATC ID）只写一次且恰好死在宽限期内**：对象激活后
+     ~0.6s（AI_SPAWN_SETTLE）写 ATC ID 并置 `atcid_written=1` —— 而控制权
+     移交要 8s，宽限期内的写入被模拟器静默丢弃（位置/襟翼同款病根），
+     S_OK 照样返回 → 永不重写 → 标签永不显示。现在宽限期结束随部件/
+     灯光/引擎一起重写呼号；探针回读追加 `ATC ID`（String32，AiProbeRaw
+     84 字节），漂移即作废 `atcid_written` 触发重写，`atcid_rb_drift`
+     节流日志可观测。
+  2. **overlay（自绘呼号标签）零轮询无法归因**：实测全天 mconnect.log
+     零条 roster snapshot 记录 —— 只在玩家数变化时打日志的设计无法区分
+     "InGameMarkers 覆盖页没被 MSFS 加载（layout.json 不符/MSFS 未重启，
+     JS 根本没跑）"和"轮询正常但无玩家"。加 60s 心跳：有轮询打
+     `overlay 轮询存活（60s 内 N 次）`，开了 labels 却零轮询打
+     `overlay 60s 内零轮询 —— 页面未加载或 MSFS 未重启`。
+     ⚠️ overlay 属 MSFS 包内容：layout.json 修复后 **MSFS 必须重启**
+     才会重新加载 JS —— 若重启后心跳仍报零轮询，查 Community 包是否
+     被禁用/排序。
+  测试：lifecycle +2 守卫（ATC ID 宽限重写 + 回读自愈、overlay 心跳日志）。
+- **断线抖动即全场景消失 / 滑行转弯切出跑道 / 部分机模灯光永远不对（CHH7956 三症状）**：
+  mconnect.log 取证（该机 23:42-23:51 会话）：
+  1. **FSD 断线 1s 即清空整个场景**：`_on_fsd_socket_down` → `_clear_roster`
+     → 插件 roster_miss 3 帧删对象 → 重连后重建（目录匹配 + 出生沉降）。
+     实测该机落地正好赶上 23:42:22 断线 —— "落地后飞机消失，重连才回来"。
+     断线期间位置包本来就不会更新，现在**保持 roster = 飞机原地保持**
+     （对端真离线由 PLAYER_TIMEOUT/ATC_TIMEOUT 自然超时清理，语义不变；
+     用户主动 stop_fsd 仍清空）。
+  2. **地面低速断流按最后速度直行外推**：脱离跑道时赶上包间隙，直行
+     3s 正好切出跑道/滑行道边（站点航迹是正常脱离进机位，游戏内冲出
+     跑道）。现在地面且地速 < `GROUND_EXTRAP_HOLD_KT`（20kt）时原地
+     保持，不外推；着陆滑跑速度高且跑道是直的，照常外推。
+  3. **LIGHT ON STATES 掩码写入被部分机模完全无视**：日志实锤
+     CHH7956（FSLTL A333）灯光回读累计 1000+ 次漂移、回读恒为模拟器
+     默认灯态 0xF。老逻辑事件通道"只在变化时发"，首轮发完
+     `lights_sent == lights` 后再也不发 —— 掩码失效的机模从此保持错误
+     灯态。现在回读累计漂移 ≥ `AI_LIGHT_EVT_DRIFT`（3）或掩码通道
+     不可用时，事件通道**每次重申（2s）全量发 6 盏 ON/OFF**，事件成为
+     该机模的权威通道（与引擎 AUTO 事件兜底同构）。
+  测试：lifecycle +3 守卫（断线保 roster / 灯光事件兜底 / 地面保持先于
+  速度外推）；players_test +2 插值用例（地面 10kt 原地保持、滑跑 60kt
+  照常外推）。
+- **落地机襟翼/扰流板不动作（宽限期丢弃 + 部件回读自愈）**：
+  站点 ACC 明确 flapsPct=75、spoilersOut=true，游戏内 AI 机翼全收起、
+  扰流板不动 —— 与引擎"照转"同一类病根的部件版：
+  1. **首份 ACC 恰在 AIReleaseControl 宽限期（8s）内到达**：襟翼/扰流板
+     的写入被模拟器静默丢弃，此后对端值不变（巡航中襟翼不变）→ 永不
+     重写。位置有探针漂移兜底、引擎/灯光有重申兜底，部件结构没有。
+     现在宽限期一过（`grace_flushed` 哨兵）作废一次去重状态，
+     **部件/灯光/引擎全量重发一轮**（灯光同样受益：首份 ACC 灯态也会
+     被丢弃）。
+  2. **探针回读补齐部件**：`DEF_AI_PROBE` 追加
+     `TRAILING EDGE FLAPS LEFT PERCENT` 与 `SPOILERS HANDLE POSITION`
+     回读（52 字节），漂移即作废去重状态触发下一帧全量重写，并累计
+     `flaps_rb_drift`/`spoiler_rb_drift` 节流日志 —— 覆盖"宽限期之外
+     的丢弃/盖回"。漂移驱动的重写是 0.5Hz 且只在偏离时发生，不会复发
+     fycyc C919 起落架对同值 10Hz 重灌响应的问题。
+  测试：lifecycle 新增 `test_parts_grace_flush_and_readback` 锁定宽限期
+  重发与部件回读；C 10/10、Python 全绿。
+- **对端熄火后 AI 引擎照转 / 灯光仍不对（引擎写入三通道 + 部件回读）**：
+  站点 ACC 明确 engines 全关、灯光全灭，游戏内 AI 的风扇仍在转、灯态仍是
+  模拟器默认。三个根因，全部在 MConnect 注入侧：
+  1. **引擎燃烧位只在网络值变化时写一次** —— 模拟器 AI 系统会把引擎状态
+     盖回"默认运转"（与 AI 自动点灯同一类问题，`AI_LIGHT_REASSERT` 就是
+     为此而生），盖回后我们永远不会重写。引擎写入从 `ai_write_parts` 拆出
+     独立通道 `ai_write_engines`：按 `AI_ENGINE_REASSERT`（5s）周期重申；
+     探针回读发现漂移时立即重写；掩码通道失效或回读连续 ≥3 次漂移时，
+     全关/全开两个边界态改发 `ENGINE_AUTO_SHUTDOWN/START` K 事件兜底
+     （320/321，与灯光 300..311、control.h 201..220 错开）。
+  2. **部件结构通道失败连坐引擎通道** —— 旧 `if (!g_ai_parts_writable)
+     return` 在函数顶 early-return，某架机模导致一次写入失败后，**所有**
+     飞机的引擎开关静默失效。现在该失败只禁用起落架/襟翼/油门杆结构写入，
+     引擎燃烧位照常下发；去重语义相应移到通道门上
+     （`if (changed && g_ai_parts_writable)`）。
+  3. **写入生效性不可观测** —— `SetDataOnSimObject` 的 S_OK 只代表"请求
+     已排入"，被模拟器无视时 HRESULT 照样成功。新增 `DEF_AI_PROBE`（12）
+     探针富定义：原存活探针（2s/次）在位置回读之外追加
+     `GENERAL ENG COMBUSTION:1..4` 与 `LIGHT ON STATES` 回读，漂移即触发
+     立刻重写并累计 `eng_rb_drift`/`light_rb_drift`（节流日志），把"写没
+     写进去"变成可观测数据。灯光重申周期 5s→2s，缩短 AI 自动点灯的对抗
+     窗口。注册失败自动退回 `DEF_AI_POS`（仅存活探针）；`AiProbeRaw`
+     必须 pack(1)（SimConnect 回包紧排 36 字节，自然对齐会垫到 40）。
+  测试：lifecycle 更新去重守卫（`changed && g_ai_parts_writable` 门 +
+  early-return 反断言）并锁定重申/事件兜底/回读；C 10/10、Python 346 全绿。
+- **联机渲染四问题修复（日志 + 包结构取证定位）**：
+  1. **注入 AI 起落架动画循环**（fycyc C919 等自定义机模）：`ai_write_parts`
+     的去重条件写反 —— `!changed && 距上次 <10Hz` 才跳过，未变化的部件被
+     10Hz 重写。默认机重写同值无副作用，但自定义机模的起落架系统对每次
+     `GEAR HANDLE` 写入都会响应 → 同值 10Hz 重灌 = 动画一直循环。改为
+     真去重（只在值变化时写，与函数头契约一致）。
+  2. **AI 冻结残影**（机组已飞走、飞机仍停在原机场）：探针回包证实对象
+     活着但位置从不跟随写入（`SetDataOnSimObject` S_OK 无效）。旧探针只
+     检测"死对象"（无回包），冻结对象永远残留 —— 实测 CSN7556 卡在
+     ZBAA，机组飞走后模型与呼号都"不在该在的位置"。现在回读位置连续
+     2 次（≈4s）偏离写入值 >0.01°（≈1km）即 `ai_remove` + 重建。
+  3. **fycyc C919 永远默认涂装**：涂装包 aircraft.cfg 无 [GENERAL]
+     （icao 缺失）、`atc_airline="Air China"` 是全名不是 ICAO 码 →
+     目录条目无法参与按机型/航司匹配，只有基础包能命中。扫描时从
+     `[VARIATION] base_container` 指向的基准包继承 icao；atc_airline/
+     标题/包名经常见航司名表（Air China→CCA 等 18 条）推断 ICAO 码。
+     另加"航司未知条目 15 分"中间档：对端报未知航司时，"不知道是谁的
+     漆"比"确定是别家的漆"更接近真实，绝不串漆。
+  4. **客户端断桥僵尸**：桥断开后 `_has_fix` 不清零，位置上报继续拿
+     最后已知位置每 5s 广播 —— 对端看到一架永远停在原地的飞机。
+     断桥即 `clear_fix()` 停上报（桥恢复后首帧重新置位）。
+  测试：catalog_test +7 断言（VARIATION 涂装包复现场景：icao 继承/
+  名称表/尾号匹配/未知航司回基础包）；lifecycle 锁定真去重与漂移重建；
+  wire 锁定 `clear_fix`。C 断言 511→518。
+- **FDX4599（77F）三症状修复**：
+  1. **AI 冻结循环**：创建于空中/移动状态的 AI 对象由模拟器 AI 系统保留
+     控制权，`SetDataOnSimObject` 全部 S_OK 但对象不跟随 —— 冻结在出生点，
+     靠漂移重建每 45~90s 反复重造（位置自然"不对、刷新慢"）。现在对象
+     分配后立即 `SimConnect_AIReleaseControl` 申请控制权移交（vPilot/
+     xPilot 注入 AI 的标准流程，函数此前已解析从未调用），并给探针漂移
+     检测加 8s 移交宽限期，避免移交窗口内误计。重建仍保留兜底。
+  2. **B77F 匹配到通用箱体**：`B77F`（777F 货机）不在别名表也不在内置表
+     → 落 ZZZZ 通用箱体。别名表补 `B77F→B77L`（777F 为 77L 衍生）、
+     `A33F→A333`。本机 FSLTL 的 77F 机队（FSLTL_B77LF_FDX 等）在
+     aircraft.cfg 里声明的是 **B77L**（含 `icao_airline=FDX`），别名命中后
+     走航司级匹配（78 分）→ FDX4599 直接上 FedEx 涂装。
+     **客货机变体区分**：B77L/A333 是客货混装 ICAO（FSLTL_B77L_AAL 客机
+     与 FSLTL_B77LF_FDX 货机同 ICAO）。`VariantRule.want` 扩为列表并新增
+     按 ICAO 的货机规则 —— 远端 `B77F`/`A33F` 加分货机特征
+     （77f/b77lf/cargo/freight），远端 `B77L`/`A333`/`A332` 反向避开货机
+     条目（-18）；同航司只有货机条目时仍优先于通用箱体。
+  3. **呼号全部不显示（含本轮所有飞机）**：上一轮更新 overlay JS 后
+     未同步 `layout.json` 的文件大小 —— MSFS 按布局清单校验 Community
+     包，尺寸不符的脚本被拒载（整个会话零条 roster 快照轮询记录）。
+     已更新仓库与 Community 两份 layout.json（12144 字节）。
+     **MSFS 必须重启**才重新加载包。
+  4. **guessed（没收到 ACC）的机组被按"全 0 部件"渲染** —— 襟翼 0、
+     灯全灭、引擎被写熄火。roster 永远带 parts 对象（档案字段就在里面），
+     两个插件都无条件 `has_parts=1`；且客户端把真实 ACC 也标成
+     guessed（ACC 报文里没有 parts_source 键，沿用"缺键=guessed"旧逻辑）。
+     现在：客户端 ACC 收到的数据标 `fsd_parts`；两端 `has_parts` 只在
+     真实部件键（lights/gear_down/flaps_pct/spoilers_out/throttle_ratio/
+     engines）出现时置位。guessed 的 AI/CSL 交回模拟器自主管理
+     （按飞行阶段自己放起落架/襟翼/灯光，XP 侧回落灯光全亮 + 地面启发值）。
 - **上报合规审计（对照 pyfsd FSD 服务端实现 + swift ACC 语义）—— engines
   链修复三处**。逐字段核对了 PI（`#SB…:PI:GEN`）与 ACC（`$CQ…:ACC`）两条
   通道的机型/涂装/灯光/engines 上报：

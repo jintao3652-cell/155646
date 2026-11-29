@@ -26,6 +26,56 @@ static double g_last_frame_tick = -1.0;
  * 换机模（TITLE 变化）与会话重置时清零。 */
 static int g_max_engines_seen = 0;
 
+/* ---------------- 冻结检测（对齐 xPilot simPaused / vPilot frozen） ----------------
+ *
+ * MSFS 没有跨版本可靠的"暂停"SimVar（`SIM DISABLED` 在部分版本/机模上不可用），
+ * 因此改用"位置/姿态/地速在 2 秒内完全不变"来判定冻结。它覆盖暂停、进菜单、
+ * 回放、外部插件冻结（GSX 推车）等所有情况；真正静止停机也会命中，但那时
+ * 速度本来就该是 0 —— 这恰好是我们想让对端知道的。
+ *
+ * 为什么必须有这个判据：冻结时 PLANE LATITUDE/VELOCITY 会停在最后一帧，
+ * 客户端若照旧按 200ms 发带非零速度的 `^`，对端会一直把飞机往前推，
+ * 等下一帧 @ 回来再橡皮筋拉回。vPilot 3.1.0/3.8.0 两次修的都是这个。 */
+static double g_frz_sig[7];
+static double g_frz_last_change = -1.0;
+static int    g_frz_state = 0;
+
+static void update_frozen(double now) {
+    const double sig[7] = {
+        g_flight.lat_deg, g_flight.lon_deg, g_flight.alt_msl_ft,
+        g_flight.pitch_deg, g_flight.bank_deg,
+        g_flight.heading_true_deg, g_flight.gs_kt
+    };
+    int i, changed = 0;
+
+    for (i = 0; i < 7; i++) {
+        if (fabs(sig[i] - g_frz_sig[i]) > 1e-6) { changed = 1; break; }
+    }
+    if (changed) {
+        for (i = 0; i < 7; i++) g_frz_sig[i] = sig[i];
+        g_frz_last_change = now;
+        g_frz_state = 0;
+        return;
+    }
+    if (g_frz_last_change > 0.0 && now - g_frz_last_change >= 2.0)
+        g_frz_state = 1;
+}
+
+/* 世界速度（ft/s，X 北 / Y 上 / Z 东）→ 协议轴系（m/s，+东 / +上 / +南）。
+ * 返回 1 表示可用；任一分量离谱（AUX 未注册、NaN、超 3 马赫）返回 0，
+ * 客户端会自动退回"地速×航向"合成，不会把垃圾向量发出去。 */
+static int world_velocity_ms(double* vx_east, double* vy_up, double* vz_south) {
+    if (!g_flight.aux_valid) return 0;
+    if (!(g_flight.vel_wx > -3000.0 && g_flight.vel_wx < 3000.0) ||
+        !(g_flight.vel_wy > -3000.0 && g_flight.vel_wy < 3000.0) ||
+        !(g_flight.vel_wz > -3000.0 && g_flight.vel_wz < 3000.0))
+        return 0;
+    *vx_east  =  g_flight.vel_wz * 0.3048;
+    *vy_up    =  g_flight.vel_wy * 0.3048;
+    *vz_south = -g_flight.vel_wx * 0.3048;
+    return 1;
+}
+
 /* ---------------- BCD 解码 ---------------- */
 
 /* Frequency BCD16 → MHz*1000。
@@ -405,7 +455,8 @@ int datadefs_register_ai_parts(void) {
 void datadefs_fill_ai_parts(AiPartsRaw* out, int gear_down,
                             int flaps_pct, int spoilers_out,
                             unsigned engines_mask, int engine_count,
-                            double throttle_ratio) {
+                            double throttle_ratio,
+                            unsigned rpm_known, const double* eng_rpm) {
     int i;
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -415,8 +466,12 @@ void datadefs_fill_ai_parts(AiPartsRaw* out, int gear_down,
     out->flaps_left = out->flaps_right = (double)flaps_pct / 100.0;
     out->spoilers = spoilers_out ? 1.0 : 0.0;
     /* 远端油门：直接写 AI 的油门杆（对端推油门 → 本端 AI 引擎声音/推力变化）。
-     * 未上报（<0）时维持 0.8 兜底（与 XConnect 的 CSL thrust_ratio 兜底一致）：
-     * 运转中的引擎有一点推力观感，比恒 0 的"熄火样"合理。 */
+     *
+     * 每发优先级：ACC 带转速百分比（vPilot 3.12.0 / swift 0.16.0
+     * rpm_pct，swift 已验证"AI 不能直写转速，接收端写油门杆推导"）→
+     * 按 rpm_pct 过原点线性映射（rpm/70 → 0..1，70%+ 即满杆，怠速为 0
+     * 不推油门）；没带 rpm 的发用 throttle_ratio；未上报（<0）维持
+     * 0.8 兜底：运转中的引擎有一点推力观感，比恒 0 的"熄火样"合理。 */
     if (throttle_ratio < 0.0) throttle_ratio = 0.8;
     if (throttle_ratio > 1.0) throttle_ratio = 1.0;
     if (engine_count < 1) {
@@ -425,8 +480,17 @@ void datadefs_fill_ai_parts(AiPartsRaw* out, int gear_down,
             if (engines_mask & (1u << (i - 1))) { engine_count = i; break; }
     }
     if (engine_count > 4) engine_count = 4;
-    for (i = 0; i < engine_count; ++i)
-        out->throttle[i] = (engines_mask & (1u << i)) ? throttle_ratio : 0.0;
+    for (i = 0; i < engine_count; ++i) {
+        if (!(engines_mask & (1u << i))) { out->throttle[i] = 0.0; continue; }
+        if ((rpm_known & (1u << i)) && eng_rpm) {
+            double t = eng_rpm[i] / 70.0;
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+            out->throttle[i] = t;
+        } else {
+            out->throttle[i] = throttle_ratio;
+        }
+    }
 }
 
 /* LIGHT ON STATES 位定义（与 SimConnect SDK 的 Lights 枚举一致）。
@@ -455,6 +519,21 @@ static long lights_to_mask(unsigned light_bits)
     if (light_bits & (1u << 4)) m |= 1L << LT_BIT_STROBE;
     if (light_bits & (1u << 5)) m |= 1L << LT_BIT_LOGO;
     return m;
+}
+
+/* LIGHT ON STATES 掩码（LT_BIT_*）→ 本项目 6 位灯掩码（bit0 beacon…bit5 logo）。
+ * lights_to_mask 的逆变换，探针回读比对用：只映射我们控制的 6 位，
+ * RECOG/WING/CABIN 等机模自设位忽略（否则永远"漂移"）。 */
+unsigned datadefs_lights_from_mask(long mask)
+{
+    unsigned b = 0;
+    if (mask & (1L << LT_BIT_BEACON))  b |= 1u << 0;
+    if (mask & (1L << LT_BIT_LANDING)) b |= 1u << 1;
+    if (mask & (1L << LT_BIT_TAXI))    b |= 1u << 2;
+    if (mask & (1L << LT_BIT_NAV))     b |= 1u << 3;
+    if (mask & (1L << LT_BIT_STROBE))  b |= 1u << 4;
+    if (mask & (1L << LT_BIT_LOGO))    b |= 1u << 5;
+    return b;
 }
 
 int datadefs_register_ai_lights(void) {
@@ -519,6 +598,43 @@ int datadefs_write_ai_engines(DWORD object_id, unsigned engines_on,
     return SUCCEEDED(hr) ? 0 : 1;
 }
 
+int datadefs_register_ai_probe(void) {
+    HRESULT hr = S_OK;
+    int i;
+    if (!g_sc_handle) return -1;
+    hr |= add(g_sc_handle, DEF_AI_PROBE, "PLANE LATITUDE",  "degrees",
+              SC_DATATYPE_FLOAT64);
+    hr |= add(g_sc_handle, DEF_AI_PROBE, "PLANE LONGITUDE", "degrees",
+              SC_DATATYPE_FLOAT64);
+    for (i = 1; i <= 4; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "GENERAL ENG COMBUSTION:%d", i);
+        hr |= add(g_sc_handle, DEF_AI_PROBE, name, "Bool", SC_DATATYPE_INT32);
+    }
+    hr |= add(g_sc_handle, DEF_AI_PROBE, "LIGHT ON STATES", "Mask",
+              SC_DATATYPE_INT32);
+    /* 襟翼/扰流板回读：DEF_AI_PARTS 写入是否生效的直接证据（落地机
+     * 襟翼/扰流板全收起 = 首份 ACC 在宽限期内写入被丢弃且永不重写）。
+     * 顺序必须与 AiProbeRaw 尾部字段一致。 */
+    hr |= add(g_sc_handle, DEF_AI_PROBE, "TRAILING EDGE FLAPS LEFT PERCENT",
+              "Percent Over 100", SC_DATATYPE_FLOAT64);
+    hr |= add(g_sc_handle, DEF_AI_PROBE, "SPOILERS HANDLE POSITION",
+              "Percent Over 100", SC_DATATYPE_FLOAT64);
+    /* ATC ID 回读：呼号标签（MSFS 内置机模标签显示的就是它）的生效性验证。
+     * ATC ID 只写一次（atcid_written），而首次写入恰在 AIReleaseControl
+     * 宽限期内 → 被静默丢弃后永不重写，标签永不显示。回读漂移即重写。 */
+    hr |= add(g_sc_handle, DEF_AI_PROBE, "ATC ID",
+              "", SC_DATATYPE_STRING32);   /* 字符串 units 必须为空串 */
+    if (FAILED(hr)) {
+        xc_logf("datadefs: AI probe definition failed hr=0x%08lx "
+                "(部件回读不可用，探针退回仅位置)", (unsigned long)hr);
+        return -1;
+    }
+    xc_logf("datadefs: AI probe definition ready (%d bytes)",
+            (int)sizeof(AiProbeRaw));
+    return 0;
+}
+
 /* ---------------- 辅助遥测（可选字段，失败不影响主遥测） ----------------
  *
  * flight_id / COM RECEIVE:n / 扩展灯光（LOGO/WING/RECOGNITION/CABIN）。
@@ -543,6 +659,16 @@ typedef struct {
      * 放在 AUX 末尾：DEF_FLIGHT 主包长度不变（主包有 780/724 字节硬校验，
      * 不能随便加字段），AUX 失败也只是退回"逐灯 Bool"。 */
     DWORD  lt_states;
+    /* ---- 位置保真组（追加在 AUX 末尾，主包长度不变）----
+     * VELOCITY WORLD X/Y/Z：MSFS 世界速度 ft/s（X 北 / Y 上 / Z 东）。
+     * PRESSURE ALTITUDE：压力高度 ft，`@` 第 10 字段的基准。
+     * 注意 #pragma pack(1)：SimConnect 的回包就是"按声明顺序、各类型原长"
+     * 紧排，所以这里**不能**插入任何手动对齐填充，否则后续 double 全部
+     * 提前 4 字节读到错位数据。 */
+    double vel_wx;
+    double vel_wy;
+    double vel_wz;
+    double press_alt_ft;
 } FlightAuxPkt;
 #pragma pack(pop)
 
@@ -574,6 +700,14 @@ int datadefs_register_aux(void) {
     hr |= add(h, DEF_FLIGHT_AUX, "LIGHT CABIN",       "Bool", SC_DATATYPE_INT32);
     /* 灯光总线掩码：深度机模的灯只有这里可靠（见 FlightAuxPkt 注释）。 */
     hr |= add(h, DEF_FLIGHT_AUX, "LIGHT ON STATES",   "Mask", SC_DATATYPE_INT32);
+    /* ---- 位置保真组（AUX 末尾追加；顺序必须与 FlightAuxPkt 尾部一致）----
+     * VELOCITY WORLD：模拟器给的真实速度向量（ft/s），不要用"地速×航向"合成；
+     * PRESSURE ALTITUDE：`@` 第 10 字段需要"压力高−真高"，指示高度在 QNH
+     * 偏离 1013 时差出几百英尺。AUX 定义失败时这四项恒 0，客户端按未上报处理。 */
+    hr |= add(h, DEF_FLIGHT_AUX, "VELOCITY WORLD X", "feet per second", SC_DATATYPE_FLOAT64);
+    hr |= add(h, DEF_FLIGHT_AUX, "VELOCITY WORLD Y", "feet per second", SC_DATATYPE_FLOAT64);
+    hr |= add(h, DEF_FLIGHT_AUX, "VELOCITY WORLD Z", "feet per second", SC_DATATYPE_FLOAT64);
+    hr |= add(h, DEF_FLIGHT_AUX, "PRESSURE ALTITUDE", "feet", SC_DATATYPE_FLOAT64);
     if (FAILED(hr)) {
         xc_logf("datadefs: AUX definition failed hr=0x%08lx "
                 "(flight_id/audio_sel/ext-lights disabled)",
@@ -830,6 +964,14 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
         g_flight.light_recog = a->lt_recog != 0;
         g_flight.light_cabin = a->lt_cabin != 0;
         g_flight.light_mask  = a->lt_states;
+        /* 位置保真组：世界速度（ft/s）与压力高度。NaN/离谱值一律归零，
+         * 否则会顺着 JSON 流进 `^` 包，对端拿到 NaN 速度后外推直接飞出去。 */
+        g_flight.vel_wx = (a->vel_wx > -3000.0 && a->vel_wx < 3000.0) ? a->vel_wx : 0.0;
+        g_flight.vel_wy = (a->vel_wy > -3000.0 && a->vel_wy < 3000.0) ? a->vel_wy : 0.0;
+        g_flight.vel_wz = (a->vel_wz > -3000.0 && a->vel_wz < 3000.0) ? a->vel_wz : 0.0;
+        g_flight.press_alt_ft = (a->press_alt_ft > -3000.0 &&
+                                 a->press_alt_ft < 100000.0)
+                                    ? a->press_alt_ft : 0.0;
         g_flight.aux_valid = 1;
         /* AUX 的标准 SimVar 会冲掉 A350 LVar 覆盖结果，补一次覆盖 */
         apply_ini_lights();
@@ -1287,6 +1429,11 @@ static const char* effective_registration(const char** src) {
 
 void datadefs_build_flight_json(char* out, int size) {
     int en = g_flight.num_engines;
+    /* 位置保真组：冻结判据 + 真实速度向量 + 压力高度基准 */
+    double vx_east = 0.0, vy_up = 0.0, vz_south = 0.0;
+    int has_vel = 0;
+    double press_alt_ft = 0.0;
+    int frozen = 0;
     if (en <= 0) {
         /* NUMBER OF ENGINES 缺失（个别 WASM 机模给 0）。
          *
@@ -1400,6 +1547,21 @@ void datadefs_build_flight_json(char* out, int size) {
         squark = on_air ? "N" : "S";
     }
 
+    /* ---- 位置保真组取值（见文件头的 update_frozen / world_velocity_ms 注释）---- */
+    update_frozen(xc_now_sec());
+    frozen = g_frz_state;
+    has_vel = world_velocity_ms(&vx_east, &vy_up, &vz_south);
+    if (frozen) {
+        /* 冻结：位置照发（保持在线与航迹连续），但速度必须是 0。
+         * 宁可让对端"停住"，也不能让它按冻结前的速度继续外推。 */
+        vx_east = 0.0;
+        vy_up = 0.0;
+        vz_south = 0.0;
+    }
+    press_alt_ft = g_flight.press_alt_ft;
+    if (press_alt_ft <= -1000.0 || press_alt_ft > 100000.0)
+        press_alt_ft = 0.0;   /* 0 = 未上报 → 客户端退回指示高度 */
+
     snprintf(out, (size_t)size,
         "{\"type\":\"flight_data\","
         "\"sim\":\"msfs%s\","
@@ -1418,6 +1580,14 @@ void datadefs_build_flight_json(char* out, int size) {
         "\"latitude\":%.6f,\"longitude\":%.6f,"
         "\"altitude_msl\":%.1f,\"altitude_agl\":%.1f,\"elevation\":%.1f,"
         "\"altitude_indicated\":%.1f,"
+        /* 位置保真组（字段名与 XConnect 完全一致，客户端一套解析）
+         *   frozen      位置 2s 未变化（暂停/菜单/回放/外部冻结的统一判据）
+         *   pressure_alt `@` 第 10 字段基准；0 = 未上报
+         *   has_vel      世界速度是否可用（AUX 未注册时为 0）
+         *   vx/vy/vz     m/s，协议轴系 +东/+上/+南 */
+        "\"paused\":0,\"replay\":0,\"frozen\":%d,"
+        "\"pressure_alt\":%.1f,\"temp_error\":0.0,"
+        "\"vx\":%.3f,\"vy\":%.3f,\"vz\":%.3f,\"has_vel\":%d,"
         "\"pitch\":%.2f,\"bank\":%.2f,\"heading\":%.2f,\"true_heading\":%.2f,"
         "\"groundspeed\":%.1f,\"indicated_airspeed\":%.1f,\"vertical_speed\":%.1f,"
         "\"com1_freq\":%d,\"com2_freq\":%d,\"com3_freq\":%d,"
@@ -1476,6 +1646,8 @@ void datadefs_build_flight_json(char* out, int size) {
         (g_flight.alt_agl_ft > -1000.0 && g_flight.alt_agl_ft < 100000.0)
             ? g_flight.alt_msl_ft - g_flight.alt_agl_ft : 0.0,
         g_flight.alt_indicated_ft,
+        frozen, press_alt_ft,
+        vx_east, vy_up, vz_south, has_vel,
         g_flight.pitch_deg, g_flight.bank_deg,
         g_flight.heading_mag_deg, g_flight.heading_true_deg,
         g_flight.gs_kt, g_flight.ias_kt, g_flight.vs_fpm,

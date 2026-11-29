@@ -141,6 +141,14 @@ class XConnectHotPathTest(unittest.TestCase):
         self.assertIn("strcmp(line, last_line)", body,
                       "xpdrv 转储缺少变化检测")
 
+    def test_has_parts_requires_real_keys(self):
+        """guessed（没收到 ACC）的玩家不得按全 0 部件渲染：CSL 夜里一片黑。"""
+        start = self.xconnect.index("static void handle_client_line")
+        body = self.xconnect[start:start + 20000]
+        self.assertIn("p->has_parts = real;", body,
+                      "has_parts 必须按真实部件键判定")
+        self.assertIn("int real = 0;", body)
+
 
 class BridgeJsonArenaTest(unittest.TestCase):
     def test_both_projects_share_arena_json(self):

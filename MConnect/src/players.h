@@ -32,6 +32,11 @@
 #define RENDER_DELAY_MAX      8.0   /* 秒：自适应上限 */
 #define RENDER_DELAY_RESERVE  1.0   /* 秒：期望间隔之外的余量 */
 #define EXTRAP_MAX_SEC        3.0   /* 秒：越过最新帧后的短时外推 */
+#define AI_CONVERGE_SEC       2.0   /* 秒：断流恢复误差收敛时间常数（τ）。
+                                 * vPilot 3.0.7 "Fix rubber banding bug"/xPilot
+                                 * 同款：外推耗尽后渲染点从当前位置向最新帧
+                                 * 指数收敛，而不是瞬移 —— 瞬移正是"橡皮筋"。
+                                 * 大跳（>SNAP_DIST_M，重连/重生）仍瞬移。 */
 #define SNAP_DIST_M           60000.0 /* 米：跳变判定阈值（重连/重生） */
 #define GROUND_CLAMP_AGL_M    8.0   /* 米：AGL 低于此值视为地面 */
 
@@ -41,6 +46,14 @@
 #define AI_WRITE_INTERVAL     0.02
 
 #define FIX_MAX 6
+
+/* 跳变判据（与 XConnect 同构）：
+ * 只按距离阈值太宽（换机场/重载机模时横穿几十公里被当成正常位移插值过去），
+ * 只按速度又会在两帧间隔极小时误判，所以两者取或，且 dt 太小不做速度判定。
+ * 1200 m/s ≈ 3.5 马赫，给军机留余量。 */
+#define SNAP_DIST_M      60000.0
+#define SNAP_SPEED_MPS   1200.0
+#define M_PER_DEG_LAT    111320.0
 
 /* ---------------- AI 对象写入节流 / 存活探针 ----------------
  *
@@ -57,12 +70,60 @@
  * 有回包 = 对象活着；超时无回包 = 只把这个玩家标记重建。
  */
 #define AI_PARTS_INTERVAL    0.10  /* 秒：部件/油门写入节流（10Hz，去重后才写） */
-#define AI_LIGHT_REASSERT    5.0   /* 秒：灯状态周期重申（对抗模拟器 AI 自动点灯） */
+#define AI_LIGHT_REASSERT    2.0   /* 秒：灯状态周期重申（对抗模拟器 AI 自动点灯）。
+                                    * 5s 实测不够：AI 逻辑在两次重申之间又会把灯
+                                    * 改回去，观感就是"灯还是不对"。探针回读
+                                    * 漂移也会触发提前重申，这里只是兜底周期。 */
+#define AI_LIGHTS_READY_SEC  5.0   /* 秒：模型创建后灯光命令被 MSFS 静默忽略的
+                                    * 窗口（vPilot 2.8.4：Ross 实测"创建后立刻
+                                    * 发灯命令会被无视，必须等几秒"）。到点后
+                                    * 先全灭再点亮（OFF→ON 强制翻转）。 */
+#define AI_ENGINE_REASSERT   5.0   /* 秒：引擎燃烧位周期重申。与灯光同理：只在
+                                    * 网络值变化时写一次，会被模拟器 AI 系统
+                                    * 盖回"默认运转"（对端熄火本机仍听到怠速），
+                                    * 必须周期按回去。 */
+#define AI_ENGINE_EVT_DRIFT  3     /* 探针回读燃烧位连续漂移次数 ≥ 此值 → 判定
+                                    * 掩码写入被模拟器无视，全关/全开改走
+                                    * ENGINE_AUTO_SHUTDOWN/START K 事件兜底 */
+#define AI_LIGHT_EVT_DRIFT   3     /* 探针回读灯光掩码累计漂移次数 ≥ 此值 → 判定
+                                    * 掩码写入被该机模无视（实测 FSLTL A333
+                                    * 累计 1000+ 次漂移），事件通道改为每次
+                                    * 重申都全量发 6 盏 ON/OFF，而非只在
+                                    * 变化时发 —— 掩码失效时事件是唯一活路 */
+#define GROUND_EXTRAP_HOLD_KT 20.0 /* 节：地面且地速低于此值时断流不外推。
+                                    * 包间隙按最后速度直行外推，滑行转弯中
+                                    * 正好切出跑道边（实测 CHH7956 脱离跑道
+                                    * 时断流，游戏内直行冲出跑道/上草地）。
+                                    * 低速原地保持肉眼无感；着陆滑跑 >此值
+                                    * 时跑道是直的，照常外推更自然 */
 #define AI_SPAWN_SETTLE      0.6   /* 秒：对象分配后先沉降，再开始写位置 */
 #define AI_PROBE_INTERVAL    2.0   /* 秒：每个对象探针间隔 */
 #define AI_PROBE_TIMEOUT     2.5   /* 秒：探针无回包 → 判定对象已死 */
 #define AI_REBUILD_MIN_GAP   4.0   /* 秒：同一玩家两次重建最小间隔（防抖） */
 #define AI_PROBE_REQ_BASE    0x40000000u  /* 探针 RequestID 基址（与 1/3/4 及 1000+ 错开） */
+
+/* ---------------- 机组显示范围（借鉴 vPilot 默认设置） ----------------
+ *
+ * vPilot 默认绘制距离 40 NM（Ross Carlson：注入的飞机同时是 TCAS 目标，
+ * "many TCAS systems can draw targets out to that distance"），数量上限
+ * 超限时保留最近的 N 架。我们此前没有任何距离门 —— roster 全员建 AI，
+ * 满员场景上百个 AI 对象（模型加载/LOD/物理）白白拖累性能。
+ *
+ * 滞回（+2nm）：贴着 40nm 边界巡航的飞机会反复跨越 → 建了删、删了建的
+ * churn。创建门用 40nm，移除门用 42nm。范围外玩家保留在表里（roster/
+ * 机型匹配缓存不动），回范围内自动重建。 */
+#define AI_DRAW_DIST_M       74080.0   /* 40 nm：绘制距离（创建门） */
+#define AI_DRAW_REMOVE_M     77784.0   /* 42 nm：移除阈值（创建门 + 滞回） */
+
+/* 写入失效检测（冻结对象）。探针回包里有对象的真实位置；写入生效时它
+ * 只落后毫秒级传输延迟（几十米）。持续偏离 = 对象被模拟器冻结（写入
+ * S_OK 但不动），旧探针只检测"死对象"（无回包），冻结对象会永远残留
+ * 在出生点（实测 CSN7556 卡在 ZBAA，机组已飞走）。 */
+#define AI_DRIFT_MAX_DEG     0.01  /* 度：回读偏离写入值超过此值算"未生效"（≈1km） */
+#define AI_DRIFT_REBUILD_STRIKES 2  /* 连续命中次数（≈4s）：判定写入失效并重建 */
+/* AIReleaseControl 宽限期：创建后申请控制权移交需要一点时间，期间写入
+ * 无效是正常现象，不计数漂移（探针每 2s 一次，8s ≈ 4 次探测）。 */
+#define AI_RELEASE_GRACE_SEC 8.0
 
 /* 灯光同步哨兵：对象新建后必须先全量下发一次真实状态。
  * 旧实现把"已发送状态"初始化成 0，对端灯全灭时 0==0 → 一次事件都不发，
@@ -77,6 +138,11 @@ typedef struct {
     double agl;        /* 米；<0 = 未知 */
     int    on_ground;
     double ts;
+    /* 遥测速度向量（m/s，协议轴系 +东/+上/+南）与角速度（rad/s）。
+     * 只有对端发 `^` 时才有；has_vel=0 表示未知（不是零速）。 */
+    double vx, vy, vz;
+    double p_rate, q_rate, r_rate;
+    int    has_vel;
 } PositionFix;
 
 /* AI 对象的生命周期状态 */
@@ -105,6 +171,8 @@ typedef struct {
      * （100Hz）对每个在场玩家做一次四级匹配 —— 旧实现每帧最多 7 遍
      * 全目录扫描，是主循环最大的 CPU 热点。身份（icao/airline/reg/
      * family）与目录版本（catalog_version）都没变时直接复用上次结果。 */
+    double lib_wait_since;     /* 初始加载门：开始等首选库首批条目的时刻
+                                * （0 = 未在等待；上限 15s 防止干等） */
     CatalogMatch match_cache;
     char match_icao[8];
     char match_airline[8];
@@ -127,6 +195,12 @@ typedef struct {
     double last_parts_log;
     double last_parts_write;    /* 部件/油门上次写入时刻（10Hz 节流） */
     double last_light_write;    /* 灯上次下发时刻（周期重申） */
+    double lights_refresh_at;   /* OFF→ON 刷新的点亮时刻（vPilot 2.8.4：
+                                 * 创建 5s 后全灭、0.1s 后点亮真实状态）*/
+    double last_range_log;      /* 上次"绘制距离外"节流日志时刻 */
+    double last_conv_ts;        /* 上次误差收敛步的时刻（帧率无关指数收敛） */
+    double last_engine_write;   /* 引擎燃烧位上次下发时刻（周期重申）；
+                                 * 探针回读漂移时清零 → 下一帧立刻重写 */
     double activated_at;        /* 对象分配时刻（出生沉降 AI_SPAWN_SETTLE） */
     double last_rebuild;        /* 上次重建时刻（AI_REBUILD_MIN_GAP 防抖） */
 
@@ -140,6 +214,21 @@ typedef struct {
     double probe_sent;
     int    probe_alive_seen;    /* 累计收到的回包数（诊断） */
     int    obj_deaths;          /* 探针判定对象死亡次数（诊断） */
+    int    drift_strikes;       /* 连续"回读偏离写入值"次数（冻结检测） */
+    unsigned eng_rb_drift;      /* 累计"燃烧位回读 ≠ 想写值"次数（诊断 +
+                                 * ≥AI_ENGINE_EVT_DRIFT 时升级 K 事件兜底） */
+    unsigned light_rb_drift;    /* 累计"灯光掩码回读 ≠ 想写值"次数（诊断） */
+    unsigned flaps_rb_drift;    /* 累计"襟翼回读 ≠ 想写值"次数（诊断，
+                                 * 漂移即置 parts_sent_valid=0 触发重写） */
+    unsigned spoiler_rb_drift;  /* 累计"扰流板回读 ≠ 想写值"次数（诊断） */
+    unsigned atcid_rb_drift;    /* 累计"ATC ID 回读 ≠ 呼号"次数（诊断，
+                                 * 漂移即置 atcid_written=0 触发重写） */
+
+    /* AIReleaseControl 宽限期结束后的"部件/灯光/引擎全量重发"哨兵。
+     * 首份 ACC（含襟翼/扰流板）几乎总在宽限期内到达，写入被模拟器静默
+     * 丢弃且此后值不变 → 永远不重写（落地机襟翼/扰流板全收起的根因）。
+     * 位置有探针漂移兜底，部件没有 —— 过了宽限期补一次全量。 */
+    int    grace_flushed;
 
     /* 部件去重：只在值真的变了才写，避免 100Hz 反复写油门杆让模拟器
      * 的引擎声音不断重新起播（"一卡一卡"的另一条来源）。 */
@@ -179,6 +268,13 @@ typedef struct {
     int     has_throttle;     /* 是否收到过 throttle_ratio（0 = 用 0.8 兜底） */
     unsigned lights;          /* bit0 beacon ... bit5 logo */
     unsigned engines_on;      /* bit0..bit7 = 1..8 号发 */
+    /* 每发 RPM/N1 百分比（vPilot 3.12.0 ACC rpm；无 rpm 数据的对端
+     * rpm_known=0，走油门兜底路径）。写 TURB ENG N1 用真实转速驱动
+     * 风扇/螺旋桨动画。 */
+    double  eng_rpm[4];       /* 0..100，对应 1..4 号发 */
+    unsigned rpm_known;       /* bit0..3：该发的 rpm 已知 */
+    double  static_cg_height_ft; /* 对端机模 CG 离地（ACC static_cg_height）*/
+    int     has_static_cg;    /* 1 = 收到过 static_cg_height */
     int     engine_count;
     char    engine_type[4];
     char    gear_type[12];
@@ -196,10 +292,15 @@ extern Player g_players[PLAYER_MAX];
 /* 玩家表锁（CRITICAL_SECTION，由 mconnect.c 初始化）。网络线程与主循环共用。 */
 extern void* g_players_lock;
 
-/* 追加一帧位置（网络线程调用，持锁）。 */
+/* 追加一帧位置（网络线程调用，持锁）。
+ * vx/vy/vz 与 p/q/r 为对端 `^` 携带的速度向量/角速度（协议轴系），
+ * has_vel=0 表示"未知"（不是零速）。 */
 void push_fix(Player* p, double lat, double lon, double alt_m,
               double heading, double pitch, double roll, double gs,
-              double agl_m, int on_ground, double now);
+              double agl_m, int on_ground,
+              double vx, double vy, double vz,
+              double p_rate, double q_rate, double r_rate,
+              int has_vel, double now);
 
 void interpolate_player(Player* p, double now);
 const PositionFix* fix_at(const Player* p, int i);

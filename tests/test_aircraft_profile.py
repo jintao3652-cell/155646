@@ -98,5 +98,56 @@ class TestCanonicalParts(unittest.TestCase):
         self.assertEqual(dst, {"lights": {"strobe_on": False}})
 
 
+class TestEngineRpmAndStaticCg(unittest.TestCase):
+    """vPilot 3.12.0（ACC engines 带 rpm）与 3.3.1（static_cg_height）借鉴。
+
+    接收侧宽容解析：对端带了就用（写 TURB ENG N1 / CG 地面钳制），
+    没带走原路径零影响。⚠️ 我们**上报**的 ACC 绝不能带这些键 ——
+    XFlySim 服务器多一个未知键整块丢弃。"""
+
+    def test_rpm_parsed_and_out_of_range_dropped(self):
+        p = AircraftParts.from_raw(
+            {"engines": {"1": {"on": 1, "rpm_pct": 22},
+                         "2": {"on": 1, "rpm": 9999},
+                         "3": {"on": 0, "rpm": -5},
+                         "4": {"on": 0, "n1": 18.0}}},
+            is_full_data=True)
+        self.assertEqual(p.engines_rpm, {1: 22.0, 4: 18.0})
+        # 9999（物理 RPM）/ -5 丢弃：只消费百分比语义
+        self.assertNotIn(2, p.engines_rpm)
+        self.assertNotIn(3, p.engines_rpm)
+
+    def test_rpm_merge_incremental_keeps_unknown_engines(self):
+        base = AircraftParts.from_raw(
+            {"engines": {"1": {"on": 1, "rpm": 60.0}, "2": {"on": 1}}},
+            is_full_data=True)
+        inc = AircraftParts.from_raw(
+            {"engines": {"2": {"on": 1, "rpm": 55.0}}}, is_full_data=False)
+        merged = base.merge(inc)
+        self.assertEqual(merged.engines_rpm, {1: 60.0, 2: 55.0})
+
+    def test_static_cg_height_parsed_with_range_guard(self):
+        p = AircraftParts.from_raw({"static_cg_height": 7.5}, is_full_data=True)
+        self.assertEqual(p.static_cg_height_ft, 7.5)
+        bad = AircraftParts.from_raw({"static_cg_height": 500}, is_full_data=True)
+        self.assertIsNone(bad.static_cg_height_ft)
+        none = AircraftParts.from_raw({"engines": {}}, is_full_data=True)
+        self.assertIsNone(none.static_cg_height_ft)
+
+    def test_effective_carries_rpm_and_cg(self):
+        p = AircraftParts.from_raw(
+            {"engines": {"1": {"on": 1, "rpm": 60.0},
+                         "2": {"on": 1, "rpm": 62.0}},
+             "static_cg_height": 7.5,
+             "engine_count": 2}, is_full_data=True)
+        eff = p.effective()
+        self.assertEqual(eff["engines_rpm"], {1: 60.0, 2: 62.0})
+        self.assertEqual(eff["static_cg_height_ft"], 7.5)
+        # 上报形状（_server_fields）绝不带 rpm/cg —— 服务器多一个未知键
+        # 整块丢弃 ACC
+        self.assertNotIn("rpm", str(p.to_full_json()["engines"]))
+        self.assertNotIn("static_cg_height", p.to_full_json())
+
+
 if __name__ == "__main__":
     unittest.main()

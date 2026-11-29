@@ -264,6 +264,9 @@ static const TypeAlias kAlias[] = {
     { "B772", "B78X" }, { "B773", "B78X" }, { "B77L", "B78X" },
     { "B77W", "B78X" }, { "B788", "B78X" }, { "B789", "B78X" },
     { "B78X", "B78X" },
+    /* 货机机型码（目录里没有对应条目时落到同族客机模型） */
+    { "B77F", "B77L" },   /* 777F：B77L（777-200LR）衍生 */
+    { "A33F", "A333" },   /* A330F 货机 */
     /* 空客 A320 家族 → A20N */
     { "A318", "A20N" }, { "A319", "A20N" }, { "A320", "A20N" },
     { "A321", "A20N" }, { "A20N", "A20N" }, { "A21N", "A20N" },
@@ -580,6 +583,132 @@ static void airline_from_cfg(Ini* ini, char* out, int cap) {
     }
 }
 
+/* ---------------- 涂装包（VARIATION 形式）的 icao/航司补全 ----------------
+ *
+ * fycyc C919 系列实测：涂装包 aircraft.cfg 只有 [VERSION]/[VARIATION]/
+ * [FLTSIM.N]——没有 [GENERAL]，icao_type_designator 与 ICAO 形状的航司码
+ * 都缺失；atc_airline 还是全名（"Air China"）。旧扫描产出 icao 空/
+ * airline 空的条目，四级匹配永远无法命中 → 本机装了航司涂装也只会画
+ * 基础包的默认涂装。两条补全链：
+ *   1. icao 从 [VARIATION] base_container 指向的基准包继承；
+ *   2. 航司从 atc_airline/标题/包名里的名称表或独立 ICAO token 推断。 */
+
+/* 常见航司全名 → ICAO 码（本网以国内承运人为主；大小写不敏感子串）。 */
+static const struct {
+    const char* name;
+    const char* icao;
+} kAirlineNames[] = {
+    { "air china",      "CCA" },
+    { "airchina",       "CCA" },
+    { "china southern", "CSN" },
+    { "chinasouthern",  "CSN" },
+    { "china eastern",  "CES" },
+    { "chinaeastern",   "CES" },
+    { "xiamen",         "CXA" },
+    { "shenzhen",       "CSZ" },
+    { "sichuan",        "CSC" },
+    { "shandong",       "CDG" },
+    { "juneyao",        "DKH" },
+    { "hainan",         "CHH" },
+    { "spring",         "CQH" },
+    { "chengdu",        "CUA" },
+    { "loong",          "GCL" },
+    { "tibet",          "TBA" },
+    { "west air",       "PNW" },
+    { "plaf",           "PLAF" },   /* 空军涂装包用的伪码 */
+};
+
+/* 从自由文本（标题/包名/atc_airline 值）推断航司 ICAO 码。
+ * 只用名称表子串匹配 —— 裸 token 扫描（2~4 位大写）会误报：
+ * 包名 "FYCYC_C919_BASE" 会推出航司 "BASE"。未命中返回空。 */
+static void airline_from_text(const char* text, char* out, int cap) {
+    char low[256];
+    size_t i, n = 0;
+    size_t k;
+
+    out[0] = '\0';
+    if (!text || !text[0] || cap < 4) return;
+    for (i = 0; text[i] && n < sizeof(low) - 1; i++)
+        low[n++] = (char)tolower((unsigned char)text[i]);
+    low[n] = '\0';
+    for (k = 0; k < sizeof(kAirlineNames) / sizeof(kAirlineNames[0]); k++) {
+        if (strstr(low, kAirlineNames[k].name)) {
+            snprintf(out, (size_t)cap, "%s", kAirlineNames[k].icao);
+            return;
+        }
+    }
+}
+
+/* cfg 路径 → 包根目录名：<pkg>\SimObjects\Airplanes\<dir>\aircraft.cfg
+ * → <pkg>。找不到 \SimObjects\ 分隔时退 aircraft.cfg 的上级目录名。 */
+static void package_name_from_path(const char* cfg_path, char* out, int cap) {
+    const char* p;
+    const char* seg_start = cfg_path;
+    const char* seg_end = NULL;
+
+    out[0] = '\0';
+    if (!cfg_path || !cfg_path[0] || cap < 2) return;
+    for (p = cfg_path; p[0]; p++) {
+        if ((p[0] == '\\' || p[0] == '/') &&
+            _strnicmp(p, "\\simobjects\\", 12) == 0) {
+            seg_end = p;
+            break;
+        }
+    }
+    if (seg_end) {
+        const char* q;
+        for (q = cfg_path; q < seg_end; q++)
+            if (q[0] == '\\' || q[0] == '/') seg_start = q + 1;
+    } else {
+        const char* last = strrchr(cfg_path, '\\');
+        const char* prev = NULL;
+        const char* q;
+        if (!last) return;
+        for (q = cfg_path; q < last; q++)
+            if (q[0] == '\\' || q[0] == '/') prev = q;
+        seg_start = prev ? prev + 1 : cfg_path;
+        seg_end = last;
+    }
+    {
+        size_t len = (size_t)(seg_end - seg_start);
+        if (len > 0 && len < (size_t)cap - 1) {
+            memcpy(out, seg_start, len);
+            out[len] = '\0';
+        }
+    }
+}
+
+/* 涂装包没有 [GENERAL] 时，从 [VARIATION] base_container 指向的
+ * 基准包 aircraft.cfg 继承 icao_type_designator。base_container 是
+ * 相对涂装包 SimObjects 目录的路径（"..\fycyc_aircraft_c919"）。 */
+static void icao_from_base_container(Ini* ini, const char* cfg_path,
+                                     char* out, int cap) {
+    char base[160];
+    char dir[MAX_PATH];
+    char path[MAX_PATH * 2];
+    const char* slash;
+    Ini* b;
+    char v[64];
+
+    out[0] = '\0';
+    if (!ini || cap < 2) return;
+    if (!ini_goto(ini, "VARIATION") ||
+        !ini_get(ini, "base_container", base, sizeof(base)) || !base[0])
+        return;
+    slash = strrchr(cfg_path, '\\');
+    if (!slash) return;
+    if ((size_t)(slash - cfg_path) >= sizeof(dir)) return;
+    memcpy(dir, cfg_path, (size_t)(slash - cfg_path));
+    dir[slash - cfg_path] = '\0';
+    snprintf(path, sizeof(path), "%s\\%s\\aircraft.cfg", dir, base);
+    b = ini_open(path);
+    if (!b) return;
+    if (ini_goto(b, "GENERAL") &&
+        ini_get(b, "icao_type_designator", v, sizeof(v)))
+        catalog_sanitize_icao(v, out, cap);
+    ini_close(b);
+}
+
 /* 解析一个 aircraft.cfg：
  *   [GENERAL] icao_type_designator / atc_model
  *   [FLTSIM.N] title / atc_id / atc_airline / icao_airline / texture
@@ -593,6 +722,11 @@ static void scan_aircraft_cfg(const char* cfg_path, int source) {
     if (!ini) return;
 
     icao_from_cfg(ini, icao, sizeof(icao));
+    /* 涂装包（VARIATION 形式）没有 [GENERAL]：从 base_container 指向的
+     * 基准包继承 icao —— 否则整包条目无法参与按机型的匹配（fycyc C919
+     * 系列实测：装了航司涂装也只会画基础包默认涂装）。 */
+    if (!icao[0])
+        icao_from_base_container(ini, cfg_path, icao, sizeof(icao));
 
     /* 是否有 FLTSIM 节 */
     ini_rewind(ini);
@@ -636,6 +770,23 @@ static void scan_aircraft_cfg(const char* cfg_path, int source) {
                 continue;
 
             airline_from_cfg(ini, airline, sizeof(airline));
+            /* 涂装包的 atc_airline 常是航司全名（"Air China"）或缺失：
+             * 从 atc_airline 值/标题/包名推断 ICAO 航司码 */
+            if (!airline[0]) {
+                char raw[64];
+                if (ini_get(ini, "icao_airline", raw, sizeof(raw)) && raw[0])
+                    airline_from_text(raw, airline, sizeof(airline));
+                if (!airline[0] &&
+                    ini_get(ini, "atc_airline", raw, sizeof(raw)) && raw[0])
+                    airline_from_text(raw, airline, sizeof(airline));
+                if (!airline[0])
+                    airline_from_text(title, airline, sizeof(airline));
+                if (!airline[0]) {
+                    char pkg[64];
+                    package_name_from_path(cfg_path, pkg, sizeof(pkg));
+                    airline_from_text(pkg, airline, sizeof(airline));
+                }
+            }
 
             if (ini_get(ini, "atc_id", reg, sizeof(reg))) {
                 size_t n = strlen(reg);
@@ -913,6 +1064,16 @@ int catalog_count(void) {
     return n;
 }
 
+int catalog_source_count(int source) {
+    int i, n = 0;
+    if (!g_cat_lock_init) return 0;
+    LOCK_ENTER(&g_cat_lock);
+    for (i = 0; i < g_cat_n; i++)
+        if (g_cat[i].source == source) n++;
+    LOCK_LEAVE(&g_cat_lock);
+    return n;
+}
+
 int catalog_builtin_count(void) {
     return (int)(sizeof(kBuiltin) / sizeof(kBuiltin[0]));
 }
@@ -1099,18 +1260,29 @@ static int code_token_match(const char* text, const char* code) {
  *   avoid 命中 → -18（变体错比航司错更难接受：连机身长度都不对）
  */
 typedef struct {
-    const char* want;
+    const char* want[4];
     const char* avoid[4];
 } VariantRule;
 
 static const VariantRule* variant_rule_for(const char* icao, const char* family) {
-    static const VariantRule kMax8 = { "max 8",   { "max 200", "max 8200", "max 9", "max 10" } };
+    static const VariantRule kMax8 = { { "max 8" },   { "max 200", "max 8200", "max 9", "max 10" } };
     /* IATA 的 7M8 同时对应 737-8 与 737-8-200，所以只有 family 里写明
      * "MAX 200 / 8200" 时才按 MAX 200 判；否则 7M8 仍按 MAX 8 处理。 */
-    static const VariantRule kMax200 = { "max 200", { "max 8", "max 9", "max 10", NULL } };
-    static const VariantRule kMax9 = { "max 9",   { "max 8", "max 200", "max 10", NULL } };
-    static const VariantRule kMax7 = { "max 7",   { "max 8", "max 9", "max 200", NULL } };
-    static const VariantRule kMax10 = { "max 10", { "max 8", "max 9", "max 200", NULL } };
+    static const VariantRule kMax200 = { { "max 200" }, { "max 8", "max 9", "max 10", NULL } };
+    static const VariantRule kMax9 = { { "max 9" },   { "max 8", "max 200", "max 10", NULL } };
+    static const VariantRule kMax7 = { { "max 7" },   { "max 8", "max 9", "max 200", NULL } };
+    static const VariantRule kMax10 = { { "max 10" }, { "max 8", "max 9", "max 200", NULL } };
+    /* 货机/客机混装的 ICAO：77L 同时承载 777LR（客机）与 77F（货机，
+     * FSLTL 目录名 FSLTL_B77LF_*、标题带 Cargo），A333/A332 同理可能有
+     * A33F 货机条目。按远端 ICAO 想要/避开货机特征，客机不能被画成货机。 */
+    static const VariantRule k77F  = { { "77f", "b77lf", "cargo", "freight" },
+                                       { NULL, NULL, NULL, NULL } };
+    static const VariantRule k77Lp = { { NULL, NULL, NULL, NULL },
+                                       { "b77lf", "77f", "cargo", "freight" } };
+    static const VariantRule kA33F = { { "a33f", "cargo", "freight", NULL },
+                                       { NULL, NULL, NULL, NULL } };
+    static const VariantRule kA33p = { { NULL, NULL, NULL, NULL },
+                                       { "a33f", "cargo", "freight" } };
     char fam[64];
     lower_into(fam, sizeof(fam), family);
 
@@ -1123,6 +1295,11 @@ static const VariantRule* variant_rule_for(const char* icao, const char* family)
     if (strstr(fam, "7m9") || strstr(fam, "max9") || strstr(fam, "max 9")) return &kMax9;
     if (strstr(fam, "7m7") || strstr(fam, "max7") || strstr(fam, "max 7")) return &kMax7;
     if (strstr(fam, "7m10") || strstr(fam, "max10") || strstr(fam, "max 10")) return &kMax10;
+    if (_stricmp(icao, "B77F") == 0) return &k77F;
+    if (_stricmp(icao, "B77L") == 0) return &k77Lp;
+    if (_stricmp(icao, "A33F") == 0) return &kA33F;
+    if (_stricmp(icao, "A333") == 0 || _stricmp(icao, "A332") == 0)
+        return &kA33p;
     return NULL;
 }
 
@@ -1137,7 +1314,9 @@ static int variant_score(const char* icao, const char* family,
     for (i = 0; i < 4 && r->avoid[i]; ++i) {
         if (has_ci(both, r->avoid[i])) return -18;
     }
-    if (has_ci(both, r->want)) return 8;
+    for (i = 0; i < 4 && r->want[i]; ++i) {
+        if (has_ci(both, r->want[i])) return 8;
+    }
     return 0;
 }
 
@@ -1192,14 +1371,17 @@ static int match_in_catalog(const char* icao, const char* airline,
                 score = 70;
             }
         }
-        /* 第 3 级：同机型通用涂装；别家航司的漆只值 5 分 */
+        /* 第 3 级：同机型通用涂装；别家航司的漆只值 5 分。
+         * 航司未知的条目（涂装包没写航司）值 15 —— 对端报了未知航司时，
+         * "不知道是谁的漆"比"确定是别家的漆"更接近真实，绝不串漆的
+         * 中间档。 */
         if (score < 0) {
             if (is_generic_name(e->livery) || is_generic_name(e->title))
                 score = 45;
             else if (!e->livery[0])
                 score = 35;
             else
-                score = 5;
+                score = e->airline[0] ? 5 : 15;
         }
 
         score += variant_score(icao, family, e->title, e->livery);

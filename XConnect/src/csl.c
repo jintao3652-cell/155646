@@ -347,7 +347,29 @@ static XPLMInstanceRef create_from_rel(const char* relPath, int* slotOut) {
 
 /* ---------------- xsb_aircraft.txt 解析（X-CSL 复合模型 + 涂装） ---------------- */
 
-#define CSL_MAX_VARIANTS 200   /* 单包变体（涂装）上限 */
+/* 忽略大小写的前缀比较（read_variants 解析 OBJ8 分组时用；
+ * 与下方的 starts_with_ci 语义相同，但本函数必须定义在 read_variants 之前）。 */
+static int strnicmp_ascii(const char* a, const char* b, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb) return ca - cb;
+        if (!ca) return 0;
+    }
+    return 0;
+}
+
+#define CSL_MAX_VARIANTS 400   /* 单包变体（涂装）上限 */
+
+/* 为什么是 400 而不是 200：
+ * X-CSL 的 A320/A321 这类大包，光涂装变体就接近 200 条（国内几大家的多个
+ * 分/子公司涂装都在里面）。原来卡 200 且**溢出后静默 continue** —— 排在文件
+ * 后面的航司（按字母序很容易落到 CXA/CSN 这种靠后的码）永远匹配不到，
+ * 现场表现就是"明明包里有这家的涂装，却给我挂了别家的"。
+ * 400 条 × 约 0.9 KB ≈ 360 KB 静态内存，桌面插件可以接受；
+ * 真的超了也必须打日志，绝不静默丢。 */
+static const int kMaxVariants = CSL_MAX_VARIANTS;
 
 typedef struct {
     char name[24];
@@ -355,6 +377,9 @@ typedef struct {
     char note[64];                 /* AIRLINE/LIVERY 行尾附加 token（可能是尾号） */
     char objs[CSL_MAX_OBJS][200];  /* 该变体的 OBJ 路径（xsb 原样） */
     int  n;
+    /* 该变体是否带灯对象：xsb 里 `OBJ8 LIGHTS YES xxx.obj` 这一行。
+     * 灯不亮时第一件事就是看它：没有灯对象，dataref 给什么都看不见。 */
+    int  has_lights;
 } CslVariant;
 
 static CslVariant g_variants[CSL_MAX_VARIANTS];
@@ -386,14 +411,43 @@ static int read_variants(const char* xsbPath, CslVariant* out, int maxOut) {
                 out[cur].name[k] = '\0';
             }
         } else if (cur >= 0 && strncmp(s, "OBJ8 ", 5) == 0) {
+            /* xsb 行格式（xplanemp2 CSLLibrary.cpp::ParseObj8Command 实证）：
+             *     OBJ8 <group> <animate YES|NO> <filename>
+             * <group> ∈ {SOLID, LIGHTS, LOD}。LIGHTS 组的 OBJ 是**灯几何**，
+             * 原件里的 ANIM 绑的是 libxplanemp/controls/*_lites_on。
+             * 我们原来只取"最后一个 token"当路径（这部分是对的），但从没
+             * 记录过分组 —— 于是"灯为什么完全不亮"无法排查。 */
             char* last = NULL;
+            int grp_lights = 0;
+            int tokidx = 0;
             for (tok = strtok(s + 5, " \t\r\n"); tok;
-                 tok = strtok(NULL, " \t\r\n")) last = tok;
+                 tok = strtok(NULL, " \t\r\n"), tokidx++) {
+                if (tokidx == 0 && strnicmp_ascii(tok, "LIGHTS", 6) == 0)
+                    grp_lights = 1;
+                last = tok;
+            }
             if (last && out[cur].n < CSL_MAX_OBJS) {
                 strncpy(out[cur].objs[out[cur].n], last,
                         sizeof(out[cur].objs[0]) - 1);
                 out[cur].objs[out[cur].n][sizeof(out[cur].objs[0]) - 1] = '\0';
                 out[cur].n++;
+                if (grp_lights) out[cur].has_lights = 1;
+            }
+        } else if (cur >= 0 && strncmp(s, "LIGHT ", 6) == 0) {
+            /* 旧式灯对象行：LIGHT <obj> <x> <y> <z>。
+             * xplanemp2 里 LIGHT 与 `OBJ8 LIGHTS` 是同一用途的两代写法，
+             * 两种都要吃，否则老包（BlueBell 早期）的灯永远不出现。 */
+            char* p = s + 6;
+            char* e = p;
+            while (*e && *e != ' ' && *e != '\t' && *e != '\r' && *e != '\n') e++;
+            if (e > p && out[cur].n < CSL_MAX_OBJS) {
+                const size_t len = (size_t)(e - p);
+                if (len < sizeof(out[cur].objs[0])) {
+                    memcpy(out[cur].objs[out[cur].n], p, len);
+                    out[cur].objs[out[cur].n][len] = '\0';
+                    out[cur].n++;
+                    out[cur].has_lights = 1;
+                }
             }
         } else if (cur >= 0 &&
                    (strncmp(s, "AIRLINE ", 8) == 0 ||
@@ -500,6 +554,45 @@ static int variant_reg_specific(const CslVariant* v) {
 #define MATCH_TYPE     3
 #define MATCH_RANDOM   4   /* 无航司映射：同机型随机真实航司涂装 */
 
+/* 在字符串里找"独立 token"式的码（前后必须是非字母数字）。
+ * 只用于 3 位航司码，避免 "A32" 之类前缀误命中 "A321"。 */
+static int token_has_code(const char* s, const char* code, int n) {
+    size_t i = 0;
+    if (!s || !code || n <= 0) return 0;
+    while (s[i]) {
+        int k;
+        if (i > 0 && isalnum((unsigned char)s[i - 1])) { i++; continue; }
+        for (k = 0; k < n; k++) {
+            if (!s[i + (size_t)k]) return 0;
+            if (toupper((unsigned char)s[i + (size_t)k]) !=
+                toupper((unsigned char)code[k]))
+                break;
+        }
+        if (k == n) {
+            const unsigned char next = (unsigned char)s[i + (size_t)n];
+            if (!next || !isalnum(next)) return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* 航司码是否写在模型名/OBJ 文件名里。
+ *
+ * 有些包的 xsb 没有 AIRLINE/LIVERY 行，代码只在名字里：
+ *     OBJ8_AIRCRAFT A321_CXA
+ *     OBJ8 LIGHTS YES A321_CXA_lights.obj
+ * 旧实现只认 AIRLINE/LIVERY 行，这类包就永远"没有航司"→ 落到随机涂装，
+ * 表现为"我明明选了国航，却给我挂别家"。 */
+static int variant_name_has_airline(const CslVariant* v, const char* airline) {
+    int i;
+    if (!airline || strlen(airline) != 3) return 0;
+    if (token_has_code(v->name, airline, 3)) return 1;
+    for (i = 0; i < v->n; i++)
+        if (token_has_code(v->objs[i], airline, 3)) return 1;
+    return 0;
+}
+
 static int pick_variant(int n, const char* airline, const char* reg,
                         int* tier) {
     char regn[32];
@@ -543,6 +636,14 @@ static int pick_variant(int n, const char* airline, const char* reg,
                     if (tier) *tier = MATCH_AIRLINE;
                     return i;
                 }
+            }
+        }
+        /* 代码只写在模型名里（无 AIRLINE/LIVERY 行的包）：按名字里的 3 位 token 认。
+         * 放在精确码/前缀之后，避免抢走更可靠的匹配。 */
+        for (i = 0; i < n; i++) {
+            if (variant_name_has_airline(&g_variants[i], airline)) {
+                if (tier) *tier = MATCH_AIRLINE;
+                return i;
             }
         }
     }
@@ -835,14 +936,42 @@ static int load_pack(CslNode* node, const char* pack, const char* family,
     n = read_variants(xsb, g_variants, CSL_MAX_VARIANTS);
     if (n > 0) {
         int vi = pick_variant(n, airline, reg, &g_last_tier);
-        /* 不优先白机：没有航司映射，或只匹配到 ZZZ/ANY/白机基础变体时，
-         * 先随机一个同机型真实航司涂装；只有包里没有真实航司才用白机。 */
-        if (vi < 0 || g_last_tier == MATCH_TYPE) {
+        /* 只有"连白机/通用涂装都没有"时才随机一个真实航司涂装。
+         *
+         * 旧实现把 MATCH_TYPE（已匹配到 ZZZ/ANY/GEN/无涂装基础变体）也覆盖成
+         * 随机真实航司，注释理由是"白机不如真实涂装好看"。代价是**挂错航司**：
+         * 实测 CXA（厦门航空）的 A321 被挂成 Santa Xpress —— 用户对"这是别家
+         * 飞机"的容忍度远低于"这是一架白机"。swift/vPilot 的随机涂装也只发生在
+         * 完全没有同型可用模型时。 */
+        if (vi < 0) {
             const int rv = pick_random_variant(n, seed);
             if (rv >= 0) {
                 vi = rv;
                 g_last_tier = MATCH_RANDOM;
             }
+        }
+
+        /* 诊断：没有命中航司/注册号时，把包内前 8 个变体码打出来。
+         * "包里根本没有 CXA" 与 "CXA 在包里但码没解析出来" 是两种完全不同
+         * 的问题，没有这行日志只能靠猜。 */
+        if (g_last_tier != MATCH_AIRLINE && g_last_tier != MATCH_REG) {
+            char codes[128];
+            size_t used = 0;
+            int shown = 0;
+            codes[0] = '\0';
+            for (i = 0; i < n && shown < 8; i++) {
+                const char* c = g_variants[i].code[0] ? g_variants[i].code : "-";
+                const int w = snprintf(codes + used, sizeof(codes) - used,
+                                       "%s%s", used ? "," : "", c);
+                if (w <= 0 || (size_t)w >= sizeof(codes) - used) break;
+                used += (size_t)w;
+                shown++;
+            }
+            xconnect_logf("csl: pack %s: airline %s not matched (tier=%s), "
+                          "%d variants, codes=[%s]%s",
+                          pack, (airline && *airline) ? airline : "-",
+                          match_tier_name(g_last_tier), n, codes,
+                          (n > shown) ? ",..." : "");
         }
         if (vi >= 0) {
             for (i = 0; i < g_variants[vi].n && node->inst_count < CSL_MAX_OBJS;
@@ -862,6 +991,13 @@ static int load_pack(CslNode* node, const char* pack, const char* family,
                 strncpy(node->variant_name, g_variants[vi].name,
                         sizeof(node->variant_name) - 1);
                 node->variant_name[sizeof(node->variant_name) - 1] = '\0';
+                /* 灯不亮的第一嫌疑：这个变体压根没有灯对象。
+                 * 有灯对象才会加载 `OBJ8 LIGHTS`/`LIGHT` 那一行。 */
+                if (!g_variants[vi].has_lights)
+                    xconnect_logf("csl: pack %s variant %s has NO light object "
+                                  "(xsb 里没有 OBJ8 LIGHTS / LIGHT 行) —— "
+                                  "灯光 dataref 给了也不会显示",
+                                  pack, g_variants[vi].name);
                 return node->inst_count;
             }
         }

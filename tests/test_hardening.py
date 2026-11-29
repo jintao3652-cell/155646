@@ -101,6 +101,52 @@ class TestLineLimit(unittest.TestCase):
         self.assertFalse(dropped)
 
 
+class TestOutboundFrameInjection(unittest.TestCase):
+    """出站报文的 CRLF 协议帧注入（不是 SQLi/XSS）。
+
+    FSD 是 CRLF 分行的文本协议。用户可控串（私聊正文等）带 CR/LF 时，
+    接收端会把它切成**两条报文** —— 一条私聊就能注入 `#DP`/`$CQ` 等任意命令。
+    防线放在 `FsdLink.send()`：所有出站报文的唯一闸口。
+    """
+
+    class _Sock:
+        def __init__(self):
+            self.sent: list[bytes] = []
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.append(data)
+
+    def _link(self):
+        from xfly_client.fsd.link import FsdLink
+        lk = FsdLink("127.0.0.1")
+        sock = self._Sock()
+        lk._sock = sock          # 绕开真实 socket：只测分帧逻辑
+        return lk, sock
+
+    def test_crlf_in_payload_does_not_split_frame(self):
+        lk, sock = self._link()
+        lk.send("#TMA:B:hi\r\n#DP123456:999")
+        raw = sock.sent[0]
+        # 只允许结尾那一个 CRLF（行内的 CR/LF 已被替换成空格）
+        self.assertEqual(raw.count(b"\r\n"), 1)
+        self.assertTrue(raw.endswith(b"\r\n"))
+
+    def test_injected_second_pdu_is_flattened(self):
+        from xfly_client.fsd.link import split_lines
+        lk, sock = self._link()
+        lk.send("#TMA:B:hi\r\n#DP123456:999")
+        lines, _rest, _dropped = split_lines("", sock.sent[0].decode("gb18030"))
+        self.assertEqual(len(lines), 1, f"不应被切成多条报文：{lines}")
+        # 注入内容退化成正文的一部分（空格分隔），仍以 #TM 开头
+        self.assertTrue(lines[0].startswith("#TMA:B:hi"))
+
+    def test_outbound_oversize_is_capped(self):
+        from xfly_client.fsd.link import MAX_LINE_BYTES
+        lk, sock = self._link()
+        lk.send("#TMA:B:" + "x" * (MAX_LINE_BYTES * 2))
+        self.assertLessEqual(len(sock.sent[0]), MAX_LINE_BYTES + 2)
+
+
 class TestPeerInputSanitising(unittest.TestCase):
     def test_callsign_whitelist(self):
         self.assertTrue(_valid_callsign("SJX110"))

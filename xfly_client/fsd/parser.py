@@ -35,6 +35,19 @@ class PilotPositionData:
     pbh: int = 0
     on_ground: bool = False   # PBH bit1（@ 与 VI/SL/ST 都携带）
     agl_ft: float = -1.0      # 遥测离地高度（仅 ^ / #SL / #ST 携带，-1 未知）
+    # ---- 视觉位置的速度向量与角速度（仅 `^` 携带，swift VisualPilotDataUpdate）
+    # 轴系：vx=+东、vy=+上、vz=+南（m/s）；p/q/r=滚转/俯仰/偏航率（rad/s）。
+    # 这三个分量是"对端转弯时轨迹准不准"的关键：没有它们，本地只能用两帧
+    # 位移连线外推，弦被当成切线，转弯半径会系统性偏大。
+    vx: float = 0.0
+    vy: float = 0.0
+    vz: float = 0.0
+    p_rate: float = 0.0
+    q_rate: float = 0.0
+    r_rate: float = 0.0
+    has_vel: bool = False     # `^` 且速度字段齐全
+    # 前轮实际转角（度，左负右正）：xPilot 的 noseWheelAngle，驱动 CSL 前轮偏转
+    nose_gear_deg: float = 0.0
 
 
 @dataclass
@@ -45,6 +58,38 @@ class AtcPositionData:
     rating: int = 0
     lat: float = 0.0
     lon: float = 0.0
+
+
+def _visual_velocity(f: list[str]) -> dict:
+    """解析 `^` 尾部的速度向量与角速度。
+
+    swift `VisualPilotDataUpdate::toTokens()` 线序：
+        from:lat:lon:altTrue:altAgl:pbh:vx:vy:vz:pitchRate:headingRate:bankRate:noseGear
+    ``fromTokens`` 把 tokens[9] 当 pitch、[10] 当 heading、[11] 当 bank —— 与
+    构造参数顺序不同，按"线上顺序"解析才不会把偏航率当滚转率。
+
+    缺字段/非数字 → ``has_vel=False``，**不填 0**。0 速度在下游表示"对端确实静止"，
+    与"未知"必须区分开：混在一起会让静止判据误判。
+    """
+    if len(f) < 9:
+        return {"has_vel": False}
+    try:
+        vx, vy, vz = float(f[6]), float(f[7]), float(f[8])
+    except ValueError:
+        return {"has_vel": False}
+    out: dict = {"vx": vx, "vy": vy, "vz": vz, "has_vel": True}
+    for key, idx in (("q_rate", 9), ("r_rate", 10), ("p_rate", 11)):
+        try:
+            out[key] = float(f[idx]) if len(f) > idx else 0.0
+        except ValueError:
+            out[key] = 0.0
+    # 第 13 个字段（下标 12）= noseGearAngle（度）。老客户端可能发 0/1 当"放下"用，
+    # 数值本身无害：1° 的偏转在视觉上就是直轮。
+    try:
+        out["nose_gear_deg"] = float(f[12]) if len(f) > 12 else 0.0
+    except ValueError:
+        out["nose_gear_deg"] = 0.0
+    return out
 
 
 _NO_TO = {"@", "^", "#ST", "#SL", "#DP", "#DA", "%"}
@@ -173,6 +218,7 @@ def try_get_pilot_position(p: ParsedPacket) -> PilotPositionData | None:
                 # AGL≈0 也视为在地面（部分客户端 PBH 的 onGround 位恒为 0）
                 on_ground=_pbh_on_ground(pbh) or (0.0 <= agl <= 1.5),
                 agl_ft=agl,
+                **_visual_velocity(f),
             )
         except ValueError:
             return None

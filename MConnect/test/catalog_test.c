@@ -264,6 +264,50 @@ int main(void) {
                 sizeof(all) - strlen(all) - 1);
         make_package(root, "TOKEN_E190", "E190", all, "");
     }
+
+    /* 包 10：C919 系列 —— 基础包（有 [GENERAL] icao）+ VARIATION 涂装包
+     * （无 [GENERAL]、atc_airline 是航司全名）。复现 fycyc C919 系列的
+     * 结构：涂装包必须靠 base_container 继承 icao、靠名称表/包名推断
+     * 航司，否则装了航司涂装也只会画基础包默认涂装。 */
+    {
+        char all[2048] = "";
+        strncat(all, fltsim("FYCYC 919 FYCYC Studio (B-1011 | 2023)",
+                            "FYCYC", "", ""),
+                sizeof(all) - strlen(all) - 1);
+        make_package(root, "FYCYC_C919_BASE", "C919", all, "");
+    }
+    {
+        char dir[MAX_PATH], cfg[MAX_PATH];
+        snprintf(dir, sizeof(dir), "%s\\SimObjects\\Airplanes\\FYCYC_C919_CCA",
+                 root);
+        mkdir_p(dir);
+        snprintf(cfg, sizeof(cfg), "%s\\aircraft.cfg", dir);
+        write_file(cfg,
+                   "[VERSION]\r\nmajor=1\r\nminor=0\r\n\r\n"
+                   "[VARIATION]\r\nbase_container=\"..\\FYCYC_C919_BASE\"\r\n"
+                   "\r\n[FLTSIM.0]\r\n"
+                   "title=\"FYCYC C919X Air China B-659T\"\r\n"
+                   "texture=\"B659T\"\r\n"
+                   "atc_airline=\"Air China\"\r\n"
+                   "atc_id=\"B659T\"\r\n");
+    }
+
+    /* 包 11：777F 可用的同族模型（B77L）——B77F 货机别名回退的落点。
+     * B77L 是客机/货机混装 ICAO：同时造客机（AAL）与货机（FDX Cargo）
+     * 两个条目，远端 B77F 必须挑货机、B77L 必须挑客机。 */
+    {
+        char all[1024] = "";
+        strncat(all, fltsim("FSLTL 777-200LR AAL", "AAL", "AAL", ""),
+                sizeof(all) - strlen(all) - 1);
+        make_package(root, "FSLTL_B77L_AAL", "B77L", all, "");
+    }
+    {
+        char all[1024] = "";
+        strncat(all, fltsim("FSLTL_TFS_B77L_FDX-Federal Express_Cargo",
+                            "FDX", "FDX", ""),
+                sizeof(all) - strlen(all) - 1);
+        make_package(root, "FSLTL_B77LF_FDX", "B77L", all, "");
+    }
     /* 扫描 */
     g_sc.supports_modular = 0;     /* 先按 2020 测 */
     catalog_start_scan(root);
@@ -450,6 +494,34 @@ int main(void) {
     catalog_match_ex("E190", "NSY", "", "", &m);
     check(m.found == 1, "仍有可创建条目（最后兜底）", NULL);
     check(m.airline_missing == 1, "如实标记缺航司涂装", NULL);
+
+    /* --- 16. VARIATION 涂装包：icao 继承 + 航司名表（fycyc C919 复现） --- */
+    printf("\n[16] 涂装包 base_container 继承 + 航司名表（C919）\n");
+    catalog_match("C919", "CCA", "", &m);
+    check(m.found == 1, "命中", NULL);
+    check(m.level == 2, "级别 = AIRLINE(2)", NULL);
+    check_str(m.title, "FYCYC C919X Air China B-659T",
+              "选中 Air China 涂装包（而非基础包默认涂装）");
+    catalog_match("C919", "", "B-659T", &m);
+    check(m.found == 1, "命中", NULL);
+    check(m.level == 1, "级别 = REG(1)", NULL);
+    check_str(m.title, "FYCYC C919X Air China B-659T", "尾号命中涂装包");
+    catalog_match("C919", "XXX", "", &m);
+    check_str(m.title, "FYCYC 919 FYCYC Studio (B-1011 | 2023)",
+              "未知航司仍回基础包（不串漆）");
+
+    /* --- 17. 货机机型别名（B77F → B77L）+ 客机/货机变体区分 --- */
+    printf("\n[17] 货机机型别名（B77F → B77L）与客货机区分\n");
+    catalog_match("B77F", "FDX", "", &m);
+    check(m.found == 1, "命中", NULL);
+    check(m.level == 4, "级别 = FALLBACK(4)", NULL);
+    check(strstr(m.title, "Cargo") != NULL,
+          "B77F 挑货机条目（非通用箱体）", m.title);
+    catalog_match("B77L", "AAL", "", &m);
+    check(m.found == 1, "命中", NULL);
+    check(m.level == 2, "级别 = AIRLINE(2)", NULL);
+    check(strstr(m.title, "Cargo") == NULL,
+          "B77L 客机不串货机条目", m.title);
 
     /* 汇总 */
     printf("\n== 结果: %d 通过, %d 失败 ==\n", g_pass, g_fail);

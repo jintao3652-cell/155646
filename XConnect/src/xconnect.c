@@ -222,6 +222,11 @@ static void handle_client_line(const char* line) {
                             double pitch = 0, bank = 0, heading = 0, gs = 0;
                             double agl_m = -1.0;   /* 未知：客户端未提供 */
                             int on_ground = 0;
+                            /* 遥测速度向量与角速度（`^`/`#SL`/`#ST` 携带）。
+                             * 缺任一分量 → has_vel=0，外推退回两帧差法。 */
+                            double vx = 0, vy = 0, vz = 0;
+                            double p_rate = 0, q_rate = 0, r_rate = 0;
+                            int has_vel = 0;
                             const Json* jg;
                             GETSTR("aircraft", p->icao);
                             GETSTR("airline", p->airline);
@@ -246,6 +251,50 @@ static void handle_client_line(const char* line) {
                                 if (jg->type == JSON_BOOL) on_ground = jg->bval ? 1 : 0;
                                 else if (jg->type == JSON_NUM) on_ground = jg->num != 0.0;
                             }
+                            /* 速度向量（m/s，X-Plane 轴系 x=东/y=上/z=南）与角速度
+                             * （rad/s）。对端只发 @/VI 时没有这些键，has_vel 保持 0。
+                             *
+                             * 这一步是"轨迹准不准"的关键：没有速度时，外推只能靠
+                             * 两帧位移连线，转弯中会系统性地把弦当切线，看起来
+                             * 是"转弯半径偏大/切内圈"。 */
+                            {
+                                int nv = 0;
+                                int hv = 0;
+                                jg = json_get(el, "has_vel");
+                                if (jg) {
+                                    if (jg->type == JSON_BOOL) hv = jg->bval ? 1 : 0;
+                                    else if (jg->type == JSON_NUM) hv = jg->num != 0.0;
+                                }
+                                jg = json_get(el, "vx");
+                                if (jg && jg->type == JSON_NUM) { vx = jg->num; nv++; }
+                                jg = json_get(el, "vy");
+                                if (jg && jg->type == JSON_NUM) { vy = jg->num; nv++; }
+                                jg = json_get(el, "vz");
+                                if (jg && jg->type == JSON_NUM) { vz = jg->num; nv++; }
+                                /* 三个分量齐全 + has_vel 才采信：只发 @/VI 的对端
+                                 * 没有速度，客户端会显式送 has_vel=false。 */
+                                has_vel = hv && (nv == 3);
+                                jg = json_get(el, "p_rate");
+                                if (jg && jg->type == JSON_NUM) p_rate = jg->num;
+                                jg = json_get(el, "q_rate");
+                                if (jg && jg->type == JSON_NUM) q_rate = jg->num;
+                                jg = json_get(el, "r_rate");
+                                if (jg && jg->type == JSON_NUM) r_rate = jg->num;
+                            }
+                            /* 对端自报的模型锚点高度（对应 vPilot static_cg_height） */
+                            jg = json_get(el, "cg_height");
+                            if (jg && jg->type == JSON_NUM &&
+                                jg->num > 0.0 && jg->num < 30.0) {
+                                p->cg_height = jg->num;
+                                p->has_cg = 1;
+                            }
+                            /* 前轮转角（度）：坏值直接丢弃，保留上一次有效值，
+                             * 避免机模偶发垃圾值把 CSL 前轮打到满舵。 */
+                            jg = json_get(el, "nose_gear_deg");
+                            if (jg && jg->type == JSON_NUM &&
+                                jg->num > -90.0 && jg->num < 90.0) {
+                                p->nose_gear_deg = jg->num;
+                            }
                             /* 远端 ACC 部件：客户端把对方的
                              * $CQ:@94836:ACC 增量合并后随 roster 下发。
                              * 之前插件把远端灯光硬编码为全亮，这里改用真实值。 */
@@ -254,7 +303,13 @@ static void handle_client_line(const char* line) {
                                 if (parts && parts->type == JSON_OBJ && parts->child) {
                                     const Json* lights;
                                     double pv;
-                                    p->has_parts = 1;
+                                    /* has_parts 只在**真实部件键**出现时置位：
+                                     * roster 永远带 parts 对象（guessed 源也
+                                     * 有 engine_count/gear_type），旧逻辑无条件
+                                     * has_parts=1 → 没发 ACC 的机组灯光/襟翼
+                                     * 被按 0 渲染（夜里一片黑）。has_parts=0
+                                     * 时渲染回落到灯光全亮 + 地面启发值。 */
+                                    int real = 0;
                                     lights = json_get(parts, "lights");
                                     if (lights && lights->type == JSON_OBJ) {
                                         unsigned mask = 0;
@@ -271,6 +326,8 @@ static void handle_client_line(const char* line) {
                                         if (jnum_field(lights, "logo_on", &pv) && pv != 0.0)
                                             mask |= 32u;
                                         p->lights = mask;
+                                        p->has_lights = 1;
+                                        real = 1;
                                     }
                                     /* 机型档案：引擎数/类型/起落架类别由客户端查表下发，
                                      * 插件侧不做 if (icao == ...) 硬编码。 */
@@ -304,13 +361,17 @@ static void handle_client_line(const char* line) {
                                         if (fp < 0) fp = 0;
                                         if (fp > 100) fp = 100;
                                         p->flaps_pct = fp;
+                                        real = 1;
                                     }
                                     if (jnum_field(parts, "gear_down", &pv)) {
                                         p->gear_down = pv != 0.0;
                                         p->has_gear = 1;
+                                        real = 1;
                                     }
-                                    if (jnum_field(parts, "spoilers_out", &pv))
+                                    if (jnum_field(parts, "spoilers_out", &pv)) {
                                         p->spoilers_out = pv != 0.0;
+                                        real = 1;
+                                    }
                                     /* 远端油门（ACC throttle_ratio 0..1）：
                                      * 驱动 CSL thrust_ratio（anim[9]）。
                                      * 未上报时保持 has_throttle=0，渲染层用 0.8 兜底。 */
@@ -319,13 +380,28 @@ static void handle_client_line(const char* line) {
                                         if (pv > 1.0) pv = 1.0;
                                         p->throttle = pv;
                                         p->has_throttle = 1;
+                                        real = 1;
                                     }
-                                    /* 引擎运转状态：{"1":{"on":true},"2":{"on":true}} */
+                                    /* 对端机模 CG 离地（ACC static_cg_height，英尺；
+                                     * vPilot 3.3.1）。客户端随 parts 下发的是这个键
+                                     * —— 旧代码只读元素顶层的 cg_height（米），而客户
+                                     * 端从不填那个字段，对端 CG 实际从未到达过这里。
+                                     * 单位换成米；合法窗 0..40ft 与客户端一致。 */
+                                    if (jnum_field(parts, "static_cg_height", &pv) &&
+                                        pv > 0.0 && pv < 40.0) {
+                                        p->cg_height = pv * 0.3048;
+                                        p->has_cg = 1;
+                                    }
+                                    /* 引擎运转状态：{"1":{"on":true},"2":{"on":true}}。
+                                     * rpm_pct（vPilot 3.12.0 / swift 0.16.0，
+                                     * 转速百分比 0..100）驱动扇叶速度与推力
+                                     * 观感：怠速慢转、起飞全速，取代 0.8 恒定。 */
                                     {
                                         const Json* eng = json_get(parts, "engines");
                                         if (eng && eng->type == JSON_OBJ) {
                                             unsigned emask = 0;
                                             const Json* e;
+                                            real = 1;
                                             for (e = eng->child; e; e = e->next) {
                                                 int idx;
                                                 double onv;
@@ -336,10 +412,21 @@ static void handle_client_line(const char* line) {
                                                     jnum_field(e, "on", &onv) &&
                                                     onv != 0.0)
                                                     emask |= 1u << (idx - 1);
+                                                if (idx >= 1 && idx <= 4) {
+                                                    double rv;
+                                                    if ((jnum_field(e, "rpm_pct", &rv) ||
+                                                         jnum_field(e, "rpm", &rv) ||
+                                                         jnum_field(e, "n1", &rv)) &&
+                                                        rv >= 0.0 && rv <= 100.0) {
+                                                        p->eng_rpm[idx - 1] = rv;
+                                                        p->rpm_known |= 1u << (idx - 1);
+                                                    }
+                                                }
                                             }
                                             p->engines_on = (int)emask;
                                         }
                                     }
+                                    p->has_parts = real;
                                     if (!p->logged_parts ||
                                         p->parts_log_gear != p->gear_down ||
                                         p->parts_log_flaps != p->flaps_pct ||
@@ -363,7 +450,9 @@ static void handle_client_line(const char* line) {
                             }
                             p->last_seen = xc_now_sec();   /* 非主线程：不使用 XPLM API */
                             push_fix(p, lat, lon, alt_m, heading, pitch,
-                                     bank, gs, agl_m, on_ground, p->last_seen);
+                                     bank, gs, agl_m, on_ground,
+                                     vx, vy, vz, p_rate, q_rate, r_rate,
+                                     has_vel, p->last_seen);
                         }
                     }
                     /* 不在列表中的玩家由超时机制（PLAYER_TIMEOUT）清理 */

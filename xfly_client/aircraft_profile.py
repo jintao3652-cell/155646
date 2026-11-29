@@ -193,6 +193,15 @@ class AircraftParts:
     # 每帧都变 → ACC 增量把令牌桶吃光，灯光/起落架更新会被饿死。
     throttle_ratio: Optional[float] = None
     engines: dict[int, bool] = field(default_factory=dict)   # 1-based，1..n
+    # 每发 RPM/N1 百分比（vPilot 3.12.0 起 ACC engines 值带 rpm）。
+    # 接收侧专属：我们上报的 ACC 不带 rpm（XFlySim 服务器多一个未知键
+    # 整块丢弃），但对端（vPilot/swift）发的要接住 —— 收到后写 AI 的
+    # TURB ENG N1，风扇转速才和真实一致（比油门 0.8 兜底准一个量级）。
+    engines_rpm: dict[int, float] = field(default_factory=dict)
+    # static_cg_height（vPilot 3.3.1 起 ACC 携带，英尺）：接收侧地面钳制
+    # 用 —— 对端机模的 CG 离地高度，让我们把 AI 的轮子精确放到地面，
+    # 而不是"标高就当 CG"埋掉起落架下半截。
+    static_cg_height_ft: Optional[float] = None
     on_ground: Optional[bool] = None
     source: str = SOURCE_NOT_SET
     is_full_data: bool = False
@@ -257,6 +266,16 @@ class AircraftParts:
                 pass
 
         p.engines = cls._norm_engines(raw)
+        p.engines_rpm = cls._norm_engines_rpm(raw)
+        cg = raw.get("static_cg_height", raw.get("staticCgHeight"))
+        if cg is not None:
+            try:
+                c = float(cg)
+                # 常见机模 CG 离地 2~8m（6~26ft）；40ft 容所有含浮动余量。
+                if math.isfinite(c) and 0.0 < c < 40.0:
+                    p.static_cg_height_ft = c
+            except (TypeError, ValueError):
+                pass
         return p
 
     @staticmethod
@@ -290,6 +309,37 @@ class AircraftParts:
                 pass
         return out
 
+    @staticmethod
+    def _norm_engines_rpm(raw: Mapping[str, Any]) -> dict[int, float]:
+        """vPilot 3.12.0 / swift 0.16.0 起 ACC engines 值可带转速百分比。
+
+        swift 的键名是 `rpm_pct`（整数百分比，来源 GENERAL ENG PCT MAX
+        RPM，发送端带 -30 怠速偏移）；键名宽容（rpm_pct/rpm/n1/n1_pct），
+        值钳 0..100：>100 的物理 RPM 无法无歧义换算成百分比，直接丢弃。
+        接收端用它推导 AI 的油门杆位（AI 不能直写转速）。"""
+        out: dict[int, float] = {}
+        eng = raw.get("engines")
+        if isinstance(eng, Mapping):
+            for key, val in eng.items():
+                if not isinstance(val, Mapping):
+                    continue
+                try:
+                    idx = int(str(key).strip())
+                except (TypeError, ValueError):
+                    continue
+                if idx < 1 or idx > 8:
+                    continue
+                for k in ("rpm_pct", "rpm", "n1", "n1_pct"):
+                    if k in val:
+                        try:
+                            r = float(val[k])
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(r) and 0.0 <= r <= 100.0:
+                            out[idx] = r
+                        break
+        return out
+
     # ---------- swift 对应语义 ----------
 
     def get_adjusted_lights(self) -> dict[str, bool]:
@@ -316,12 +366,16 @@ class AircraftParts:
         count = (profile.engines if profile and profile.engines else 0)
         count = max(count, max(self.engines, default=0))
         engines = {i: self.engines.get(i, False) for i in range(1, count + 1)}
+        engines_rpm = {i: self.engines_rpm[i]
+                       for i in range(1, count + 1) if i in self.engines_rpm}
         return {
             "lights": self.get_adjusted_lights(),
             "gear_down": gear,
             "flaps_pct": self.flaps_pct or 0,
             "spoilers_out": bool(self.spoilers_out),
             "engines": engines,
+            "engines_rpm": engines_rpm,
+            "static_cg_height_ft": self.static_cg_height_ft,
             "on_ground": bool(self.on_ground),
             "engine_count": len(engines),
             "source": self.source,
@@ -369,6 +423,8 @@ class AircraftParts:
                 spoilers_out=incoming.spoilers_out,
                 throttle_ratio=incoming.throttle_ratio,
                 engines=dict(incoming.engines),
+                engines_rpm=dict(incoming.engines_rpm),
+                static_cg_height_ft=incoming.static_cg_height_ft,
                 on_ground=incoming.on_ground,
                 source=incoming.source or self.source,
                 is_full_data=True,
@@ -378,7 +434,9 @@ class AircraftParts:
             lights=dict(self.lights), gear_down=self.gear_down,
             flaps_pct=self.flaps_pct, spoilers_out=self.spoilers_out,
             throttle_ratio=self.throttle_ratio,
-            engines=dict(self.engines), on_ground=self.on_ground,
+            engines=dict(self.engines), engines_rpm=dict(self.engines_rpm),
+            static_cg_height_ft=self.static_cg_height_ft,
+            on_ground=self.on_ground,
             source=self.source, is_full_data=False,
             timestamp_ms=self.timestamp_ms,
         )
@@ -388,8 +446,12 @@ class AircraftParts:
             val = getattr(incoming, name)
             if val is not None:
                 setattr(out, name, val)
+        if incoming.static_cg_height_ft is not None:
+            out.static_cg_height_ft = incoming.static_cg_height_ft
         if incoming.engines:
             out.engines.update(incoming.engines)
+        if incoming.engines_rpm:
+            out.engines_rpm.update(incoming.engines_rpm)
         if incoming.source != SOURCE_NOT_SET:
             out.source = incoming.source
         if incoming.timestamp_ms:

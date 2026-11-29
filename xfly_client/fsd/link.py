@@ -80,6 +80,27 @@ class FsdLink:
         sock = self._sock
         if sock is None:
             raise RuntimeError("not connected")
+        # ---- 出站帧注入防线（协议级，不是 SQLi/XSS）----
+        # FSD 是 CRLF 分行的文本协议。任何进入报文的用户可控字符串
+        # （私聊正文、ATIS、机组呼号、尾号、机型名）如果带 CR/LF，就会在
+        # 接收端被切成**两条报文** —— 攻击者可借一条私聊注入 `#DP`/`$CQ`
+        # 等任意命令。实测：text_message("A","B","hi\r\n#DP1:2") 会在对端
+        # 变成 `#TMA:B:hi` + `#DP1:2` 两条。
+        # 这里是所有出站报文的唯一闸口，比在每个 packet 构造函数里各加一遍
+        # 更可靠（新增报文类型也不会漏）。替换成空格而不是删除：不改变字段
+        # 数量与分隔符位置，服务端只会看到一条"字段里有空格"的非法报文。
+        if "\r" in line or "\n" in line:
+            line = line.replace("\r", " ").replace("\n", " ")
+        # 出站也限长：对端/服务器同样可能被超长行打爆，且我们自己的
+        # 接收端上限就是 MAX_LINE_BYTES，自己先发一条超限的纯属自杀。
+        if len(line) > MAX_LINE_BYTES:
+            line = line[:MAX_LINE_BYTES]
+            if self.on_error:
+                try:
+                    self.on_error(RuntimeError(
+                        f"出站报文超过 {MAX_LINE_BYTES} 字符，已截断"))
+                except Exception:
+                    pass
         if not line.endswith("\n"):
             line += "\r\n"
         payload = line.encode("gb18030", errors="replace")

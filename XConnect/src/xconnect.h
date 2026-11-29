@@ -39,7 +39,14 @@
 #define LISTEN_PORT   51001
 #define PLAYER_MAX    256
 #define PLAYER_TIMEOUT 30.0   /* 秒：玩家超时清理 */
-#define DATA_INTERVAL 0.2f   /* 发送间隔：0.2 秒 = 每秒 5 条（5Hz） */
+/* 发送间隔：20 Hz。
+ *
+ * 原来是 0.2s（5 Hz），而客户端按 200ms 发 `^` 视觉位置 —— 两者同频不同相，
+ * 每个 `^` 里最多只有 1 帧新数据、常态是重复帧，等于把 200ms 的包频浪费成
+ * 5 Hz 的时间分辨率。swift 是每帧取数，xPilot 也是 5 Hz 采样但只在变化时发。
+ * 主循环本来就是 20 Hz（LOOP_INTERVAL 0.05），这里只是不再人为限流。
+ * flight_data 约 1~2 KB × 20/s ≈ 30 KB/s，本机回环无压力。 */
+#define DATA_INTERVAL 0.05f
 #define LOOP_INTERVAL 0.05f  /* 主循环节拍（有客户端时） */
 #define LOOP_IDLE_INTERVAL 0.5f  /* 空闲降频节拍（无客户端时） */
 

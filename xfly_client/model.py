@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from . import aircraft_db
-from .aircraft_profile import AircraftParts, AircraftProfile, SOURCE_GUESS
+from .aircraft_profile import AircraftParts, AircraftProfile, SOURCE_FSD, SOURCE_GUESS
 from .fsd import packet as pk
 from .fsd.parser import (
     AtcPositionData, PilotPositionData, ParsedPacket,
@@ -59,6 +59,17 @@ class PlayerTrack:
     heading: float = 0.0
     on_ground: bool = False
     agl_ft: float = -1.0   # 遥测离地高度（^/#SL/#ST），-1 未知
+    # 对端速度向量（m/s，+东/+上/+南）与角速度（rad/s）。仅 `^` 携带；
+    # has_vel=False 表示"未知"，**不是零速**——插件据此决定能否用速度外推。
+    vx: float = 0.0
+    vy: float = 0.0
+    vz: float = 0.0
+    p_rate: float = 0.0
+    q_rate: float = 0.0
+    r_rate: float = 0.0
+    has_vel: bool = False
+    vel_ts: float = 0.0    # 速度最后一次刷新时刻（monotonic）；过期即视为未知
+    nose_gear_deg: float = 0.0   # 前轮转角（对端 `^` 携带，驱动 CSL 前轮）
     model_requested: bool = False
     info_answered: bool = False   # 已收到 PI/FSIPI 应答（不再重复请求机型）
     aircraft: str = ""      # 机型 ICAO；空 = 尚未识别（不猜默认机型，避免全员 A320）
@@ -109,6 +120,14 @@ _PARTS_LOG_INTERVAL = 30.0
 _parts_log_at: dict[str, float] = {}
 
 _FACILITY_NAMES = {1: "FSS", 2: "DEL", 3: "GND", 4: "TWR", 5: "APP", 6: "CTR"}
+
+# ISA 温度修正补偿开关（对齐 xPilot `m_altitudeDelta` / `AdjustIncomingAltitude`）。
+#
+# XP12 的 `sim/flightmodel/position/elevation` 是**按温度修正过**的真高，而网络、
+# MSFS、管制员看到的是未修正真高。不补偿 → 同一高度层上 XP12 与 MSFS 客户端
+# 永久差一个温度误差量（高温机场可达数百英尺）。
+# 置 False 可退回旧行为（直接把 elevation 当网络真高发），用于对拍排查。
+_APPLY_ISA_TEMP_CORRECTION = True
 
 
 def facility_name(facility: int) -> str:
@@ -195,6 +214,7 @@ class NetworkModel:
         self._sim_reg = ""                   # 最近一帧模拟器上报的尾号
         self._sim_reg_src = ""               # 该值的来源（tailnum / livery）
         self._sim_reg_icao = ""              # 该值对应的机型（换机后不复用）
+        self._sim_platform = ""              # 模拟器平台：xp11/xp12/msfs2020/msfs2024
         # 尾号变化回调：(呼号级别) (reg, src, icao) → 应用层持久化 + 刷新界面
         self.on_registration_resolved: Optional[Callable[[str, str, str], None]] = None
 
@@ -240,9 +260,16 @@ class NetworkModel:
         self.xconnect.start()
 
     def _bridge_tag(self) -> str:
-        """当前桥的日志标签：XConnect 与 MConnect 是同级独立组件，各归各类。"""
+        """当前桥的日志标签，带平台：`[xconnect/xp12]`、`[mconnect/msfs2020]`。
+
+        平台从桥的 flight_data `sim` 字段来（XConnect 送 xp11/xp12，
+        MConnect 送 msfs2020/msfs2024）。现场问题一大半是"他跑的是哪个版本"，
+        日志不写清楚就得逐条问。
+        """
         kind = getattr(self.xconnect, "bridge_kind", "")
-        return "[mconnect]" if kind == "mconnect" else "[xconnect]"
+        kind = "mconnect" if kind == "mconnect" else "xconnect"
+        plat = getattr(self, "_sim_platform", "")
+        return f"[{kind}/{plat}]" if plat else f"[{kind}]"
 
     def _on_xconnect_connected(self) -> None:
         self._log(f"{self._bridge_tag()} 数据通道就绪")
@@ -261,6 +288,14 @@ class NetworkModel:
 
     def _on_xconnect_disconnected(self) -> None:
         self._log(f"{self._bridge_tag()} 未发现模拟机")
+        if self.fsd is not None:
+            # 数据源断开：停位置上报。否则客户端会拿着最后一次已知位置
+            # 继续每 5s 广播 —— 对端永远能看到一架停在原地的"僵尸飞机"
+            #（本机自己也当过这种僵尸的源头而不自知）。
+            try:
+                self.fsd.clear_fix()
+            except Exception:
+                pass
         if self.on_xconnect_disconnected:
             self.on_xconnect_disconnected()
         # 插件离线（X-Plane 关闭）→ 自动断开 FSD 连接
@@ -331,8 +366,14 @@ class NetworkModel:
             self.xconnect.stop()
 
     def _on_fsd_socket_down(self) -> None:
+        # ⚠️ 断线**不清 roster**。旧实现 _clear_roster() 会把整个场景的
+        # 远端飞机瞬间清空：FSD 自动重连只要 1~5s，但 roster 清空 → 插件
+        # roster_miss 3 帧删对象 → 重连后重建（机型目录匹配 + 出生沉降），
+        # 观感就是"飞机消失了，重连才回来"。实测 CHH7956 落地正好赶上
+        # 断线 → 落地即消失。断线期间位置包本来就不会更新，roster 保持
+        # 原样 = 飞机原地保持（对端真离线时由 PLAYER_TIMEOUT/ATC_TIMEOUT
+        # 自然超时清理，语义不变）。用户主动 stop_fsd 仍走 _clear_roster。
         if self.fsd is not None:
-            self._clear_roster()
             if self.on_fsd_unexpected_disconnect:
                 self.on_fsd_unexpected_disconnect()
 
@@ -621,12 +662,14 @@ class NetworkModel:
             else:
                 _merge_parts(tr.parts, data)
             try:
-                src = (tr.parts.get("parts_source")
-                       if isinstance(tr.parts, dict) else "") or SOURCE_GUESS
-                canon = AircraftParts.from_raw(tr.parts, source=src) \
-                    .to_incremental_json()
+                # ⚠️ 能收到 ACC 就说明对端发了**真实部件**，必须标
+                # `fsd_parts`——ACC 报文里本就没有 parts_source 键，沿用
+                # "缺键=guessed" 的旧逻辑会把真实部件标成 guessed，插件
+                # 侧据此全 0 写入（灯全灭/引擎熄火/襟翼 0）。
+                canon = AircraftParts.from_raw(
+                    tr.parts, source=SOURCE_FSD).to_incremental_json()
                 canon.pop("is_full_data", None)
-                canon["parts_source"] = src
+                canon["parts_source"] = SOURCE_FSD
                 tr.parts = canon
             except Exception:
                 tr.parts = {}
@@ -724,11 +767,18 @@ class NetworkModel:
                     eff = cp.effective(profile)
                     parts = dict(raw_parts)
                     parts["engines"] = {
-                        str(i): {"on": bool(on)}
+                        str(i): ({"on": bool(on),
+                                  "rpm_pct": eff["engines_rpm"][i]}
+                                 if i in eff["engines_rpm"]
+                                 else {"on": bool(on)})
                         for i, on in eff["engines"].items()
                     }
                     if eff["gear_down"] is not None:
                         parts["gear_down"] = eff["gear_down"]
+                    # vPilot 3.3.1 起 ACC 携带 static_cg_height（英尺）：
+                    # 插件地面钳制用 CG 高度把轮子精确放到地面
+                    if eff["static_cg_height_ft"] is not None:
+                        parts["static_cg_height"] = eff["static_cg_height_ft"]
                 else:
                     parts = {}
                 parts["engine_count"] = profile.engines or measured
@@ -761,6 +811,14 @@ class NetworkModel:
                     registration=tr.registration,
                     on_ground=bool(og),
                     altitude_agl=tr.agl_ft,
+                    vx=tr.vx, vy=tr.vy, vz=tr.vz,
+                    p_rate=tr.p_rate, q_rate=tr.q_rate, r_rate=tr.r_rate,
+                    nose_gear_deg=tr.nose_gear_deg,
+                    # 速度带时效：对端可能只在移动时发 `^`，停下来后就不再发。
+                    # 过期（>2 s）必须报"未知"，否则插件会拿一条陈旧的速度
+                    # 一直外推，飞机在它屏幕上匀速飞走。
+                    has_vel=(tr.has_vel and
+                             (time.monotonic() - tr.vel_ts) < 2.0),
                     parts=parts,
                 ))
 
@@ -904,6 +962,11 @@ class NetworkModel:
         # （fsd.log 18:17:29 仍在发残缺 PI）。现在阈值放到 0.05°，并且要求
         # 机型/机模名/尾号**全都**为空才判废，正常航班不可能同时满足。
         self._sim_aircraft_name = (fd.aircraft_name or "").strip()
+        # 平台标识（xp11/xp12/msfs2020/msfs2024）：进日志标签与诊断导出
+        plat = (getattr(fd, "sim", "") or "").strip().lower()
+        if plat and plat != getattr(self, "_sim_platform", ""):
+            self._sim_platform = plat
+            self._log(f"{self._bridge_tag()} 平台识别为 {plat}")
         near_null = (abs(fd.latitude) <= 0.05 and abs(fd.longitude) <= 0.05)
         identify_ok = bool(norm) or bool(self._sim_aircraft_name) \
             or bool((fd.registration or "").strip())
@@ -917,11 +980,27 @@ class NetworkModel:
 
         fsd = self.fsd
         if fsd is not None and fsd.state == STATE_ONLINE:
-            # @ 包字段 9 = 气压高 − 真高（swift PilotDataUpdate::toTokens）。
-            # 有座舱高度表（指示高度）时用它推算；缺失则退化为 0。
-            corr_ft = 0
-            if fd.altitude_indicated > 0.0:
-                corr_ft = round(fd.altitude_indicated - fd.altitude_msl)
+            # `@` 第 10 字段的语义是 **压力高度 − 真高**（swift
+            # `PilotDataUpdate::toTokens` 末位、xPilot `PDUPilotPosition` 末位），
+            # 不是"指示高度 − 真高"。用指示高度冒充时，QNH 偏离 1013 会让
+            # 对端重建的压力高度差出 (1013.25−QNH)×30 ft/mbar，可达数百英尺。
+            #   压力高：桥的 pressure_alt（XP12 直读 dataref）；
+            #          缺失时退回座舱高度表（XP11 降级，QNH≈1013 时可忽略）。
+            paused = (bool(getattr(fd, "paused", 0))
+                      or bool(getattr(fd, "replay", 0))
+                      or bool(getattr(fd, "frozen", 0)))
+            press_alt = float(getattr(fd, "pressure_alt", 0.0) or 0.0)
+            if press_alt <= 0.0:
+                press_alt = float(fd.altitude_indicated)
+            # XP12 的 elevation 是**按 ISA 温度修正后**的真高，而网络基准是
+            # 未修正真高（xPilot 注释：sim/flightmodel/position/elevation is
+            # true altitude corrected for temperature）。发出去之前把修正量加回，
+            # 与 MSFS 侧同一基准；|temp_error| 超过 500 ft 视为 dataref 异常不采信。
+            temp_err = float(getattr(fd, "temp_error", 0.0) or 0.0)
+            if not _APPLY_ISA_TEMP_CORRECTION or abs(temp_err) > 500.0:
+                temp_err = 0.0
+            true_alt_ft = float(fd.altitude_msl) + temp_err
+            corr_ft = round(press_alt - true_alt_ft) if press_alt > 0.0 else 0
             # 应答机模式字母（FSD 只认三个）：
             #   S = Standby（待机，不发射）
             #   N = Normal（Mode A/C/S 正常发射）
@@ -947,11 +1026,23 @@ class NetworkModel:
             else:
                 on_ground = fd.gear_deploy > 0.9
             fsd.update_flight_state(
-                fd.latitude, fd.longitude, round(fd.altitude_msl),
+                fd.latitude, fd.longitude, round(true_alt_ft),
                 round(fd.groundspeed), fd.pitch, fd.bank, fd.true_heading,
                 corr_ft, mode, squawk, on_ground,
                 alt_agl_ft=fd.altitude_agl, vs_fpm=fd.vertical_speed,
-                gear_deploy=fd.gear_deploy)
+                gear_deploy=fd.gear_deploy,
+                # 真速度向量与角速度（X-Plane 轴系）。冻结判据一并传给 session，
+                # 由它决定是否把速度清零（见 session.update_flight_state）。
+                vel_ms=(float(getattr(fd, "vx", 0.0) or 0.0),
+                        float(getattr(fd, "vy", 0.0) or 0.0),
+                        float(getattr(fd, "vz", 0.0) or 0.0)),
+                rates_rad=(float(getattr(fd, "p_rate", 0.0) or 0.0),
+                           float(getattr(fd, "r_rate", 0.0) or 0.0),
+                           float(getattr(fd, "q_rate", 0.0) or 0.0)),
+                # has_vel=0（桥没采到）时由 session 退回"地速×航向"合成
+                vel_valid=bool(getattr(fd, "has_vel", 0)),
+                nose_gear_deg=float(getattr(fd, "nose_gear_deg", 0.0) or 0.0),
+                paused=paused, replay=bool(getattr(fd, "replay", 0)))
             # 模拟器机型变化 → 向服务器更新 equipment（#SB PI:GEN）
             #
             # icao 已在函数开头做过推断填充（见 _on_xconnect_flight_data 起始处），
@@ -1077,13 +1168,22 @@ class NetworkModel:
 
 
 def _derive_airline(tr: PlayerTrack) -> str:
-    """涂装/航司码：PI AIRLINE → PI LIVERY（可当变体码时）→ 呼号前三位。"""
-    if tr.airline:
-        return tr.airline[:4].upper()
-    if tr.livery:
-        return tr.livery[:4].upper()
+    """涂装/航司码：PI AIRLINE → 呼号前三位 → PI LIVERY（仅当它像"纯码"）。
+
+    ⚠️ **顺序不能把 LIVERY 放前面**。swift 系客户端的 `LIVERY` 是
+    `SWIFT_A10765` 这种**内部 CSL 映射 ID**，取前四位得到 `SWIF` —— 一个不存在
+    的航司码。插件拿它去 CSL 库匹配必然落空，最后退到"同机型随机真实航司"，
+    用户看到的就是"厦航的 A321 被挂成 Santa Xpress"。
+    呼号前三位（CXA/CCA/DLH）才是对端能用来选涂装的最可靠信息。
+    """
+    code = _norm_airline_code(tr.airline)
+    if code:
+        return code
     cs = (tr.callsign or "")[:3].upper()
-    return cs if cs.isalpha() else ""
+    if len(cs) == 3 and cs.isalpha():
+        return cs
+    # 兜底：LIVERY 里偶尔直接写航司码（"CCA"/"CXA"），但 SWIFT_/含分隔符的一律拒绝
+    return _norm_airline_code(tr.livery)
 
 
 def _norm_airline_code(raw: str) -> str:
@@ -1128,3 +1228,17 @@ def _update_from_pbh(tr: PlayerTrack, pp: PilotPositionData,
     # onGround 直接用遥测位（PBH bit1）；AGL 仅在快速包携带
     tr.on_ground = pp.on_ground or on_ground
     tr.agl_ft = pp.agl_ft
+    # 速度向量只有 `^` 带；`@`/`#SB VI` 送来的是 has_vel=False 的默认值，
+    # 直接覆盖会把上一帧的有效速度抹掉（对端在 5s 内就只剩一条直线轨迹），
+    # 所以只在**本帧真的有速度**时才刷新。
+    if pp.has_vel:
+        tr.vx = pp.vx
+        tr.vy = pp.vy
+        tr.vz = pp.vz
+        tr.p_rate = pp.p_rate
+        tr.q_rate = pp.q_rate
+        tr.r_rate = pp.r_rate
+        tr.has_vel = True
+        tr.vel_ts = time.monotonic()
+    if pp.nose_gear_deg:
+        tr.nose_gear_deg = pp.nose_gear_deg

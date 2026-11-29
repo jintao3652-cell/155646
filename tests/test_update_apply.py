@@ -236,8 +236,15 @@ class TestPackageMode(unittest.TestCase):
             os.environ, {"APPDATA": os.path.join(self.tmp, "appdata"),
                          "XDG_CONFIG_HOME": os.path.join(self.tmp, "xdg")})
         self._env.start()
+        # rc=2 路径会弹 MessageBoxW（**阻塞等点击**）—— 不 stub 的话套件
+        # 在交互会话里必挂死（谁都不会去点那个框）。其它类是按调用点
+        # patch 的，这里类内所有失败路径统一 stub。
+        self._dialog = unittest.mock.patch.object(
+            UA, "show_error_dialog", lambda *a, **k: None)
+        self._dialog.start()
 
     def tearDown(self):
+        self._dialog.stop()
         self._env.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 

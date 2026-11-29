@@ -54,6 +54,14 @@
  * 立刻从头再来一遍，听起来就是"一卡一卡"。把燃烧位按对端 engines 掩码
  * 写下去，才是真正的引擎开关。 */
 #define DEF_AI_ENGINE   11
+/* AI 探针回读（存活 + 部件生效性验证）。
+ * 探针原本只用 DEF_AI_POS 读回位置判"死对象/冻结"。但 SimConnect 的
+ * SetDataOnSimObject **只确认"请求已排入"**（HRESULT S_OK 不代表生效，
+ * 见 players.h 探针注释）——燃烧位/灯光掩码写下去到底有没有被 AI 接受，
+ * 只有读回来才知道。探针里带上 GENERAL ENG COMBUSTION:1..4 与
+ * LIGHT ON STATES：漂移即"写入被模拟器无视/盖回"，触发立刻重写并在
+ * 连续漂移时升级到 K 事件兜底。注册失败退回 DEF_AI_POS（仅存活探针）。 */
+#define DEF_AI_PROBE    12
 
 /* AI 飞机位置写入结构。**字段顺序必须与 ai_define_position() 完全一致**，
  * 否则 SetDataOnSimObject 会报 SIZE_MISMATCH。
@@ -95,6 +103,25 @@ typedef struct {
     long combustion[4];
 } AiEngineRaw;
 
+/* 探针回读结构。头部两字段与 AiPoseRaw 的 latitude/longitude 偏移一致
+ * （漂移检测共用同一段解析），尾部是部件生效性回读：燃烧位/灯光掩码/
+ * 襟翼/扰流板 —— 都是"写下去后有没有被 AI 接受"的直接证据。
+ * ⚠️ 必须 pack(1)：SimConnect 回包按声明顺序**紧排**（见 datadefs.c
+ * FlightAuxPkt 注释），自然对齐会给 long[4] 后补 4 字节填充（8+8+16+4
+ * =36 实际字节 vs sizeof=40），尺寸门控永远不过。追加字段时同步更新
+ * datadefs_register_ai_probe() 的声明顺序。 */
+#pragma pack(push, 1)
+typedef struct {
+    double latitude;        /* degrees */
+    double longitude;       /* degrees */
+    long   combustion[4];   /* GENERAL ENG COMBUSTION:1..4，0/1 */
+    long   light_mask;      /* LIGHT ON STATES（LT_BIT_* 位定义） */
+    double flaps;           /* TRAILING EDGE FLAPS LEFT PERCENT，0..1 */
+    double spoilers;        /* SPOILERS HANDLE POSITION，0..1 */
+    char   atc_id[32];      /* ATC ID（String32）—— 呼号标签的数据源 */
+} AiProbeRaw;               /* 紧排 8+8+16+4+8+8+32 = 84 字节 */
+#pragma pack(pop)
+
 /* 本机数据快照（从 SIMOBJECT_DATA 解析出的原始值，未做协议换算） */
 typedef struct {
     int    valid;                 /* 至少收到过一帧 */
@@ -105,6 +132,16 @@ typedef struct {
     double pitch_deg, bank_deg;
     double heading_mag_deg, heading_true_deg;
     double gs_kt, ias_kt, vs_fpm;
+    /* 位置保真（见 docs/位置保真-三家对拍与整改.md）：
+     *   vel_wx/vy/wz  MSFS 世界速度（ft/s；世界轴 X=北、Y=上、Z=东）。
+     *                 真实速度向量，用于 `^` 包——比"地速×航向"合成准，
+     *                 侧风/大迎角时方向才是对的。
+     *   press_alt_ft 压力高度（PRESSURE ALTITUDE），`@` 第 10 字段
+     *                 （压力高−真高）的基准，不能用指示高度冒充。
+     * 三个速度 + 压力高度都走 AUX 定义：DEF_FLIGHT 主包有 780/724 字节
+     * 硬校验，不能随便加字段。 */
+    double vel_wx, vel_wy, vel_wz;
+    double press_alt_ft;
     int    com1_mhz1000, com2_mhz1000, com3_mhz1000;
     int    com1_stby_mhz1000, com2_stby_mhz1000, com3_stby_mhz1000;
     /* 发射/接收选择（语音通讯关键状态）。XVoice 用 PILOT/COPILOT TRANSMITTER
@@ -190,17 +227,29 @@ int  datadefs_write_ai_atcid(DWORD object_id, const char* callsign);
 int  datadefs_register_ai_parts(void);
 
 /* 把 canonical 部件状态填成 AiPartsRaw。
- * throttle_ratio：远端油门 0..1；<0 = 未上报（运转引擎用 0.8 兜底）。 */
+ * throttle_ratio：远端油门 0..1；<0 = 未上报（运转引擎用 0.8 兜底）。
+ * rpm_known/eng_rpm：对端 ACC 转速百分比（rpm_pct，0..100）——已知该发
+ * 优先用推导油门（swift 已验证"AI 不能直写转速，接收端写油门杆"）。 */
 void datadefs_fill_ai_parts(AiPartsRaw* out, int gear_down,
                             int flaps_pct, int spoilers_out,
                             unsigned engines_mask, int engine_count,
-                            double throttle_ratio);
+                            double throttle_ratio,
+                            unsigned rpm_known, const double* eng_rpm);
 
 /* 注册 AI 灯光总线写入定义（DEF_AI_LIGHTS）。返回 0 成功。 */
 int  datadefs_register_ai_lights(void);
 
 /* 注册 AI 发动机燃烧位写入定义（DEF_AI_ENGINE）。返回 0 成功。 */
 int  datadefs_register_ai_engine(void);
+
+/* 注册 AI 探针回读定义（DEF_AI_PROBE：位置 + 燃烧位 + 灯光掩码）。
+ * 失败返回 -1，调用方退回 DEF_AI_POS（仅存活探针，无部件回读）。 */
+int  datadefs_register_ai_probe(void);
+
+/* LIGHT ON STATES 掩码（LT_BIT_*）→ 本项目 6 位灯掩码（bit0 beacon…bit5
+ * logo）。lights_to_mask 的逆变换，探针回读比对用；机模自设的
+ * RECOG/WING/CABIN 位忽略。 */
+unsigned datadefs_lights_from_mask(long mask);
 
 /* 写 AI 对象的 LIGHT ON STATES 掩码。位按 LT_BIT_* 约定。
  * 返回 0 成功；非 0 = 该 SimVar 对 AI 对象不可写（调用方应停用本通道）。 */

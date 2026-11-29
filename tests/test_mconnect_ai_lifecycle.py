@@ -37,6 +37,7 @@ class AiObjectLifecycleTest(unittest.TestCase):
         self.datadefs = read("MConnect/src/datadefs.c")
         self.datadefs_h = read("MConnect/src/datadefs.h")
         self.catalog = read("MConnect/src/catalog.c")
+        self.model_src = read("xfly_client/model.py")
 
     # ---------------- 残影 / 重建 ----------------
 
@@ -119,11 +120,193 @@ class AiObjectLifecycleTest(unittest.TestCase):
         self.assertIn("AI_PARTS_INTERVAL", self.header)
         self.assertIn("parts_sent_valid", self.header)
         start = self.players.index("static void ai_write_parts")
-        end = self.players.index("/* ---------------- 主更新循环", start)
+        end = self.players.index("void players_channels_reset", start)
         body = self.players[start:end]
         self.assertIn("changed", body)
-        self.assertIn("AI_PARTS_INTERVAL", body,
-                      "部件写入没有节流：100Hz 灌油门会让引擎声不断重启")
+        # 去重语义现在长在部件结构通道的门上（`changed && g_ai_parts_writable`）：
+        # 引擎燃烧位拆成独立通道后不能再用 early-return 去重 —— 那会把引擎
+        # 开关一起带走（一次部件写入失败 → 所有飞机引擎开关静默失效），且
+        # 堵死"周期重申"路径（见 ai_write_engines 注释）。
+        self.assertIn("if (changed && g_ai_parts_writable) {", body,
+                      "部件结构写入必须真去重：同值 10Hz 重写会让 fycyc C919 这类"
+                      "自定义机模的起落架动画反复重启")
+        self.assertNotIn(
+            "if (!changed) return;",
+            body, "early-return 去重会连坐引擎燃烧位通道并堵死周期重申")
+        self.assertNotIn(
+            "if (!changed && now - p->last_parts_write < AI_PARTS_INTERVAL) return;",
+            body, "旧条件让未变化的部件也被 10Hz 重写")
+        # 引擎燃烧位独立通道：不被部件结构通道的失败连坐，且有周期重申
+        self.assertIn("ai_write_engines(p, now);", body,
+                      "引擎燃烧位必须在 ai_write_parts 内独立调用")
+        eng_start = self.players.index("static void ai_write_engines")
+        eng_end = self.players.index("/* 写部件。", eng_start)
+        eng_body = self.players[eng_start:eng_end]
+        self.assertIn("AI_ENGINE_REASSERT", eng_body,
+                      "引擎燃烧位必须周期重申：只写一次会被模拟器 AI 盖回默认运转")
+        self.assertIn("CEV_AI_ENGINE_AUTO_OFF", eng_body,
+                      "掩码通道失效时全关/全开必须有 ENGINE_AUTO 事件兜底")
+        # 探针回读：燃烧位/灯光写没写进去必须可观测
+        self.assertIn("eng_rb_drift", self.players)
+        self.assertIn("datadefs_lights_from_mask", self.players)
+
+    def test_parts_grace_flush_and_readback(self):
+        """宽限期丢弃 + 模拟器盖回：部件必须有自愈通道（落地机襟翼/扰流板）。
+
+        首份 ACC（含襟翼/扰流板）几乎总在 AIReleaseControl 宽限期（8s）内
+        到达，写入被模拟器静默丢弃且此后值不变 → 永不重写 —— 落地机
+        襟翼 75%/扰流板放出在站点 JSON 里清清楚楚，游戏内机翼却全收起。
+        位置有探针漂移兜底、引擎/灯光有重申兜底，部件结构必须有同等的
+        自愈：宽限期结束全量重发一次 + 探针回读漂移触发重写。"""
+        start = self.players.index("static void ai_write_parts")
+        end = self.players.index("void players_channels_reset", start)
+        body = self.players[start:end]
+        self.assertIn("grace_flushed", body,
+                      "宽限期结束后必须作废去重状态全量重发")
+        self.assertIn("parts_sent_valid = 0;", body)
+        self.assertIn("LIGHTS_UNSYNCED", body,
+                      "灯光也要随宽限期结束全量重发（首份 ACC 灯态同样被丢弃）")
+        # 探针回读：襟翼/扰流板
+        reply_start = self.players.index("void players_on_probe_reply")
+        reply_end = self.players.index("void players_roster_frame_end", reply_start)
+        reply = self.players[reply_start:reply_end]
+        self.assertIn("flaps_rb_drift", reply,
+                      "襟翼回读漂移必须可观测并触发重写")
+        self.assertIn("spoiler_rb_drift", reply,
+                      "扰流板回读漂移必须可观测并触发重写")
+        self.assertIn("parts_sent_valid = 0", reply,
+                      "部件漂移必须作废去重状态触发重写")
+        # 探针定义必须注册襟翼/扰流板回读变量
+        m = self.datadefs
+        probe_start = m.index("int datadefs_register_ai_probe")
+        probe_end = m.index("/* ---------------- 辅助遥测", probe_start)
+        probe = m[probe_start:probe_end]
+        self.assertIn("TRAILING EDGE FLAPS LEFT PERCENT", probe,
+                      "探针必须回读襟翼")
+        self.assertIn("SPOILERS HANDLE POSITION", probe,
+                      "探针必须回读扰流板")
+
+    def test_atcid_rewrite_after_grace_and_readback(self):
+        """呼号标签（ATC ID）只写一次且死在宽限期内 → 必须重写 + 回读自愈。
+
+        MSFS 内置机模标签显示的就是 AI 的 ATC ID。旧实现对象激活后 ~0.6s
+        （AI_SPAWN_SETTLE）写一次 atcid_written=1 —— 而控制权移交要 8s，
+        宽限期内的写入被静默丢弃，S_OK 照样返回 → 标签永不显示。宽限期
+        结束必须重写；探针回读 ATC ID，漂移触发重写。"""
+        self.assertIn("ATC ID", self.datadefs,
+                      "探针定义必须注册 ATC ID 回读")
+        self.assertIn("atc_id[32]", self.datadefs_h,
+                      "探针结构必须带 ATC ID 字段")
+        start = self.players.index("static void ai_write_parts")
+        end = self.players.index("void players_channels_reset", start)
+        body = self.players[start:end]
+        self.assertIn("p->atcid_written = 0;", body,
+                      "宽限期结束时必须作废呼号写入状态触发重写")
+        reply_start = self.players.index("void players_on_probe_reply")
+        reply_end = self.players.index("void players_roster_frame_end", reply_start)
+        reply = self.players[reply_start:reply_end]
+        self.assertIn("atcid_rb_drift", reply,
+                      "呼号回读漂移必须可观测并触发重写")
+        self.assertIn("p->atcid_written = 0;", reply,
+                      "呼号漂移必须作废写入状态触发重写")
+
+    def test_overlay_polling_heartbeat_log(self):
+        """overlay 轮询必须有存活心跳日志，区分'页面没加载'与'无玩家'。
+
+        实测呼号不显示时 mconnect.log 里零条 roster snapshot 记录无法区分
+        是 InGameMarkers 页面没被加载（layout.json/MSFS 未重启）还是没有
+        玩家 —— 60s 心跳把两者区分开。"""
+        self.assertIn("overlay 轮询存活", self.mconnect,
+                      "轮询存活必须有心跳日志")
+        self.assertIn("60s 内零轮询", self.mconnect,
+                      "零轮询（页面未加载）必须有明确告警日志")
+
+    def test_lights_event_fallback_when_mask_ignored(self):
+        """掩码写入被机模无视（回读持续漂移）时，事件通道必须全量重申。
+
+        实测 FSLTL A333（CHH7956）对 LIGHT ON STATES 写入完全无效：
+        探针回读累计 1000+ 次漂移、回读恒为模拟器默认灯态 0xF。老逻辑
+        事件"只在变化时发"，首轮发完 lights_sent==lights 就再也不会发
+        —— 掩码失效的机模从此保持错误灯态。回读漂移 ≥ 阈值后事件必须
+        每次重申全量发 6 盏 ON/OFF。"""
+        self.assertIn("AI_LIGHT_EVT_DRIFT", self.header)
+        start = self.players.index("static void ai_write_lights")
+        end = self.players.index("/* 引擎燃烧位通道能力 */", start)
+        body = self.players[start:end]
+        self.assertIn("evt_all = (!g_ai_light_mask_ok ||\n"
+                      "                   p->light_rb_drift >= "
+                      "AI_LIGHT_EVT_DRIFT);", body,
+                      "掩码不可用或回读证明被无视时必须启用事件全量兜底")
+        self.assertIn("if (!evt_all && (p->lights & bit) == (sent & bit)) "
+                      "continue;", body,
+                      "只有 evt_all 关闭时才允许按'变化'过滤事件")
+
+    def test_ground_low_speed_extrapolation_hold(self):
+        """地面低速断流不得按最后速度直行外推（滑行转弯切出跑道）。
+
+        实测 CHH7956 脱离跑道时赶上包间隙，游戏内直行冲出跑道上草地，
+        站点航迹却是正常脱离进机位。地面且地速 < 阈值时必须原地保持；
+        着陆滑跑速度高且跑道是直的，照常外推。"""
+        self.assertIn("GROUND_EXTRAP_HOLD_KT", self.header)
+        start = self.players.index("void interpolate_player")
+        end = self.players.index("/* ---------------- 出生高度兜底", start)
+        body = self.players[start:end]
+        self.assertIn("newest->on_ground && newest->gs < GROUND_EXTRAP_HOLD_KT",
+                      body, "地面低速必须有外推保持判据")
+        # 保持必须发生在速度外推之前（先判地面低速，再谈遥测速度）
+        self.assertLess(body.index("GROUND_EXTRAP_HOLD_KT"),
+                        body.index("extrapolate_by_velocity"),
+                        "地面低速保持必须先于遥测速度外推判定")
+
+    def test_roster_kept_on_fsd_socket_down(self):
+        """FSD 意外断线不得清空 roster（1s 断线 → 全场景飞机消失重建）。
+
+        实测 CHH7956 落地正好赶上 FSD 断线：_clear_roster → 插件 3 帧删
+        对象 → 重连后重建，观感是"落地后飞机消失，重连才回来"。断线期间
+        位置包本来就不会更新，保持 roster = 飞机原地保持；对端真离线时
+        PLAYER_TIMEOUT/ATC_TIMEOUT 自然超时清理，语义不变。"""
+        src = self.model_src
+        start = src.index("def _on_fsd_socket_down")
+        end = src.index("def _on_fsd_state_change", start)
+        body = src[start:end]
+        calls = [ln for ln in body.splitlines()
+                 if "_clear_roster()" in ln and not ln.strip().startswith("#")]
+        self.assertFalse(
+            calls,
+            f"意外断线不得调用 _clear_roster()（注释提及不算）：{calls} —— "
+            "否则每次 1s 抖动都全场景清空重建")
+        self.assertIn("on_fsd_unexpected_disconnect", body)
+
+    def test_frozen_object_rebuild(self):
+        """探针回包位置持续偏离写入值 → 重建（冻结对象残影）。
+
+        旧探针只检测"死对象"（无回包）；被模拟器冻结的 AI（写入 S_OK 但
+        不动）会永远残留在出生点 —— 机组已飞走，模型还卡在原机场。"""
+        self.assertIn("AI_DRIFT_MAX_DEG", self.header)
+        self.assertIn("AI_DRIFT_REBUILD_STRIKES", self.header)
+        self.assertIn("drift_strikes", self.players)
+        start = self.players.index("void players_on_probe_reply")
+        end = self.players.index("void players_roster_frame_end", start)
+        body = self.players[start:end]
+        self.assertIn("AI_DRIFT_REBUILD_STRIKES", body,
+                      "漂移诊断必须触发重建而不只是打日志")
+
+    def test_guessed_parts_do_not_drive_ai(self):
+        """guessed（没收到 ACC）的玩家不得触发部件写入。
+
+        roster 永远带 parts 对象（档案字段 engine_count/gear_type 就在里面），
+        旧逻辑无条件 has_parts=1 → 没发 ACC 的机组被按"全 0 部件"写入：
+        灯全灭、引擎被写熄火、襟翼恒 0。has_parts 必须只在真实部件键
+        （lights/gear_down/flaps_pct/spoilers_out/throttle_ratio/engines）
+        出现时置位；客户端侧 ACC 收到的必须标 fsd_parts。"""
+        start = self.mconnect.index("static void parse_player_parts")
+        end = self.mconnect.index("static void handle_client_line", start)
+        body = self.mconnect[start:end]
+        self.assertIn("p->has_parts = real;", body,
+                      "has_parts 必须按真实部件键判定")
+        self.assertIn("int real = 0;", body)
+        # 客户端：ACC 收到的数据必须标 fsd_parts（否则插件侧误判 guessed）
+        self.assertIn('canon["parts_source"] = SOURCE_FSD', self.model_src)
 
     def test_engine_combustion_channel(self):
         """AI 引擎默认运转，必须能按对端状态熄火。"""
@@ -151,8 +334,9 @@ class AiObjectLifecycleTest(unittest.TestCase):
         self.assertIn("code_token_match", self.catalog)
         self.assertIn("is_generic_name", self.catalog)
         self.assertIn("airline_missing", self.catalog)
-        # 别家航司的涂装只能拿最低分，不能压过白机
-        self.assertIn("score = 5;", self.catalog)
+        # 别家航司的涂装只能拿最低分，不能压过白机；
+        # 航司未知的条目居中（比对端误报别家航司更接近真实，绝不串漆）
+        self.assertIn("score = e->airline[0] ? 5 : 15;", self.catalog)
 
     def test_catalog_match_compat_wrapper(self):
         """旧的 4 参数入口必须保留（其它调用点/测试仍在用）。"""

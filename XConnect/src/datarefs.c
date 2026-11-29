@@ -122,6 +122,22 @@ static const char* kDrefNames[DR_COUNT] = {
     "sim/flightmodel2/lights/beacon_brightness_ratio",
     "sim/flightmodel2/lights/strobe_brightness_ratio",
     "sim/flightmodel2/lights/generic_lights_brightness_ratio",
+    /* ---------------- 位置保真组（次序与 DrIndex 尾部严格一致） ----------------
+     * 全部来自 X-Plane 官方 dataref，Laminar 全系机模可用；机模不实现时
+     * XPLMFindDataRef 返回 NULL，读取函数各自兜底（0 / 未知），不会误报。 */
+    "sim/time/paused",
+    "sim/operation/prefs/replay_mode",
+    "sim/flightmodel2/position/pressure_altitude",
+    "sim/weather/aircraft/altimeter_temperature_error",
+    "sim/flightmodel/position/local_vx",
+    "sim/flightmodel/position/local_vy",
+    "sim/flightmodel/position/local_vz",
+    "sim/flightmodel/position/Prad",
+    "sim/flightmodel/position/Qrad",
+    "sim/flightmodel/position/Rrad",
+    /* 平台识别 + 前轮转向（对齐 xPilot；次序与 DrIndex 尾部严格一致） */
+    "sim/version/xplane_internal_version",
+    "sim/flightmodel2/gear/tire_steer_actual_deg[0]",
 };
 
 static XPLMDataRef g_drefs[DR_COUNT];
@@ -193,6 +209,21 @@ static float dref_float(XPLMDataRef r) {
     return 0.0f;
 }
 
+/* 双精度读取：纬度/经度/elevation 在 X-Plane 内部是 double，走 dref_float
+ * 会被压成 float32（31° 处量化约 0.2 m）。既然 flight_data 用 %.6f 输出，
+ * 就不该在源头先把精度砍掉——xPilot 的 RREF 只能拿 float，我们没这个限制。 */
+static double dref_double(XPLMDataRef r) {
+    int t;
+    if (!r) return 0.0;
+    t = XPLMGetDataRefTypes(r);
+#if kXPLM_Version >= 430
+    if (t & xplmType_Double) return XPLMGetDatad(r);
+    if (t & xplmType_Float) return (double)XPLMGetDataf(r);
+    if (t & xplmType_Int) return (double)XPLMGetDatai(r);
+#endif
+    return (double)dref_float(r);
+}
+
 static int dref_int(XPLMDataRef r) {
     int t;
     if (!r) return 0;
@@ -212,6 +243,21 @@ static int dref_int(XPLMDataRef r) {
         return v;
     }
     return (int)dref_float(r);
+}
+
+/* ---------------- 平台识别（对齐 xPilot 的 IsXplane12） ---------------- */
+
+int xconnect_version_raw(void) {
+    return g_drefs[DR_XP_VERSION] ? dref_int(g_drefs[DR_XP_VERSION]) : 0;
+}
+
+/* "xp12" / "xp11" / "xp?"。日志与 flight_data 都用这一个出口，
+ * 免得各处各写一份判断（xPilot 就是靠 internal_version 分 11/12 的）。 */
+const char* xconnect_platform(void) {
+    const int v = xconnect_version_raw();
+    if (v >= 12000) return "xp12";
+    if (v >= 11000) return "xp11";
+    return "xp?";
 }
 
 /* ---------------- 主循环 ---------------- */
@@ -822,6 +868,16 @@ void load_all_datarefs(void) {
                   g_drefs[DR_LIVERY_PATH] != NULL,
                   g_drefs[DR_NUM_ENGINES] != NULL);
 
+    /* 平台一行定死：xp11 / xp12 + 内部版本号 + 关键新 dataref 是否可用。
+     * 以后所有"在我这儿不对"的报告，先看这一行就能排除版本差异。 */
+    xconnect_logf("platform: %s (internal_version=%d, nose_steer=%d, "
+                  "paused=%d, replay=%d, pressure_alt=%d)",
+                  xconnect_platform(), xconnect_version_raw(),
+                  g_drefs[DR_NWS] != NULL,
+                  g_drefs[DR_PAUSED] != NULL,
+                  g_drefs[DR_REPLAY] != NULL,
+                  g_drefs[DR_PRESS_ALT] != NULL);
+
     /* 索引对位自检：直接比对已解析指针是否指向预期名称。
      * 数组与 DrIndex 错位时不会报错，只会静默读错值，所以显式验证一次。 */
     {
@@ -915,11 +971,59 @@ void build_flight_data(char* out, int size) {
     /* 先把机型/尾号读出来，供机型覆盖表选择（它决定频率用哪个 dataref） */
     char icao[16], reg[16], ui_name[128], flight_id[16];
     const char* reg_src = "";
+    /* 位置保真组（见 datarefs.h 尾部注释）：冻结判据 / 真速度 / 高度基准。
+     * 全部按"dataref 缺失即安全降级"处理，老机模/老 XP 读不到也不报错。 */
+    int    paused = 0, replay = 0;
+    double elev_m = 0.0, press_alt_ft = 0.0, temp_err_ft = 0.0;
+    double vx_ms = 0.0, vy_ms = 0.0, vz_ms = 0.0;
+    double p_rate = 0.0, q_rate = 0.0, r_rate = 0.0;
+    /* 速度 dataref 是否齐全：老 XP 版本/极简机模可能缺 local_v*，
+     * 此时必须报 has_vel=0（未知），不能报成"零速"——客户端会据此
+     * 决定是采信真值还是退回"地速×航向"合成。 */
+    int    vel_valid = 0;
+    /* 前轮实际转角（度，左负右正）：xPilot 把它放进 fast position，
+     * CSL 侧驱动 `libxplanemp/controls/nws_ratio`。 */
+    double nose_gear_deg = 0.0;
     read_aircraft_icao(icao, sizeof(icao));
     read_aircraft_registration(reg, sizeof(reg), &reg_src);
     read_aircraft_ui_name(ui_name, sizeof(ui_name));
     read_flight_id(flight_id, sizeof(flight_id));
     radio_table_select(icao, reg, ui_name);
+
+    /* ---- 位置保真组取值 ----
+     *
+     * 冻结：paused / replay 任一为真即视为"模拟器不再推进"。客户端据此把
+     * 速度字段清零（与 xPilot `OnSimPaused`、vPilot 3.1.0 同策略），否则对端
+     * 会用"位置不动 + 速度非零"继续外推，5s 后再橡皮筋拉回。
+     *
+     * 高度基准：`@` 第 10 字段要的是 **压力高 − 真高**。XP12 的 elevation 已按
+     * ISA 温度修正，故真高需把 temp_error 加回（xPilot 的 m_altitudeDelta）。
+     * 老版本没有 pressure_altitude dataref 时退回座舱高度表读数（误差在
+     * QNH≈1013 时可忽略，QNH 偏离时客户端会看到 corr 偏大，属已知降级）。 */
+    paused = dref_int(g_drefs[DR_PAUSED]) > 0;
+    replay = dref_int(g_drefs[DR_REPLAY]) > 0;
+    elev_m = dref_double(g_drefs[DR_ELEV]);
+    temp_err_ft = (double)dref_float(g_drefs[DR_TEMP_ERR]);
+    press_alt_ft = g_drefs[DR_PRESS_ALT]
+                       ? dref_double(g_drefs[DR_PRESS_ALT])
+                       : dref_double(g_drefs[DR_ALT_IND]);
+    /* 冻结时速度一律归零：模拟器暂停后 local_v* 会停在最后一帧非零值，
+     * 照抄出去就是给对端一个"还在飞"的错误依据。 */
+    if (!paused && !replay) {
+        vx_ms = dref_float(g_drefs[DR_VX]);
+        vy_ms = dref_float(g_drefs[DR_VY]);
+        vz_ms = dref_float(g_drefs[DR_VZ]);
+        p_rate = dref_float(g_drefs[DR_P_RATE]);
+        q_rate = dref_float(g_drefs[DR_Q_RATE]);
+        r_rate = dref_float(g_drefs[DR_R_RATE]);
+        vel_valid = (g_drefs[DR_VX] && g_drefs[DR_VY] && g_drefs[DR_VZ]) ? 1 : 0;
+    } else {
+        /* 冻结时"零速"是可信的（我们确实知道它没在动），故仍标 valid。 */
+        vel_valid = 1;
+    }
+    /* 前轮转角：范围外的值（机模未实现时常给垃圾）一律归零，避免 CSL 前轮打满 */
+    nose_gear_deg = (double)dref_float(g_drefs[DR_NWS]);
+    if (nose_gear_deg < -90.0 || nose_gear_deg > 90.0) nose_gear_deg = 0.0;
 
     /* 换机型：台数记忆不能跨机型复用（否则 4 发机 → 双发机会多报两台） */
     {
@@ -1248,12 +1352,22 @@ void build_flight_data(char* out, int size) {
         /* eng 只含合法 JSON 片段，作为 %s 嵌入主报文 */
         snprintf(out, size,
             "{\"type\":\"flight_data\","
+            /* 平台标识：日志/站点/对端都能看出是 xp11 还是 xp12。
+             * 高度基准、温度修正、暂停判据都随版本不同，没有这一项
+             * 现场排查只能靠问。 */
+            "\"sim\":\"%s\","
             "\"aircraft_icao\":\"%s\",\"aircraft_name\":\"%s\",\"flight_id\":\"%s\","
             "\"registration\":\"%s\",\"registration_src\":\"%s\","
             "\"engine_count\":%d,"
             "\"latitude\":%.6f,\"longitude\":%.6f,"
             "\"altitude_msl\":%.1f,\"altitude_agl\":%.1f,\"elevation\":%.1f,"
             "\"altitude_indicated\":%.1f,"
+            /* 位置保真：高度基准 + 冻结判据 + 真速度向量（字段名与 MConnect 对齐） */
+            "\"pressure_alt\":%.1f,\"temp_error\":%.1f,"
+            "\"paused\":%d,\"replay\":%d,"
+            "\"vx\":%.2f,\"vy\":%.2f,\"vz\":%.2f,\"has_vel\":%d,"
+            "\"p_rate\":%.3f,\"q_rate\":%.3f,\"r_rate\":%.3f,"
+            "\"nose_gear_deg\":%.1f,"
             "\"pitch\":%.2f,\"bank\":%.2f,\"heading\":%.2f,\"true_heading\":%.2f,"
             "\"groundspeed\":%.1f,\"indicated_airspeed\":%.1f,\"vertical_speed\":%.1f,"
             "\"com1_freq\":%ld,\"com2_freq\":%ld,\"com3_freq\":%ld,"
@@ -1284,12 +1398,17 @@ void build_flight_data(char* out, int size) {
             "\"spoilers_out\":%d,"
             "%s"
             "\"on_ground\":%d}}",
+            xconnect_platform(),
             icao, ui_name, flight_id, reg, reg_src, g_engine_count_out,
-            dref_float(g_drefs[DR_LAT]), dref_float(g_drefs[DR_LON]),
-            dref_float(g_drefs[DR_ELEV]) * 3.28084,
-            dref_float(g_drefs[DR_AGL]) * 3.28084,
-            dref_float(g_drefs[DR_ELEV]),
+            dref_double(g_drefs[DR_LAT]), dref_double(g_drefs[DR_LON]),
+            elev_m * 3.28084,
+            dref_double(g_drefs[DR_AGL]) * 3.28084,
+            elev_m,
             (double)dref_float(g_drefs[DR_ALT_IND]),
+            press_alt_ft, temp_err_ft,
+            paused, replay,
+            vx_ms, vy_ms, vz_ms, vel_valid,
+            p_rate, q_rate, r_rate, nose_gear_deg,
             dref_float(g_drefs[DR_PITCH]), dref_float(g_drefs[DR_BANK]),
             dref_float(g_drefs[DR_MAG_HEAD]), dref_float(g_drefs[DR_TRUE_HEAD]),
             dref_float(g_drefs[DR_GS]) * 1.943844,

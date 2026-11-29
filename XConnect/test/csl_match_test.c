@@ -165,10 +165,18 @@ static void make_tree(const char* root) {
         "OBJ8_AIRCRAFT B738_ZZZ\n"
         "OBJ8 SOLID YES B738\\B738_ZZZ.obj\n"
         "VERT_OFFSET 0.0\n"
-        "AIRLINE B738 ZZZ\n");
+        "AIRLINE B738 ZZZ\n"
+        /* 只有模型名里有航司码（没有 AIRLINE 行）+ 灯对象：
+         * 校验"名字推导航司"与"OBJ8 LIGHTS 解析"两条新路径。 */
+        "OBJ8_AIRCRAFT B738_CXA\n"
+        "OBJ8 SOLID YES B738\\B738_CXA.obj\n"
+        "OBJ8 LIGHTS YES B738\\B738_CXA_lights.obj\n"
+        "VERT_OFFSET 0.0\n");
     snprintf(p, sizeof(p), "%s/Resources/plugins/XConnect/CSL/B738/B738_CCA_B-1234.obj", root); touch(p);
     snprintf(p, sizeof(p), "%s/Resources/plugins/XConnect/CSL/B738/B738_CCA.obj", root); touch(p);
     snprintf(p, sizeof(p), "%s/Resources/plugins/XConnect/CSL/B738/B738_ZZZ.obj", root); touch(p);
+    snprintf(p, sizeof(p), "%s/Resources/plugins/XConnect/CSL/B738/B738_CXA.obj", root); touch(p);
+    snprintf(p, sizeof(p), "%s/Resources/plugins/XConnect/CSL/B738/B738_CXA_lights.obj", root); touch(p);
 
     /* F900：FA8X 的别名目标（只有 ZZZ 白机，模拟“库里没有 DLH”的情况） */
     snprintf(p, sizeof(p), "%s/Resources/plugins/XConnect/CSL/F900", root); make_dir(p);
@@ -234,8 +242,11 @@ int main(int argc, char** argv) {
     expect("2 airline generic", "B738", "CCA", "", "B738_CCA");
     /* 2b) 尾号不在库里 → 退回同航司 */
     expect("2b unknown reg -> airline", "B738", "CCA", "B-9999", "B738_CCA");
-    /* 3) 航司不在库里 → 同机型随机真实航司（不优先白机） */
-    expect("3 unknown airline -> random", "B738", "BAW", "", "B738_CCA");
+    /* 3) 航司不在库里 → 白机（**不再**挂随机真实航司）。
+     *    理由：挂错航司比白机更糟 —— 实测 CXA 的 A321 被挂成 Santa Xpress。 */
+    expect("3 unknown airline -> white", "B738", "BAW", "", "B738_ZZZ");
+    /* 3b) 航司码只写在模型名里（无 AIRLINE 行）→ 按名字 token 命中 */
+    expect("3b airline in model name", "B738", "CXA", "", "B738_CXA");
     /* 4) 库里没有 FA8X → 别名 F900（白机） */
     expect("4 alias FA8X -> F900", "FA8X", "DLH", "", "F900_ZZZ");
     /* 4b) 别名 + 尾号也不命中 → 仍是 F900 */

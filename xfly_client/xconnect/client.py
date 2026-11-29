@@ -57,6 +57,8 @@ KIND_MCONNECT = "mconnect"
 
 @dataclass
 class FlightData:
+    sim: str = ""                 # 平台标识：xp11 / xp12 / msfs2020 / msfs2024
+                                  # （日志与诊断都用它，避免"不知道跑的哪个版本"）
     aircraft_icao: str = ""        # 模拟器当前机型 ICAO（插件自动识别）
     aircraft_name: str = ""        # 机型 UI 名（acf_ui_name，如 "ToLiss A321"）
                                    # 同 ICAO 不同机模靠它区分，用于机型适配表匹配
@@ -72,6 +74,26 @@ class FlightData:
     altitude_msl: float = 0.0      # ft
     altitude_agl: float = 0.0      # ft
     altitude_indicated: float = 0.0  # ft（座舱高度表，用于 @ 包高度修正）
+    # ---- 位置保真（对齐 swift / xPilot / vPilot）----
+    # 这三个判据决定"模拟器是否还在推进"。暂停/回放/冻结时必须让速度字段归零，
+    # 否则对端会拿"位置不动 + 速度非零"继续外推，随后被新样本橡皮筋拉回。
+    paused: int = 0                # XP: sim/time/paused
+    replay: int = 0                # XP: sim/operation/prefs/replay_mode
+    frozen: int = 0                # MC: 位置连续 N 秒未变化（暂停/菜单/回放的等效判据）
+    pressure_alt: float = 0.0      # ft：@ 第 10 字段（压力高−真高）的基准
+    temp_error: float = 0.0        # ft：XP12 ISA 温度修正量（真高修正回去用）
+    vx: float = 0.0                # m/s，+东（local_vx）
+    vy: float = 0.0                # m/s，+上（local_vy）
+    vz: float = 0.0                # m/s，+南（local_vz）
+    p_rate: float = 0.0            # rad/s 滚转率（Prad）
+    q_rate: float = 0.0            # rad/s 俯仰率（Qrad）
+    r_rate: float = 0.0            # rad/s 偏航率（Rrad）
+    # 速度是否可用。0 = 桥没采到（老 XP / AUX 注册失败）→ 客户端退回
+    # "地速×航向"合成；**不能把 0 当成"静止"**，那会让对端把在飞的飞机冻住。
+    has_vel: int = 0
+    # 前轮实际转角（度，左负右正）：XConnect 读 tire_steer_actual_deg[0]，
+    # MConnect 恒 0（MSFS 无对应 SimVar，前端按 0 处理即可）。
+    nose_gear_deg: float = 0.0
     pitch: float = 0.0
     bank: float = 0.0
     heading: float = 0.0           # 磁航向 deg
@@ -158,6 +180,23 @@ class PlayerEntry:
     registration: str = ""         # 注册号（尾号）：CSL 匹配第一级
     on_ground: bool = False        # 遥测 onGround（PBH bit1 / #SB VI / ACC）
     altitude_agl: float = -1.0     # ft；<0 = 未知（^/#SL/#ST 包才携带）
+    # 远端速度向量（m/s，+东/+上/+南）与角速度（rad/s）。来自对端 `^` 包；
+    # 插件用它做外推与姿态推进（比"两帧位移连线"准，转弯时不会把弦当切线）。
+    vx: float = 0.0
+    vy: float = 0.0
+    vz: float = 0.0
+    p_rate: float = 0.0
+    q_rate: float = 0.0
+    r_rate: float = 0.0
+    # 前轮实际转角（度）：驱动 CSL 的 libxplanemp/controls/nws_ratio
+    nose_gear_deg: float = 0.0
+    # **必须区分"未知"与"零速"**：has_vel=False 时插件不能用这三个分量做外推
+    # （对端可能只发 @/VI，没有速度字段）。全填 0 会让插件以为"它静止"，
+    # 于是把应该匀速外推的航段冻在原地。
+    has_vel: bool = False
+    # 对端自报的模型锚点高度（米）：对应 vPilot 的 static_cg_height。
+    # 0 = 未知，插件回退默认值。
+    cg_height: float = 0.0
     # 远端 ACC 机模部件（lights/flaps_pct/gear_down/spoilers_out 等），供 CSL 渲染
     parts: dict = field(default_factory=dict)
 
