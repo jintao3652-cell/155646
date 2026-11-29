@@ -106,12 +106,11 @@ def mconnect_readme(v: str) -> str:
 
 LVar 支持（应答机/COM/音频面板等深度机模）
 ------------------------------------------
-  MSFS 2024：把 community\\xflysim-bridge 整个目录拷进 Community，无需 MobiFlight。
-  MSFS 2020：**仍需 MobiFlight WASM Module**。
-  依据：2020 自带的 SimConnect.dll（1.39.12.0，91 个导出）没有
-        SimConnect_SubscribeToCommBusEvent；2024 SDK 的（117 个导出）才有。
+  MSFS 2020 / 2024 **通用**：把 community\\xflysim-bridge 整个目录拷进
+  Community，无需 MobiFlight。自研桥走 ClientData 协议（兼容 MobiFlight 的
+  MF.* 命令），两个版本都能用。
 
-  MSFS 2020 且不装任何 WASM 时：程序照常运行，标准 SimVar 部件/位置全部正常，
+  未装任何 WASM 时：程序照常运行，标准 SimVar 部件/位置全部正常，
   只有"仅以 LVar/RPN 暴露"的写入（部分 Fenix/PMDG/FSL 面板操作）会退回标准事件。
 
 验证 CommBus 是否通
@@ -211,8 +210,8 @@ def main() -> int:
 
 平台差异（重要）
 ----------------
-  MSFS 2024：LVar 能力由 community\\xflysim-bridge 提供，无需 MobiFlight
-  MSFS 2020：自带的 SimConnect.dll 无 CommBus，仍需 MobiFlight WASM Module
+  MSFS 2020 / 2024：LVar 能力统一由 community\\xflysim-bridge 提供（ ClientData
+    协议，全系列通用），无需 MobiFlight
   未装任何 WASM：程序正常运行，仅"仅以 LVar/RPN 暴露"的写入退回标准事件
 
 完整性

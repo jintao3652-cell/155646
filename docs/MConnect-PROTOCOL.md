@@ -161,8 +161,7 @@ MSFS 侧的取值说明：
 {"type":"Send:RPN","rpn":"1 (>B:MY_BUTTON_Push)"}
 ```
 
-仅在 `aircraft_caps.wasm.state == "ready"` 时可用（需装 MobiFlight WASM
-模块）。这是最强通道，能改 LVar、触发 B 事件。`rpn` 字符串上限 **160 字节**，
+仅在 `aircraft_caps.wasm.state == "ready"` 时可用（需装随包的 xflysim-bridge 或 MobiFlight WASM 模块，MSFS 2020/2024 通用）。这是最强通道，能改 LVar、触发 B 事件。`rpn` 字符串上限 **160 字节**，
 超长会被截断或拒收（`control.c:1018-1026`）。
 
 ### Send:RADIO（设置无线电频率）

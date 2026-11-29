@@ -13,7 +13,8 @@
  * 只能靠 RPN 直接改 LVar（`5 (>L:MyVar)`）或触发 B 事件（`1 (>B:FOO_Push)`）。
  * 这正是 MobiFlight / XVoice（WASimCommander）都在做的事。
  *
- * 协议（MobiFlight WASM Module，实测本地 modules/MobiFlightWasmModule.wasm 支持）
+ * 协议（MobiFlight MF.* 文本协议；随包的自研 xflysim-bridge 同样兼容，
+ *       MSFS 2020/2024 通用，不依赖 MobiFlight）
  * ------------------------------------------------------------------------------
  * 三条共享内存通道，名字固定：
  *   "MobiFlight.Command"    客户端 → WASM（写字符串命令）

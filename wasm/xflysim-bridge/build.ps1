@@ -54,11 +54,11 @@ $manifest = @'
   "title": "XFlySim WASM Bridge",
   "manufacturer": "XFlySim",
   "creator": "XFlySim",
-  "package_version": "0.0.1",
+  "package_version": "0.0.2",
   "minimum_game_version": "1.12.13",
   "release_notes": {
     "neutral": {
-      "LastUpdate": "0.0.1 - LVar bridge over CommBus",
+      "LastUpdate": "0.0.2 - LVar/RPN bridge over ClientData (MSFS 2020 + 2024)",
       "OlderHistory": ""
     }
   }

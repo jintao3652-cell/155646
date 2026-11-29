@@ -6,6 +6,21 @@
 
 ### Added
 
+- **自研 WASM 桥改为 ClientData 协议，MSFS 2020/2024 全系列通用（2026-11-29，
+  真机验证待办）**：原 `xflysim-bridge` 走 CommBus（`fsCommBusRegister/Call`），
+  那是 MSFS 2024 专属——2020 模拟器与其 SimConnect.dll 完全没有 CommBus 导出
+  （本体 91 导出、SDK 80/91 导出，0 个 CommBus；2020 安装树 CommBus 字符串 0 命中），
+  所以 2020 上自研桥根本加载不了，打包说明里那句「2020 仍需 MobiFlight」就是这么来的。
+  现在 `wasm/xflysim-bridge/module.cpp` 重写为 **MobiFlight 兼容的 ClientData 协议**：
+  `env.SimConnect_*` 手动导入 + `env.execute_calculator_code`（都有 2020 wasm host
+  导入表实证），实现 `MF.Ping/Version/Clients.Add/SimVars.Set/Add/Clear/
+  Config.MAX_VARS_PER_FRAME.Set` 子集。MConnect 的 `wasmbridge.c` 零改动（本来就是
+  这套协议客户端），一份 wasm 通吃 2020+2024，去掉 MobiFlight 依赖。
+  修正两个真机会致命的布局错误：`SIMCONNECT_RECV` 基类是 `dwSize/dwVersion/dwID`
+  （原写成 `dwID/dwSize`）、`DATATYPE_STRING256=9 / FLOAT32=3`（原用错 0x2A/0x24）。
+  静态校验通过（10 个导入齐全、CommBus 导入=0、导出/协议字符串齐全，wasm 29,311B）；
+  **真机验证未做**（本机无法启动 MSFS），见 wasm/xflysim-bridge/README.md 待办清单。
+
 - **断流恢复误差收敛控制器（vPilot 3.0.7 "Fix rubber banding bug" 借鉴）**：
   vPilot/xPilot 的核心优点：**绝不瞬移渲染中的飞机**。旧实现外推耗尽后
   直接 `snap_to()`——包间隙恢复的瞬间飞机跳到恢复位置，观感就是橡皮筋。

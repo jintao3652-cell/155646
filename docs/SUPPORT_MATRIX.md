@@ -28,7 +28,8 @@
 ### MConnect（MSFS）
 
 - Windows only（SimConnect + Win32）。
-- 独立 exe，不是 Community 插件；MobiFlight WASM 模块可选放入 Community。
+- 独立 exe，不是 Community 插件；随包的 `xflysim-bridge` WASM 模块
+  （ClientData 协议，MSFS 2020/2024 通用）可选放入 Community，提供 LVar/RPN 能力。
 
 ## 功能边界
 

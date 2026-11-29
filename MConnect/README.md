@@ -618,13 +618,14 @@ SimConnect 客户端**不是线程安全的**（官方文档明确说明），�
   具体频率值**没有对应 InputEvent（面板按钮只能"转一档"），只有主备互换
   这类按钮操作可回退。这也是为什么协议要求客户端以回读值为准
 - **LVar 读不到（无 WASM 模块时）**：Input Events 只覆盖"写"（触发按钮）。
-  读机模内部 LVar 需要 WASM 桥（③级），未装 MobiFlight WASM 模块时该通道
-  停在 `failed`，不影响其余功能
+  读机模内部 LVar 需要 WASM 桥（③级）。把随包的 `community\xflysim-bridge`
+  拷进 Community 即可（MSFS 2020/2024 通用，兼容 MobiFlight 的 MF.* 协议）；
+  未装任何 WASM 时该通道停在 `failed`，不影响其余功能
 - 机型目录全量扫描需要数秒（取决于包数量，实测 12097 条约 40s）；扫描是
   **增量**的，扫描期间就能匹配到已入库的机型并立即创建 AI，扫完后由
   model-change 检测自动换成正确的 AIG/FSLTL 涂装（不再"等目录就绪 90s"，
   那正是"上线一分多钟才看到隔壁机组"的来源）
-- **WASM 桥注册可能超时**：MobiFlight WASM 模块只响应已知客户端名时，
+- **WASM 桥注册可能超时**：WASM 模块未装或只响应已知客户端名时，
   `"mconnect"` 注册 5s 超时 → 判定通道不可用（回退机型档案/Input Events，
   不影响其余功能）；是否可用看日志 `wasm: 注册超时`
 - **字符串 SimVar 的 units 必须传空串**：TITLE/ATC ID/AIRLINE 等字符串

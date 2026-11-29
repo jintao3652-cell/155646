@@ -19,7 +19,7 @@
 | `parts` | 机模部件（灯/起落架/襟翼/扰流板/发动机） |
 | ACC | FSD 的 Aircraft Configuration 报文，客户端由此得到远端 `parts` |
 | InputEvent | MSFS 机模自定义事件（非标准 SimEvent） |
-| WASM | MobiFlight WASM 模块提供的 RPN 执行通道（仅 MC） |
+| WASM | 自研 xflysim-bridge（兼容 MobiFlight MF.*）提供的 RPN 执行通道（仅 MC，MSFS 2020/2024 通用） |
 
 **单位速记**：距离高度 ft（英尺）、经纬度度、速度 kt（节）、垂直速度 ft/min、
 频率 MHz×1000、角度度、`parts.flaps_pct` 为 0..100 整数、其余比例多为 0..1。
@@ -337,7 +337,7 @@ XC 无此 handler，固定 X-CSL。
 
 `{"type":"Send:RPN","rpn":"5 (>L:MY_VAR)"}`。
 `rpn` 字符串上限 **160 字节**（`control.c:1018-1026`），仅在
-`aircraft_caps.wasm.state == "ready"` 时可用（需装 MobiFlight WASM 模块）。
+`aircraft_caps.wasm.state == "ready"` 时可用（需装随包的 xflysim-bridge 或 MobiFlight WASM 模块）。
 
 ### 3.8 `Send:LABELS`（仅 MC）
 
@@ -407,7 +407,7 @@ XC 无此 handler，固定 X-CSL。
 | `--verbose` / `-v` | 详细日志 | |
 | `--scan-only` | 只扫机型目录，不连模拟器不监听 | 验证 FSLTL/AIG 读取用 |
 | `--dump-input` | 连上后把 InputEvent 表写日志 | |
-| `--dump-wasm` | 检查 MobiFlight WASM 桥 | |
+| `--dump-wasm` | 检查 WASM 桥（自研 xflysim-bridge / MobiFlight） | |
 | `--dump-profiles` | 打印机型档案表，不连模拟器 | |
 | `--parts-probe` | 真机探针：注入临时 AI 测部件可写性 | |
 | `--traffic-lib <auto\|fsltl\|aig>` | AI 模型库偏好 | 对应 `Send:TRAFFICLIB` |

@@ -1427,10 +1427,12 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    /* 6c. WASM 桥（MobiFlight 等 WASM 模块）：执行任意 RPN 的通道。
+    /* 6c. WASM 桥：执行任意 RPN 的通道。自研 xflysim-bridge（2020+2024）
+     * 与 MobiFlight WASM Module 都兼容同一套 MF.* 协议，装任一个即可。
      * 未装 WASM 模块时会停在 FAILED，不影响其他功能。 */
     if (wasmbridge_init() == 0) {
-        xc_infof("  WASM 桥: 已请求注册（RPN 通道，需装 MobiFlight WASM 模块）");
+        xc_infof("  WASM 桥: 已请求注册（RPN 通道，装 xflysim-bridge 或 "
+                 "MobiFlight WASM 模块均可）");
     } else {
         xc_infof("  WASM 桥: 不可用（未装 WASM 模块，RPN 通道关闭）");
     }
@@ -1453,7 +1455,9 @@ int main(int argc, char** argv) {
                 xc_infof("  WASM 模块版本: %s", v);
         }
         if (wasmbridge_state() == WASM_STATE_FAILED) {
-            xc_infof("[!] 未连上 WASM 模块。请安装 MobiFlight WASM Module 到 Community：");
+            xc_infof("[!] 未连上 WASM 模块。请把随包的 community\\xflysim-bridge "
+                     "整个目录拷进 MSFS Community（2020/2024 通用）；");
+            xc_infof("    或安装 MobiFlight WASM Module：");
             xc_infof("    https://github.com/MobiFlight/MobiFlight-WASM-Module");
         }
         wasmbridge_shutdown();

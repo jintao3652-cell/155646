@@ -60,7 +60,7 @@ v1 在原有报文上增加**握手与能力声明**，旧客户端/旧插件仍
 | `Send:TRAFFICLIB` | MSFS AI 模型库偏好 `auto`/`fsltl`/`aig`（仅 MConnect） |
 | `Send:LABELS` | 翻转 MSFS 呼号 overlay 显隐（仅 MConnect，无字段） |
 | `Send:INPUTEV` | 按名字触发机型 InputEvent |
-| `Send:RPN` | 执行 RPN（MConnect + MobiFlight WASM） |
+| `Send:RPN` | 执行 RPN（MConnect + 自研 xflysim-bridge，兼容 MobiFlight WASM） |
 | `Send:SCAN` | 重新扫描 dataref（XConnect 诊断） |
 
 ## 4. 能力位
