@@ -69,6 +69,26 @@
 
 ### Fixed
 
+- **站点 `aircraft.engines` 仍是 null / MC 换机模后报 0 台（2026-11-29）**：
+  两条独立缺陷叠加，症状都是"engines 没上报"：
+  1. **MConnect 侧台数记忆缺失**：`NUMBER OF ENGINES` 在 WASM 机模未就绪、
+     重载飞机/换涂装时先给 0；旧逻辑据此上报 `engine_count=0` 并整键省掉
+     `engines`，只能靠客户端机型库兜底。新增**按 ICAO 机型码的进程内记忆表**
+     （`datadefs_remember_engines` / `engines_memo_get`）：同一机型本次进程
+     读到过真值后，后续帧直接用；实测值永远优先于记忆；未记录过的机型仍报 0
+     （= 未知，不编造）。radio_test 新增 4 条断言（含"实测优先"与"不编造"）。
+  2. **PI 槽位被 `REG=` 顶掉**：客户端在台数未知时省略 `ENGINES=`，而服务器
+     对 PI 组**按位置**取第 4 项 → 拿到 `REG=<尾号>` → 转数字失败 → engines
+     恒 null。现在只要 LIVERY 在，第 4 槽永远是数字型 `ENGINES=<n>`（0 = 未知，
+     与 ACC `engine_count=0` 同义），`REG` 永远是最后一键。
+  3. **台数解析补到四级**：`aircraft_db.resolve_engines()` = 模拟器实测 →
+     swift 机型库精确记录 → 机模名反查 → 机型族前缀表（A340/A380/B747=4、
+     窄体双发=2、单发活塞/涡桨=1、MD-11/DC-10=3 …）。库外码（如 `A32Q`）
+     不再被模型名模糊匹配到错误机型；`SHIP`/`BALL`/`ZZZZ` 仍保持"未知"。
+  4. `lookup()` 改为 designator 索引（O(1)）：它是 `_ensure_engines()` 的
+     热路径，原来每条 PI/ACC 都全表扫 1 万条。
+  测试：Python 370 全过（新增 `tests/test_engines_resolution.py` 11 条）；
+  CTest 10/10（radio_test 45 断言）。
 - **MSFS 呼号标签依旧不显示（ATC ID 死在宽限期内 + overlay 心跳取证）**：
   两条呼号显示路径、两个问题：
   1. **内置机模标签（ATC ID）只写一次且恰好死在宽限期内**：对象激活后

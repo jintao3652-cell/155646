@@ -1,4 +1,4 @@
-/* MConnect 无线电报文测试（不需要模拟器）。
+﻿/* MConnect 无线电报文测试（不需要模拟器）。
  *
  * 验证 flight_data 里无线电相关字段的**输出正确性**：
  *   1. 频率从 Hz/BCO16 转 MHz*1000 的换算
@@ -268,6 +268,41 @@ int main(void) {
     }
 
     /* --- 5. JSON 结构合法性 --- */
+    /* --- 4d. 台数记忆：模拟器报 0 时按机型码兜底（2026-11-29）---
+     *
+     * 现象：换涂装/重载飞机时 WASM 机模还没就绪，NUMBER OF ENGINES 先给 0；
+     * 旧逻辑据此上报 engine_count=0 并省掉整个 engines 键，客户端只能靠
+     * swift 机型库兜底（冷门机型兜不住 → 站点 engines=null）。
+     * 台数是机型属性：同一机型本进程读到过真值后必须直接复用。 */
+    printf("\n[4f] engines 台数按机型记忆\n");
+    datadefs_clear_engine_memo();
+    datadefs_remember_engines("A320", 2);
+    memset(&g_flight, 0, sizeof(g_flight));
+    snprintf(g_flight.icao_type, sizeof(g_flight.icao_type), "A320");
+    g_flight.num_engines = 0;                 /* 机模未就绪 */
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"engine_count\":2") != NULL,
+          "台数按机型记忆兜底=2", NULL);
+    check(strstr(js, "\"engines\":{\"1\":") != NULL,
+          "记忆命中时 engines 对象必须输出", NULL);
+
+    /* 没记录过的机型不许编造：仍是 0（= 未知），交给客户端兜底 */
+    memset(&g_flight, 0, sizeof(g_flight));
+    snprintf(g_flight.icao_type, sizeof(g_flight.icao_type), "ZZZZ");
+    g_flight.num_engines = 0;
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"engine_count\":0") != NULL,
+          "未记录机型保持 0（不编造）", NULL);
+
+    /* 实测值优先于记忆（模拟器给了 4 台就不要用记忆里的 2） */
+    datadefs_remember_engines("B744", 4);
+    memset(&g_flight, 0, sizeof(g_flight));
+    snprintf(g_flight.icao_type, sizeof(g_flight.icao_type), "B744");
+    g_flight.num_engines = 4;
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"engine_count\":4") != NULL,
+          "实测值优先于记忆", NULL);
+
     printf("\n[5] JSON 结构\n");
     memset(&g_flight, 0, sizeof(g_flight));
     g_flight.num_engines = 2;

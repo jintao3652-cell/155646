@@ -255,22 +255,26 @@ class FsdSession:
         return lv
 
     def _ensure_engines(self) -> int:
-        """`engines` 为 0 时用 swift 机型库台数兜底。
+        """`engines` 为 0 时逐级兜底到"能识别机型就给得出台数"。
 
         桥（XConnect/MConnect）在"机型还没加载完"的帧里会报
         `engine_count=0`，旧代码只在 `eng > 0` 时才写回 → 站点 `engines`
-        永远缺这一项。机型库里的台数是权威静态值，比"不发"安全得多。
+        永远缺这一项。现在走 `aircraft_db.resolve_engines`：
+        实测 → 机型库精确记录 → 机模名反查 → 机型族前缀表。
+
+        这条链路**必须**在 `_pi_line()` 与 `_broadcast_full_aircraft_config()`
+        之前跑完：PI 的第 4 槽位与 ACC 的 `engines` 掩码都依赖它的返回值，
+        返回 0 就意味着两条通道同时为 null。
         """
         if self.engines > 0:
             return self.engines
         try:
             from .. import aircraft_db
-            rec = aircraft_db.lookup(self.aircraft_icao)
-            n = int((rec or {}).get("engines") or 0)
-        except Exception:
+            n, _src = aircraft_db.resolve_engines(self.aircraft_icao or "")
+        except Exception:                  # 机型库异常不能拖垮上报
             n = 0
         if n > 0:
-            self.engines = n
+            self.engines = int(n)
         return self.engines
 
     def _pi_line(self, to: str) -> str:

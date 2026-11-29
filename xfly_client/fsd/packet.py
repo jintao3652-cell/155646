@@ -320,8 +320,17 @@ engines 却是 null）。所以本函数强制：`engines` 只在 `livery` 非�
     # 且必须在 LIVERY 存在时才发：没有 LIVERY 时 ENGINES 会顶到 LIVERY
     # 的槽位，服务器位置解析拿到的就不是数字 → engines 恒 null
     # （另一种实测过的 engines=null 路径）。
-    if lv and engines and engines > 0:
-        parts.append(f"ENGINES={int(engines)}")
+    #
+    # ⚠️ **台数未知时也要发 `ENGINES=0`，不能整键省略**（2026-11-29 修）：
+    # 省略看起来"更诚实"，但服务器按位置取第 4 项 → 拿到的是被顶到前面的
+    # `REG=<尾号>` → 转数字失败 → engines 恒 null，与"没上报"完全同症状。
+    # 0 在本协议里就是"未知"的约定值（ACC 的 `engine_count=0` 同义），
+    # 保住槽位比留空更安全：后续任何一次 PI 更新都能把真值写回去。
+    # 真正消灭 0 的是上游 `resolve_engines()` 的四级兜底；这里只负责
+    # **不让一个未知值破坏整条报文的字段对齐**。
+    if lv:
+        n = int(engines) if engines and engines > 0 else 0
+        parts.append(f"ENGINES={n}")
     if tail:
         parts.append(f"REG={tail}")
     return ":".join(parts)

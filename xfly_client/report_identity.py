@@ -188,17 +188,30 @@ def resolve_identity(*, icao: str = "", name: str = "", airline: str = "",
     if livery and reg and registration_in_livery:
         livery = f"{livery}-{reg}"
 
-    # ---- engines：实测 → 机型库台数 ----
-    engines = int(measured_engines or 0)
-    if engines > 0:
-        sources.append(("engines", "sim"))
-    else:
+    # ---- engines：实测 → 机型库精确值 → 名称反查 → 机型族兜底 ----
+    #
+    # 为什么不能只查一次库：MSFS 的 `NUMBER OF ENGINES` 在 WASM 机模上会给 0
+    # （MConnect 侧已按"会话最大值 / 在转最高编号"兜过一层，仍可能为 0），
+    # 而 swift 机型库对极冷门 designator 没有精确记录。旧代码这两级都落空就
+    # 直接写 0 → 上游省略 `ENGINES=` → 位置解析让 `REG=` 顶到第 4 槽 →
+    # 站点 engines 恒 null。现在补上名称反查与机型族前缀两级，保证"能识别
+    # 机型就一定给得出台数"。
+    engines = 0
+    eng_src = "missing"
+    try:
+        n, src = aircraft_db.resolve_engines(
+            equipment, name or "", int(measured_engines or 0))
+        engines = int(n or 0)
+        # 名称反查命中的仍是库内记录，对外统一记 "db"，审计行只说清级别。
+        eng_src = {"sim": "sim", "db": "db", "name": "db",
+                   "heuristic": "heuristic"}.get(src, "missing")
+    except Exception:                      # 机型库异常不能拖垮上报
         try:
-            rec = aircraft_db.lookup(equipment) if equipment else None
-            engines = int((rec or {}).get("engines") or 0)
-        except Exception:
+            engines = int(measured_engines or 0)
+        except (TypeError, ValueError):
             engines = 0
-        sources.append(("engines", "db" if engines > 0 else "missing"))
+        eng_src = "sim" if engines > 0 else "missing"
+    sources.append(("engines", eng_src))
     if engines <= 0:
         problems.append("engines")
 

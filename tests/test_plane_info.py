@@ -40,10 +40,22 @@ class TestPlaneInfoEnginesSlot(unittest.TestCase):
         # REG 仍在（按名解析，registration 不受位置影响）
         self.assertIn("REG=B-6419", keys)
 
-    def test_zero_engines_omitted(self):
+    def test_zero_engines_keeps_slot(self):
+        """台数未知时必须发 `ENGINES=0`，绝不能省略（2026-11-29 修）。
+
+        省略的后果：REG 顶到第 4 槽 → 服务器按位置转数字失败 → engines null，
+        与"根本没上报"同症状。0 在本协议里 = 未知，保住槽位才有下一次覆盖的
+        机会；真正消灭 0 的是 `aircraft_db.resolve_engines()` 的四级兜底。
+        """
         line = packet.plane_info("T1", "SERVER", "A320", "SJX",
                                  "SWIFT_A672", "B-6419", 0)
-        self.assertNotIn("ENGINES=0", _keys(line))
+        keys = _keys(line)
+        self.assertEqual(keys,
+                         ["EQUIPMENT=A320", "AIRLINE=SJX",
+                          "LIVERY=SWIFT_A672", "ENGINES=0", "REG=B-6419"])
+        # 关键不变量：REG 永远是最后一键，第 4 槽永远是数字
+        self.assertEqual(keys[3].split("=")[0], "ENGINES")
+        self.assertTrue(keys[3].split("=")[1].isdigit())
 
     def test_empty_equipment_omitted(self):
         """EQUIPMENT 有键无值会导致整条 PI 被服务器丢弃 —— 空值必须省键。"""

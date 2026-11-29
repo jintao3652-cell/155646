@@ -353,6 +353,146 @@ def _load() -> list[tuple]:
         return _db
 
 
+_by_designator: Optional[dict[str, tuple]] = None
+_des_lock = threading.Lock()
+
+
+def _des_index() -> dict[str, tuple]:
+    """designator → 记录（O(1) 反查）。
+
+    为什么单独建索引：`lookup()` 原来是全表线性扫描（1 万条）。`_ensure_engines`
+    在每条 PI / ACC 上都会调它，20~50Hz 直接白烧 CPU；模型指纹缓存只是把
+    重复计算挡掉，换机型/换尾号那一帧仍要走全表。
+
+    同一 designator 有多条记录时取 rank 最小（= 最常见）的那条，保证
+    `engines`/`wtc` 这种静态字段稳定，不会随记录顺序变化。
+    """
+    global _by_designator
+    with _des_lock:
+        if _by_designator is None:
+            idx: dict[str, tuple] = {}
+            for r in _load():
+                cur = idx.get(r[0])
+                if cur is None or int(r[5] or 999) < int(cur[5] or 999):
+                    idx[r[0]] = r
+            _by_designator = idx
+        return _by_designator
+
+
+# 机型族 → 发动机台数（**最后一级兜底**，只在机型库查不到、名称也反查不出时用）。
+#
+# 为什么不直接放弃（返回 0）：
+#   站点/PI 组按位置取第 4 项当 engines，`ENGINES=0` 至少保住槽位；而返回
+#   "未知"会让上游把整个键省掉，`REG=` 顶进第 4 槽 → 服务器转数字失败 →
+#   engines 恒 null。两害相权，给一个族级别的事实值更接近真值。
+#
+# 取值来源：ICAO Doc 8643 公开机型数据里各族的发动机数（A340/A380/B747=4，
+# 窄体双发=2，公务机/支线=2，单发活塞/涡桨=1，MD-11/DC-10/L-1011=3）。
+# **只在台数未知时参与**，绝不覆盖模拟器实测值或机型库精确值。
+_ENGINES_HINT: tuple[tuple[str, int], ...] = (
+    # —— 空客 ——
+    ("A388", 4), ("A380", 4), ("A34", 4), ("A33", 2), ("A32", 2),
+    ("A31", 2), ("A30", 2), ("A22", 2), ("A21", 2), ("A20", 2), ("A19", 2),
+    # —— 波音 ——
+    ("B74", 4), ("B70", 4), ("B78", 2), ("B77", 2), ("B76", 2),
+    ("B75", 2), ("B73", 2), ("B72", 2), ("B71", 2),
+    ("B39", 2), ("B38", 2), ("B37", 2),
+    # —— 麦道 / 洛克希德 ——
+    ("MD11", 3), ("DC10", 3), ("DC8", 4), ("L101", 3),
+    # —— 巴航 / 庞巴迪 / 支线 ——
+    ("E19", 2), ("E17", 2), ("E29", 2), ("E50", 2), ("E55", 2),
+    ("E75", 2), ("E90", 2), ("E95", 2),
+    ("CRJ", 2), ("RJ85", 4), ("RJ1", 4), ("BA46", 4), ("A146", 4),
+    # —— 涡桨支线 ——
+    ("AT4", 2), ("AT5", 2), ("AT7", 2), ("DH8", 2), ("DHC6", 2),
+    # —— 公务机 ——
+    ("C25", 2), ("C56", 2), ("C68", 2), ("C75", 2), ("GLF", 2),
+    ("GALX", 2), ("LJ", 2), ("F2TH", 2), ("F900", 3), ("FA7X", 3),
+    ("CL30", 2), ("CL60", 2),
+    # —— 单发活塞 / 涡桨 ——
+    ("C208", 1), ("PC12", 1), ("TBM", 1), ("SR22", 1), ("SR20", 1),
+    ("C172", 1), ("C152", 1), ("C182", 1), ("DA40", 1), ("M20", 1),
+    # —— 双发活塞 / 小型双发 ——
+    ("DA42", 2), ("DA62", 2), ("PA34", 2), ("PA28", 1), ("BE20", 2),
+    ("B350", 2), ("C40", 2),
+    # —— 军机 / 运输机 ——
+    ("C130", 4), ("C17", 4), ("A400", 4), ("IL76", 4), ("AN12", 4),
+    ("AN24", 2), ("AN26", 2), ("TU95", 4), ("B52", 8), ("KC10", 3),
+    ("E3TF", 4), ("P8", 2), ("F16", 1), ("F35", 1), ("F18", 2),
+    ("F15", 2), ("SU27", 2), ("MIG29", 2),
+    # —— 直升机 ——
+    ("R22", 1), ("R44", 1), ("B407", 1), ("H125", 1), ("EC35", 2),
+    ("A109", 2), ("UH60", 2), ("CH47", 2), ("AW139", 2),
+)
+_ENGINES_HINT_SORTED = tuple(sorted(_ENGINES_HINT, key=lambda kv: -len(kv[0])))
+
+
+def _engines_hint(designator: str) -> int:
+    """按机型族前缀猜台数（最长前缀优先）。猜不出返回 0。"""
+    des = (designator or "").strip().upper()
+    if not des or len(des) < 3:
+        return 0
+    for prefix, n in _ENGINES_HINT_SORTED:
+        if des.startswith(prefix):
+            return n
+    return 0
+
+
+def resolve_engines(designator: str = "", name: str = "",
+                    measured: int = 0) -> tuple[int, str]:
+    """发动机台数的唯一解析点，返回 `(台数, 来源)`。
+
+    来源语义（进 `report_identity` 的审计行，出问题时一眼看出是哪一级给的）：
+
+    | 来源        | 含义                                                  |
+    |-------------|-------------------------------------------------------|
+    | `sim`       | 模拟器实测（XConnect `acf_num_engines` / MC `NUMBER OF ENGINES`）|
+    | `db`        | swift 机型库精确记录                                   |
+    | `name`      | 机模名反查出的 designator → 机型库                      |
+    | `heuristic` | 机型族前缀表（最后一级，见 `_ENGINES_HINT`）            |
+    | `unknown`   | 都没命中；调用方必须按"未知"处理，不许编造             |
+
+    顺序不可颠倒：**实测 > 库内精确值 > 名称反查 > 族前缀**。MSFS 上
+    `NUMBER OF ENGINES` 在 WASM 机模里会给 0（MConnect 老问题），这时
+    机型库比"0"可信；但反过来，用户手填/机模给的值永远优先于任何表。
+    """
+    try:
+        m = int(measured or 0)
+    except (TypeError, ValueError):
+        m = 0
+    if m > 0:
+        return min(m, 8), "sim"
+
+    rec = lookup(designator) if designator else None
+    n = int((rec or {}).get("engines") or 0)
+    if n > 0:
+        return min(n, 8), "db"
+
+    if name:
+        # 只拿**真实机模名**去反查。不能用 designator 本身当输入：模型名
+        # 匹配是模糊的，`A33X` 这种库外码会被错配到单发机型上，得出 1 台
+        # （实测）。库外码交给下面的族前缀表，那里是确定性的。
+        try:
+            guessed = guess_designator(name, 0)
+        except Exception:
+            guessed = ""
+        if guessed:
+            row = _des_index().get(guessed)
+            n = int((row[3] if row else 0) or 0)
+            if n > 0:
+                return min(n, 8), "name"
+
+    n = _engines_hint(designator or "")
+    if n > 0:
+        return min(n, 8), "heuristic"
+    return 0, "unknown"
+
+
+def engines_for(designator: str = "", name: str = "", measured: int = 0) -> int:
+    """只要台数的便捷入口（`resolve_engines()[0]`）。"""
+    return resolve_engines(designator, name, measured)[0]
+
+
 def _load_engine_types() -> dict[str, str]:
     """惰性加载 designator → 引擎类型（J/T/P/R）表。"""
     global _engine_types
@@ -855,19 +995,24 @@ equipment 也是非标准码）。空值路径（F-14 空 ICAO）早已修掉，
 
 
 def lookup(designator: str) -> Optional[dict]:
-    """按 designator 精确查一条记录（调试/展示用）。"""
+    """按 designator 精确查一条记录（O(1)，走 `_des_index`）。
+
+    ⚠️ 这是一条**热路径**：`_ensure_engines()` 每条 PI/ACC 都会调。旧实现
+    全表线性扫描 1 万条，虽然被身份指纹缓存挡住大部分，切机型/切尾号那一帧
+    仍要扫一遍；改成索引后与库大小无关。
+    """
     up = (designator or "").strip().upper()
     if not up:
         return None
-    for r in _load():
-        if r[0] == up:
-            return {
-                "designator": r[0], "model": r[1], "manufacturer": r[2],
-                "engines": r[3], "wtc": r[4], "rank": r[5],
-                "engine_type": engine_type_of(r[0]),
-                "combined_type": _combined_type(r[3], r[4], r[0]),
-            }
-    return None
+    r = _des_index().get(up)
+    if r is None:
+        return None
+    return {
+        "designator": r[0], "model": r[1], "manufacturer": r[2],
+        "engines": r[3], "wtc": r[4], "rank": r[5],
+        "engine_type": engine_type_of(r[0]),
+        "combined_type": _combined_type(r[3], r[4], r[0]),
+    }
 
 
 def search(query: str, limit: int = 12) -> list[dict]:

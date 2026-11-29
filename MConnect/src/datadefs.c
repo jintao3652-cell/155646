@@ -26,6 +26,56 @@ static double g_last_frame_tick = -1.0;
  * 换机模（TITLE 变化）与会话重置时清零。 */
 static int g_max_engines_seen = 0;
 
+/* ---------------- 发动机台数记忆（按 ICAO 机型码） ----------------
+ *
+ * 为什么还要一张表：`g_max_engines_seen` 只在**本次会话**里记住最大值，
+ * 而且 TITLE 一变就清零；但玩家换涂装/重载飞机时 TITLE 会变，而台数是
+ * **机型属性**，不该因此重新变成"未知"。真实现象：换到同一架 A320 后
+ * WASM 机模还没就绪，`NUMBER OF ENGINES` 先给 0，桥上报 `engine_count=0`
+ * 且整键省掉 `engines`，客户端只能靠机型库兜底 —— 这就是
+ * "MC 还是没上报 engines" 的最后一段。
+ *
+ * 这里不内置机型库（那是客户端 swift 库的职责，两处数据会互相漂移），
+ * 只记"本进程真读到过的事实"：同一机型第二次加载时直接用上次的值。
+ * 表很小（32 条）且不做淘汰 —— 淘汰会让结果依赖加载顺序，反而难查。
+ */
+#define ENG_MEMO_MAX 32
+static struct { char icao[8]; int n; } g_eng_memo[ENG_MEMO_MAX];
+static int g_eng_memo_used = 0;
+
+static int engines_memo_get(const char* icao) {
+    int i;
+    if (!icao || !icao[0]) return 0;
+    for (i = 0; i < g_eng_memo_used; i++) {
+        if (strcmp(g_eng_memo[i].icao, icao) == 0) return g_eng_memo[i].n;
+    }
+    return 0;
+}
+
+/* 记录"某机型读到过的台数"。对外暴露给测试；生产路径在
+ * datadefs_on_simobject_data 的 ICAO 识别之后调用。 */
+void datadefs_remember_engines(const char* icao, int n) {
+    int i;
+    if (!icao || !icao[0] || n <= 0 || n > 4) return;
+    for (i = 0; i < g_eng_memo_used; i++) {
+        if (strcmp(g_eng_memo[i].icao, icao) == 0) {
+            g_eng_memo[i].n = n;
+            return;
+        }
+    }
+    if (g_eng_memo_used >= ENG_MEMO_MAX) return;
+    snprintf(g_eng_memo[g_eng_memo_used].icao,
+             sizeof(g_eng_memo[0].icao), "%s", icao);
+    g_eng_memo[g_eng_memo_used].n = n;
+    g_eng_memo_used++;
+}
+
+/* 仅供测试：清空记忆表（生产路径不需要 —— 进程退出即丢弃）。 */
+void datadefs_clear_engine_memo(void) {
+    memset(g_eng_memo, 0, sizeof(g_eng_memo));
+    g_eng_memo_used = 0;
+}
+
 /* ---------------- 冻结检测（对齐 xPilot simPaused / vPilot frozen） ----------------
  *
  * MSFS 没有跨版本可靠的"暂停"SimVar（`SIM DISABLED` 在部分版本/机模上不可用），
@@ -1194,6 +1244,11 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
     /* IniBuilds A350 外部灯 LVar 覆盖（需 ICAO 判定，见函数注释） */
     apply_ini_lights();
 
+    /* 机型识别完、台数已知 → 记进按机型的记忆表。放在这里而不是解析
+     * num_engines 处：那一刻 icao_type 还是上一帧的值（识别在其后），
+     * 会把 A320 的台数记到上一架飞机头上。 */
+    datadefs_remember_engines(g_flight.icao_type, g_flight.num_engines);
+
     /* 每帧刷新新鲜度时间戳。断线检测完全依赖它 —— 必须在赋值之后、
      * 任何早退之前更新。 */
     g_last_frame_tick = xc_now_sec();
@@ -1452,6 +1507,12 @@ void datadefs_build_flight_json(char* out, int size) {
                     break;
                 }
             }
+        }
+        if (en <= 0) {
+            /* 最后一级：按机型码的进程内记忆（见 engines_memo_get）。
+             * 重载飞机/换涂装时 WASM 机模未就绪会给 0，但同一机型本进程
+             * 已经读到过真值 —— 台数是机型属性，不该在这一帧变成"未知"。 */
+            en = engines_memo_get(g_flight.icao_type);
         }
         if (en < 0) en = 0;
         if (en > 4) en = 4;

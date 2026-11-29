@@ -273,6 +273,14 @@ void datadefs_reset_profile_reads(void);
 /* 构建 flight_data JSON 行（写入 out）。 */
 void datadefs_build_flight_json(char* out, int size);
 
+/* 发动机台数记忆（按 ICAO 机型码，进程内有效）。
+ *
+ * `NUMBER OF ENGINES` 在 WASM 机模未就绪/重载飞机会给 0；台数是机型属性，
+ * 同一机型本进程读到过真值后就不该再报"未知"。生产路径在 ICAO 识别后自动
+ * 调用 remember；clear 仅供测试。 */
+void datadefs_remember_engines(const char* icao, int n);
+void datadefs_clear_engine_memo(void);
+
 /* 供 players.c 使用：把 AiPoseRaw 填成当前要写入的值（角度/速度换算集中在此）。 */
 void datadefs_fill_ai_pose(AiPoseRaw* pose, double lat, double lon, double alt_ft,
                            double heading_deg, double pitch_deg, double bank_deg,
