@@ -233,6 +233,10 @@ class XConnectClient:
         self._tx_lock = threading.Lock()
         self._rx_thread: Optional[threading.Thread] = None
         self._ever_connected = False
+        # 最近一次完整 roster 报文缓存。桥自身重连（MConnect 重启）后
+        # 立刻重发，不等模型层 1Hz tick —— AI 对象在桥重连时被清空。
+        self._last_players_payload: Optional[str] = None
+        self._last_atc_payload: Optional[str] = None
 
         # 桥协议握手信息（connected/hello_ack）
         self.protocol_version = 0
@@ -402,6 +406,12 @@ class XConnectClient:
             self._send(json.dumps({
                 "type": "hello", "protocol": BRIDGE_PROTOCOL,
                 "client": CLIENT_NAME, "version": CLIENT_VERSION}))
+            # 先补发上一份完整 roster（含断线期间保留的最新位置），再让
+            # 模型层推当前快照；两者同报文格式 Send:OPD:FSD9，插件侧幂等。
+            if self._last_atc_payload:
+                self._send(self._last_atc_payload)
+            if self._last_players_payload:
+                self._send(self._last_players_payload)
             if self.on_connected:
                 self.on_connected()
             self._rx_loop(sock)
@@ -522,14 +532,18 @@ class XConnectClient:
                 pass
 
     def send_players(self, my_cid: str, players: list[PlayerEntry]) -> None:
-        self._send(json.dumps({
+        payload = json.dumps({
             "type": "Send:OPD:FSD9", "mycid": my_cid,
-            "data": [p.__dict__ for p in players]}, ensure_ascii=False))
+            "data": [p.__dict__ for p in players]}, ensure_ascii=False)
+        self._last_players_payload = payload
+        self._send(payload)
 
     def send_atc(self, atc_list: list[AtcEntry]) -> None:
-        self._send(json.dumps({
+        payload = json.dumps({
             "type": "Send:ATC",
-            "data": [a.__dict__ for a in atc_list]}, ensure_ascii=False))
+            "data": [a.__dict__ for a in atc_list]}, ensure_ascii=False)
+        self._last_atc_payload = payload
+        self._send(payload)
 
     # ---------- 反向控制（写模拟器） ----------
     #

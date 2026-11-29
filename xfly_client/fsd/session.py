@@ -158,6 +158,9 @@ class FsdSession:
             [str, str, list[str], str], None]] = None
         self.on_position_packet: Optional[Callable[[ParsedPacket], None]] = None
         self.on_socket_down_event: Optional[Callable[[], None]] = None
+        # 登录完成（STATE_ONLINE）回调：模型层在这里立刻重推完整 roster。
+        # 断线重连后只有 1~5s 窗口，不能等 1Hz 推送 tick。
+        self.on_online: Optional[Callable[[], None]] = None
         self.on_aircraft_config_received: Optional[Callable[[str, dict], None]] = None
 
         # 机模配置 ACC：上次发送（全量基准）、令牌桶、全量快照
@@ -217,6 +220,10 @@ class FsdSession:
 
     def start_reporting(self) -> None:
         self._set_state(STATE_ONLINE)
+        # 登录完成即通知模型层重推 roster（含断线期间保留的位置/机型），
+        # 与 PI/ACC 的首包调度相互独立；重连路径必须走这里。
+        if self.on_online:
+            self.on_online()
         # 2 秒后再发首轮 PI/ACC（此时服务器多半已完成登录），随后按退避重发
         self._info_next_at = time.monotonic() + ACFG_INFO_RETRY_DELAYS[0]
         self._reporter = threading.Thread(

@@ -202,7 +202,14 @@ class XflyGui:
 
         from xfly_client.model import NetworkModel
         from xfly_client.registration import norm_registration
-        self.model = NetworkModel(xconnect=self._xconnect)
+        # 意外断线后复用同一个模型实例：roster（含对端最新位置）还在里面，
+        # 新建模型会从空表开始，重连后要等对端重播 PIR/位置才显示飞机。
+        model = getattr(self, "_dropped_model", None)
+        keep_roster = model is not None
+        self._dropped_model = None
+        if model is None:
+            model = NetworkModel(xconnect=self._xconnect)
+        self.model = model
         self.model.aircraft_icao = aircraft
         self.model.airline_icao = airline
         # 尾号：手动填写 > 模拟器（插件上报）> 同机型上次记录 > 空
@@ -223,7 +230,8 @@ class XflyGui:
         def worker() -> None:
             self.model.start_fsd(self.cfg.server_host, self.cfg.server_port,
                                  callsign, self.cfg.cid.strip(), self.cfg.password,
-                                 self.cfg.real_name, sim_type)
+                                 self.cfg.real_name, sim_type,
+                                 keep_roster=keep_roster)
 
         threading.Thread(target=worker, daemon=True).start()
         self._connect_btn.configure(state=tk.DISABLED,
@@ -234,8 +242,9 @@ class XflyGui:
             return
 
         def worker() -> None:
-            self.model.stop_fsd()
+            self.model.stop_fsd()      # 用户主动断开：清 roster
             self.model = None
+            self._dropped_model = None
             self._post("disconnected")
 
         self._connect_btn.configure(text="断开中...")
@@ -245,10 +254,13 @@ class XflyGui:
         """FSD 意外断连（含 X-Plane 断开联动）：清理 FSD，复位按钮。
         X-Plane 数据源为应用级共享，保持监听。"""
         model, self.model = self.model, None
+        # 意外断连：只停 FSD，**保留 roster**，留给重连时复用。
+        # 同步保存，避免用户比后台线程更快点"连线"时丢失 roster。
+        self._dropped_model = model
 
         def worker() -> None:
             if model is not None:
-                model.stop_fsd()
+                model.stop_fsd(clear_roster=False)
 
         threading.Thread(target=worker, daemon=True).start()
         self._post("sys", "FSD 连接意外断开")

@@ -46,6 +46,11 @@ ACC_FULL_POLL_FAR_S = 30.0
 ACC_FULL_NEAR_RADIUS_M = 50000.0
 ACC_FULL_FAR_PER_TICK = 10
 
+# 远端 roster 幽灵帧门：坐标接近 (0,0) 且机型/尾号都未知时，这一定不是
+# 真实机组，而是 SimConnect/FSD 断线重连后的全默认帧。与本机 flight_data
+# 的 0.05° 阈值保持一致（0.01° 放过实测的 (0.0004, 0.0139)）。
+ROSTER_GHOST_DEG = 0.05
+
 
 @dataclass
 class PlayerTrack:
@@ -144,6 +149,13 @@ def _valid_callsign(callsign: str) -> bool:
     return bool(_CALLSIGN_RE.match(callsign or ""))
 
 
+def _near_null_coords(lat: float, lon: float) -> bool:
+    """接近 0,0 的默认坐标（不是真实机场）。"""
+    return (not math.isfinite(lat) or not math.isfinite(lon)
+            or (abs(lat) <= ROSTER_GHOST_DEG
+                and abs(lon) <= ROSTER_GHOST_DEG))
+
+
 def _clean_family(raw: str) -> str:
     """机型族/CSL 包名：只留字母数字，最长 8（对端可控，必须截断）。"""
     s = "".join(ch for ch in (raw or "").upper() if ch.isalnum())
@@ -199,6 +211,9 @@ class NetworkModel:
         # （推断每帧都会跑，但同一机型只打印一次）。
         self._last_guessed_icao = ""
         self._ghost_frame_logged = False   # 断线无效帧只提示一次（见帧门控）
+        self._roster_ghost_logged = False  # 远端 roster 幽灵位置包同理
+        self._roster_dirty = False         # 桥未连时收到过 roster 变更
+        self._last_roster_resync_at = 0.0  # 重连立即推送的去重时间戳
         self._sim_aircraft_name = ""     # 最近一帧的机模名（机型反查用）
         self.identity: AircraftIdentity = AircraftIdentity()
         self._identity_key: tuple | None = None   # 输入指纹（跳过重复解析）
@@ -273,6 +288,11 @@ class NetworkModel:
 
     def _on_xconnect_connected(self) -> None:
         self._log(f"{self._bridge_tag()} 数据通道就绪")
+        # MConnect 重连时会 players_remove_all() 清空场景里的 AI；桥重连后
+        # 必须立刻把完整 roster 重推，否则要等 1Hz tick，用户看到 1~3s
+        # 空场景。XConnect 侧同样受益，报文格式不变（Send:OPD:FSD9）。
+        self.push_roster()
+        self._roster_dirty = False
         if self.on_xconnect_connected:
             self.on_xconnect_connected()
 
@@ -305,13 +325,22 @@ class NetworkModel:
                              daemon=True).start()
 
     def _auto_disconnect_fsd(self) -> None:
-        self.stop_fsd()
+        # 桥（插件）断开也是意外断链，不是用户主动断开：保留 roster。
+        self.stop_fsd(clear_roster=False)
         if self.on_fsd_unexpected_disconnect:
             self.on_fsd_unexpected_disconnect()
 
     def start_fsd(self, host: str, port: int, callsign: str, cid: str,
-                  password: str, real_name: str, sim_type: int) -> None:
-        self.stop_fsd()
+                  password: str, real_name: str, sim_type: int, *,
+                  keep_roster: bool = False) -> None:
+        """建立 FSD 会话。keep_roster=True 用于**意外断线后的重连**：
+        只拆旧 socket，不清 roster（对端在线玩家的位置/机型继续有效，
+        3s 内就能推给插件重建 AI）；用户主动连接/断开仍走 _clear_roster。
+        """
+        if keep_roster:
+            self._detach_fsd()
+        else:
+            self.stop_fsd()
         self.my_callsign = callsign
         self.my_cid = cid
 
@@ -344,20 +373,33 @@ class NetworkModel:
             self.on_metar_received(m)
         session.on_socket_down_event = self._on_fsd_socket_down
         session.on_state_changed = self._on_fsd_state_change
+        # 登录完成即刻重推 roster（不等 1Hz tick）：断线 1~30s 再连时
+        # 插件侧 AI 必须在 3s 内拿到完整名单与最新位置。
+        session.on_online = self._resync_roster_on_online
         session.on_error_text = self._on_fsd_error_text
 
         self.fsd = session
         session.connect()
         session.start_reporting()
 
-    def stop_fsd(self) -> None:
+    def _detach_fsd(self) -> None:
+        """只拆 FSD 会话，不动 roster（意外断线/重连路径）。"""
         if self.fsd is not None:
             session, self.fsd = self.fsd, None
             session.on_position_packet = None
             session.on_plane_info_requested = None
             session.on_plane_info_received = None
+            session.on_socket_down_event = None
+            session.on_online = None
             session.disconnect()
-        self._clear_roster()
+
+    def stop_fsd(self, clear_roster: bool = True) -> None:
+        """用户主动断开。clear_roster=False 供意外断连回调使用：
+        保持 roster，让对端在线的飞机留在场景里，重连后立即可用；
+        对端真离线仍由 PLAYER_TIMEOUT/ATC_TIMEOUT 自然清理。"""
+        self._detach_fsd()
+        if clear_roster:
+            self._clear_roster()
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -388,8 +430,26 @@ class NetworkModel:
             if fsd is not None:
                 self.refresh_identity()   # 首包就带全 equipment/livery/engines
                 fsd.send_aircraft_info()
+            self._resync_roster_on_online()
         if self.on_fsd_state_changed is not None:
             self.on_fsd_state_changed(state)
+
+    def _resync_roster_on_online(self) -> None:
+        """FSD 登录完成 → 立即把完整 roster 推给插件（不等 1Hz tick）。
+
+        断线 1~30s 期间 roster 被刻意保留（见 _on_fsd_socket_down），
+        但位置/机型请求节流表还在；重连首帧必须先清节流再推全量，
+        否则 PIR/ACC 请求要等 30s，AI 只能用旧机型/旧位置建出来。
+        0.5s 内去重：session.on_online 与 STATE_ONLINE 都会调到这里。
+        """
+        now = time.monotonic()
+        if now - getattr(self, "_last_roster_resync_at", 0.0) < 0.5:
+            return
+        self._last_roster_resync_at = now
+        with self._gate:
+            self._model_req_at.clear()
+            self._parts_req_at.clear()
+        self.push_roster()
 
     def _on_fsd_error_text(self, text: str) -> None:
         """服务器 $ER 提示（非致命错误不断链，仅显示；同文案 20s 内去重防刷屏）。"""
@@ -497,21 +557,33 @@ class NetworkModel:
                     and _valid_callsign(pp.callsign):
                 with self._gate:
                     tr = self._players.get(pp.callsign)
-                    if tr is None:
-                        tr = PlayerTrack(callsign=pp.callsign)
-                    # @ 与 #SB VI 携带地速；^/#SL/#ST 只有位置/姿态，保留上次值
-                    overwrite_gs = p.kind in ("@", "#SB")
-                    _update_from_pbh(tr, pp, overwrite_gs=overwrite_gs)
-                    self._players[pp.callsign] = tr
-                    self._pl_last_seen[pp.callsign] = time.monotonic()
-                    if not tr.model_requested:
-                        tr.model_requested = True
-                        fsd = self.fsd
-                        if fsd is not None:
-                            threading.Thread(
-                                target=fsd.send_plane_info_request,
-                                args=(pp.callsign,), daemon=True).start()
-                changed = True
+                    # 幽灵帧门：重连后服务器/对端会重播"坐标≈0 + 机型尾号空"
+                    # 的默认帧。旧实现直接建 PlayerTrack 并推给插件，MConnect
+                    # 据此把 AI 摆到几内亚湾；已有身份的机组保留旧位置，不覆盖。
+                    if _near_null_coords(pp.lat, pp.lon):
+                        if not self._roster_ghost_logged:
+                            self._log("[fsd] 忽略 roster 幽灵位置包（坐标≈0）")
+                            self._roster_ghost_logged = True
+                        # 已知身份的机组仍算"在线"：只保活，不覆盖位置。
+                        if tr is not None:
+                            self._pl_last_seen[pp.callsign] = time.monotonic()
+                    else:
+                        self._roster_ghost_logged = False
+                        if tr is None:
+                            tr = PlayerTrack(callsign=pp.callsign)
+                        # @ 与 #SB VI 携带地速；^/#SL/#ST 只有位置/姿态，保留上次值
+                        overwrite_gs = p.kind in ("@", "#SB")
+                        _update_from_pbh(tr, pp, overwrite_gs=overwrite_gs)
+                        self._players[pp.callsign] = tr
+                        self._pl_last_seen[pp.callsign] = time.monotonic()
+                        if not tr.model_requested:
+                            tr.model_requested = True
+                            fsd = self.fsd
+                            if fsd is not None:
+                                threading.Thread(
+                                    target=fsd.send_plane_info_request,
+                                    args=(pp.callsign,), daemon=True).start()
+                        changed = True
 
         elif p.kind == "#DP":
             with self._gate:
@@ -745,6 +817,9 @@ class NetworkModel:
 
     def push_roster(self) -> None:
         if not self.xconnect.connected:
+            # 插件还没连上：记脏，桥 _on_xconnect_connected 会补推一次，
+            # 不再静默丢掉重连瞬间的完整 roster。
+            self._roster_dirty = True
             return
         with self._gate:
             atc_list: list[AtcEntry] = []

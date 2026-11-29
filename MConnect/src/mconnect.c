@@ -425,12 +425,35 @@ static void handle_player_list(const Json* root) {
             else snprintf(p->icao, sizeof(p->icao), "%s", clean);
         }
 
+        /* 数值消毒：一个 NaN 经度会把 cur_lon 变成 NaN，之后 distance/
+         * 漂移/写 SimVar 全失效，模型卡死在最后有效点。 */
+        if (!isfinite(alt_ft)) alt_ft = 0.0;
+        if (!isfinite(pitch)) pitch = 0.0;
+        if (!isfinite(bank)) bank = 0.0;
+        if (!isfinite(hdg)) hdg = 0.0;
+        if (!isfinite(gs) || gs < 0.0) gs = 0.0;
+        if (!isfinite(agl_ft)) agl_ft = -1.0;
+        if (!isfinite(vx) || !isfinite(vy) || !isfinite(vz)) has_vel_seen = 0;
+
         p->roster_mark = 1;          /* 本轮名单里出现过 */
         p->roster_miss = 0;
         p->last_seen = now;
-        push_fix(p, lat, lon, alt_ft * 0.3048, hdg, pitch, bank, gs,
-                 agl_ft * 0.3048, on_ground,
-                 vx, vy, vz, p_rate, q_rate, r_rate, has_vel_seen, now);
+        /* 幽灵帧门：FSD 重连后服务器/对端可能重播坐标 ≈0、机型尾号空的
+         * 条目；客户端侧也会过滤，但这里必须再挡一层。只跳过位置缓冲，
+         * roster 标记与 last_seen 照常更新（对端真离线仍按超时清理）。 */
+        if (players_pos_usable(lat, lon) &&
+            /* 客户端幽灵门用 0.05°；这里按同一阈值再挡一层"坐标≈0 且
+             * 机型/尾号都空"的默认帧，避免重连首帧把 AI 摆到几内亚湾。 */
+            !(fabs(lat) <= 0.05 && fabs(lon) <= 0.05 &&
+              !p->icao[0] && !p->reg[0])) {
+            push_fix(p, lat, lon, alt_ft * 0.3048, hdg, pitch, bank, gs,
+                     agl_ft * 0.3048, on_ground,
+                     vx, vy, vz, p_rate, q_rate, r_rate, has_vel_seen, now);
+        } else if (g_verbose_flag && now - p->last_range_log > 60.0) {
+            p->last_range_log = now;
+            xc_logf("net: %s 幽灵坐标 %.5f/%.5f（icao=%s reg=%s），跳过位置",
+                    callsign, lat, lon, p->icao, p->reg);
+        }
         updated++;
     }
     LOCK_LEAVE(g_players_lock);

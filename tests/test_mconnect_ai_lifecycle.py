@@ -20,6 +20,7 @@
 import re
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -423,6 +424,110 @@ class AiObjectLifecycleTest(unittest.TestCase):
         self.assertIn("2 * sizeof(double)", reply,
                       "富探针 84B < AiPoseRaw 104B，门控必须只读两个 double")
 
+    # ---------------- 断线重连后位置不跟随：根因链守卫 ----------------
+
+    def test_push_fix_resets_on_reconnect_gap(self):
+        """位置流大间隙必须清 ring/收敛状态并吸附到新包。
+
+        旧实现把 20s 断线喂进 avg_interval → player_delay 冲到 8s，
+        converge_to(oldest) 又把 AI 拉回断线前的旧机场，之后一直追旧帧。
+        """
+        self.assertIn("POS_GAP_RESET_SEC", self.header)
+        body = self.players[self.players.index("void push_fix"):
+                            self.players.index("static double lerp_lon",
+                                               self.players.index("void push_fix"))]
+        self.assertIn("now - newest->ts > POS_GAP_RESET_SEC", body,
+                      "重连首帧必须识别为断流恢复")
+        self.assertIn("players_reset_position(p, 0)", body)
+        self.assertIn("newest = NULL", body)
+        reset = self.players[self.players.index("void players_reset_position"):
+                             self.players.index("void push_fix")]
+        self.assertIn("p->avg_interval = 0.0", reset)
+        self.assertIn("p->have_first_fix = 0", reset)
+        self.assertIn("p->last_conv_ts = 0.0", reset)
+
+    def test_large_jump_snaps_from_render_point(self):
+        """整条 ring 都停在旧位置时也要按大跳吸附（不能只比 older↔newest）。"""
+        start = self.players.index("void interpolate_player")
+        end = self.players.index("/* ---------------- 出生高度兜底", start)
+        body = self.players[start:end]
+        self.assertIn("great_circle_m(&cur, newest) > SNAP_DIST_M", body,
+                      "缺这条判据时重连后的 AI 会被平滑推向旧机场")
+        self.assertIn("newest->on_ground && newest->gs < GROUND_EXTRAP_HOLD_KT",
+                      body, "地面低速必须禁止外推（防滑出跑道）")
+
+    def test_rebuild_starts_from_latest_network_fix(self):
+        """ai_remove / 对象分配都要复位插值状态并用最新包吸附。"""
+        rem = self.players[self.players.index("static void ai_remove"):
+                           self.players.index("static double ai_grace_start")]
+        self.assertIn("players_reset_position(p, 1)", rem)
+        assigned = self.players[self.players.index("void players_on_assigned_object"):
+                                self.players.index("/* ---------------- 存活探针")]
+        self.assertIn("players_reset_position(p, 1)", assigned)
+        self.assertIn("p->have_first_fix = 0;",
+                      self.players[self.players.index("void players_reset_position"):
+                                   self.players.index("void push_fix")])
+
+    def test_pose_written_during_spawn_settle(self):
+        """位置/速度 50Hz 写入不能被出生沉降或宽限期跳过；沉降只拦部件。"""
+        start = self.players.index("void update_players")
+        body = self.players[start:self.players.index("void players_remove_all", start)]
+        pose_at = body.index("ai_write_pose(p, now);")
+        settle_at = body.index("now - p->activated_at < AI_SPAWN_SETTLE")
+        parts_at = body.index("ai_write_parts(p, f, now);")
+        self.assertLess(pose_at, settle_at,
+                        "必须先写位置，再判断是否处于沉降期")
+        self.assertLess(settle_at, parts_at,
+                        "沉降期只跳过部件/灯光，不跳过位置")
+        self.assertNotIn("now - base < AI_RELEASE_GRACE_SEC",
+                         body[pose_at:settle_at],
+                         "宽限期不得跳过位置写入")
+
+    def test_freeze_detection_within_two_probes(self):
+        """冻结残影：两探针偏离即重建，检测宽限短于部件宽限。"""
+        self.assertIn("AI_DRIFT_GRACE_SEC", self.header)
+        reply = self.players[self.players.index("void players_on_probe_reply"):
+                             self.players.index("void players_roster_frame_end")]
+        self.assertIn("now - ai_grace_start(p) < AI_DRIFT_GRACE_SEC", reply)
+        self.assertIn("AI_DRIFT_REBUILD_STRIKES", reply)
+        self.assertIn("ai_remove(p)", reply)
+
+    def test_mconnect_rejects_ghost_coordinates(self):
+        """C 侧 roster 解析必须有幽灵坐标门，且与客户端 0.05° 门分层。"""
+        start = self.mconnect.index("static void handle_player_list")
+        body = self.mconnect[start:self.mconnect.index("static void handle_client_line",
+                                                       start)]
+        self.assertIn("players_pos_usable(lat, lon)", body,
+                      "0,0/NaN 位置不得进入 push_fix")
+        self.assertIn("push_fix(p, lat, lon", body)
+
+    def test_fsd_online_pushes_roster_immediately(self):
+        """session 登录完成回调 + 模型层重连推送，两者都必须存在。"""
+        session = read("xfly_client/fsd/session.py")
+        self.assertIn("self.on_online", session)
+        self.assertIn("if self.on_online:", session)
+        body = self.model_src[self.model_src.index("def _resync_roster_on_online"):
+                              self.model_src.index("# ---------- FSD 包处理")]
+        self.assertIn("self.push_roster()", body)
+        self.assertIn("self._model_req_at.clear()", body)
+        conn = self.model_src[self.model_src.index("def _on_xconnect_connected"):
+                              self.model_src.index("def _on_plugin_message")]
+        self.assertIn("self.push_roster()", conn)
+
+    def test_unexpected_drop_keeps_roster_in_upper_layers(self):
+        """上层意外断连回调不得走会清 roster 的 stop_fsd() 默认路径。"""
+        gui = read("gui.py")
+        web = read("webapp.py")
+        for src in (gui, web):
+            start = src.index("def _on_fsd_dropped")
+            body = src[start:start + 900]
+            self.assertIn("stop_fsd(clear_roster=False)", body,
+                          "意外断线清 roster → AI 消失，3s 后才重建")
+            self.assertIn("_dropped_model", body,
+                          "重连必须复用保留 roster 的同一模型实例")
+        self.assertIn("keep_roster: bool = False", self.model_src)
+        self.assertIn("clear_roster: bool = True", self.model_src)
+
     def test_catalog_modular_is_hard_filtered_on_2020(self):
         """2020 的模块化过滤必须是硬跳过，不能只扣 100 分。"""
         self.assertIn("if (e->modular && !g_sc.supports_modular) continue;",
@@ -433,6 +538,66 @@ class AiObjectLifecycleTest(unittest.TestCase):
                            self.catalog.index("int catalog_builtin_count")]
         self.assertIn("if (!e->title[0]) continue;", src)
         self.assertIn("if (e->modular && !g_sc.supports_modular) continue;", src)
+
+
+class ReconnectRosterBehaviorTest(unittest.TestCase):
+    """不连模拟器的功能级回归：幽灵帧门控 / 保 roster / 重连立即推送。"""
+
+    def setUp(self):
+        from xfly_client.model import NetworkModel, _near_null_coords
+        from xfly_client.fsd.parser import ParsedPacket, PilotPositionData
+
+        self.NetworkModel = NetworkModel
+        self._near_null = _near_null_coords
+        self.ParsedPacket = ParsedPacket
+        self.PilotPositionData = PilotPositionData
+        self.m = NetworkModel()
+        self.m.my_callsign = "CCA1234"
+
+    def _feed_position(self, callsign, lat, lon):
+        fake = self.PilotPositionData(callsign=callsign, lat=lat, lon=lon)
+        with patch("xfly_client.model.try_get_pilot_position",
+                   return_value=fake):
+            self.m._on_fsd_packet(self.ParsedPacket(kind="@", from_=callsign))
+
+    def test_near_null_helper(self):
+        self.assertTrue(self._near_null(0.0004, 0.0139))
+        self.assertFalse(self._near_null(31.2, 121.5))
+        self.assertTrue(self._near_null(float("nan"), 121.5))
+
+    def test_ghost_position_does_not_enter_roster(self):
+        self._feed_position("CSC9876", 0.0004, 0.0139)
+        self.assertNotIn("CSC9876", self.m._players,
+                         "幽灵帧必须在客户端就被门掉，不能推给 MConnect 建 AI")
+
+    def test_valid_position_still_enters_roster(self):
+        self._feed_position("CSC9876", 31.2, 121.5)
+        self.assertIn("CSC9876", self.m._players)
+        self.assertAlmostEqual(self.m._players["CSC9876"].lat, 31.2)
+
+    def test_ghost_does_not_overwrite_known_aircraft(self):
+        self._feed_position("CSC9876", 31.2, 121.5)
+        self.m._players["CSC9876"].aircraft = "B738"
+        self._feed_position("CSC9876", 0.0, 0.0)
+        self.assertAlmostEqual(self.m._players["CSC9876"].lat, 31.2,
+                               msg="已有身份的机组不能被幽灵坐标覆盖回 0,0")
+
+    def test_soft_stop_keeps_roster_hard_stop_clears(self):
+        self._feed_position("CSC9876", 31.2, 121.5)
+        self.m.stop_fsd(clear_roster=False)
+        self.assertIn("CSC9876", self.m._players,
+                      "意外断线只停 FSD，不推空 roster")
+        self.m.stop_fsd()
+        self.assertNotIn("CSC9876", self.m._players,
+                         "用户主动断开才清空 roster")
+
+    def test_online_and_bridge_connect_push_roster(self):
+        with patch.object(self.m, "push_roster") as push:
+            self.m._resync_roster_on_online()
+            self.m._resync_roster_on_online()   # 0.5s 内去重
+            self.m._on_xconnect_connected()
+        self.assertEqual(push.call_count, 2,
+                         "登录完成 + 桥重连各推一次完整 roster")
 
 
 if __name__ == "__main__":

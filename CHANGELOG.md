@@ -69,6 +69,36 @@
 
 ### Fixed
 
+- **断线重连后 AI 模型不跟随真实位置 / 冻结残影（2026-11-29 第三轮）**：
+  断线 1~30s 再连后，模型出现在旧位置/0,0、跟随一段后冻结。五条链叠加：
+  1. **MConnect 位置缓冲被断线污染**：`push_fix` 把 20s 空档喂进
+     `avg_interval` → `player_delay` 冲到 8s，且 ring 里断线前旧帧仍在，
+     `converge_to(oldest)` 直接收敛回旧机场。新增 `POS_GAP_RESET_SEC=2s`
+     断流识别：下一包清 ring/平均间隔/收敛计时，强制吸附新位置；
+     `interpolate_player` 另加"渲染点 vs 最新包 >SNAP_DIST_M"吸附门，
+     防止整条 ring 都停在旧机场时被平滑推回去。
+  2. **重建后不吸附**：`ai_remove`/`players_on_assigned_object` 都保留
+     `have_first_fix`/`cur_*`，新对象在最新包出生后同一帧又被旧插值点
+     覆盖。新增 `players_reset_position(p,1)`：只保留最新一帧网络位置，
+     旧 ring 全清，首帧写入=出生位置=当前网络位置。
+  3. **位置写入被沉降/宽限期跳过**：出生沉降 0.6s 原来整帧 continue，
+     期间模拟器 AI 接管。现在位置/速度从对象分配首帧就 50Hz 写，
+     沉降只推迟部件/灯光/标签；宽限期从不影响位置。地面低速写零速度，
+     避免滑行被旧地速推出跑道。
+  4. **冻结残影检测过慢**：位置漂移检测沿用 8s 部件宽限，探针 2s 一次，
+     最快 10s 才重建。新增 `AI_DRIFT_GRACE_SEC=2s`（仅位置），连续
+     2 次 >0.01° 即删对象重建（≈4s），部件/灯光/呼号仍用 8s 宽限。
+  5. **客户端上层绕过"断线保 roster"**：`model._on_fsd_socket_down`
+     本身不清 roster，但 gui/webapp 的意外断连回调调用 `stop_fsd()` →
+     `_clear_roster()` 推空名单 → 插件 3s 删光 AI。现在 `stop_fsd(
+     clear_roster=False)` 只拆 FSD，保留 roster 的模型实例供重连复用；
+     `start_fsd(keep_roster=True)` 不清表。登录完成（`on_online`）与
+     桥重连都立即推全量 `Send:OPD:FSD9`，并清 PIR/ACC 请求节流；
+     桥客户端缓存上一份 roster，重连握手后先补发。远端幽灵坐标
+     （≈0,0 + 空机型）在客户端与 C 侧双层门控丢弃。
+  测试：`players_test` +9 条（62/62）、`test_mconnect_ai_lifecycle`
+  +14 条（42/42）；CTest 10/10、Python 397/397。
+
 - **站点 aircraft 四字段仍为 null + MC 采集侧脏数据（2026-11-29 第二轮）**：
   对照 pyfsd 协议实现与 MC 采集链，定位到十条残余路径：
   1. **LIVERY 带尾号后缀**（`SWIFT_A672-B-8493`）让服务器 `A<id>` 反查失败 →

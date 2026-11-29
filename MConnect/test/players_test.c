@@ -389,6 +389,91 @@ static void check_lifecycle(void) {
     }
 }
 
+/* [12] 断线重连：位置流大间隙必须清缓冲、复位收敛并吸附到新包。
+ * 旧实现把 20s 空档喂进 avg_interval（→ 渲染延迟 8s），且 ring 里
+ * 断线前旧帧仍在，converge_to(oldest) 把 AI 拉回旧机场后不再跟随。 */
+static void check_reconnect_position_reset(void) {
+    const double t0 = 5000.0;
+    Player p;
+
+    memset(&p, 0, sizeof(p));
+    p.active = 1;
+    snprintf(p.callsign, sizeof(p.callsign), "RST1");
+    push_fix(&p, 31.2000, 121.5000, 0.0, 90.0, 0.0, 0.0, 8.0, 0.0, 1,
+             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, t0);
+    push_fix(&p, 31.2009, 121.5000, 0.0, 90.0, 0.0, 0.0, 8.0, 0.0, 1,
+             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, t0 + 1.0);
+    interpolate_player(&p, t0 + 2.0);
+    check(p.avg_interval > 0.0, "正常帧建立平均间隔", NULL);
+
+    /* 断线 20s，重连后位置只挪了 100m（远小于 SNAP_DIST_M）：
+     * 仍必须直接吸附新包，不能跨断线段插值/向最旧帧收敛。 */
+    push_fix(&p, 31.2010, 121.5000, 0.0, 90.0, 0.0, 0.0, 8.0, 0.0, 1,
+             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, t0 + 21.0);
+    check(p.fix_count == 1 && p.avg_interval == 0.0 && !p.have_first_fix,
+          "大间隙到达的下一帧清空 ring/平均间隔/首帧标志", NULL);
+    interpolate_player(&p, t0 + 21.0);
+    check(fabs(p.cur_lat - 31.2010) < 1e-9 &&
+          fabs(p.cur_lon - 121.5000) < 1e-9,
+          "重连首帧直接吸附最新网络位置（不追旧帧）", NULL);
+
+    /* 大跳（跨机场/重生）同样必须吸附。 */
+    p.cur_lat = 31.2010;
+    push_fix(&p, 39.9042, 116.4074, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1,
+             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, t0 + 22.0);
+    interpolate_player(&p, t0 + 22.0);
+    check(fabs(p.cur_lat - 39.9042) < 1e-9,
+          "超过 SNAP_DIST_M 的位置跳变直接吸附", NULL);
+}
+
+/* [13] 冻结残影重建后必须用最新网络位置出生，且沉降期也在写位置。 */
+static void check_reconnect_rebuild(void) {
+    Player* p;
+    double now = xc_now_sec();
+    int before;
+
+    install_ai_stubs();
+    make_ai_catalog();
+    p = make_ai_player(12);
+    before = g_setdata_calls;
+    update_players(now);
+    players_on_assigned_object(p->create_request_id, 4200);
+    check(p->state == AI_STATE_ACTIVE, "重连重建用例进入 ACTIVE", NULL);
+    check(g_setdata_calls > before,
+          "出生沉降期仍写位置/速度（50Hz 路径不因宽限期跳过）", NULL);
+
+    p->activated_at = now - 9.0;
+    p->released_at = now - 9.0;
+    /* 新网络包：落地机组滑行了 0.001° */
+    push_fix(p, 31.2010, 121.5010, 0.0, 90.0, 0.0, 0.0, 8.0, 0.0, 1,
+             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, now + 0.1);
+    interpolate_player(p, now + 0.11);
+    {
+        AiPoseRaw pose;
+        DWORD req = AI_PROBE_REQ_BASE + 12;
+        DWORD cb = (DWORD)(sizeof(SC_RECV_SIMOBJECT_DATA) - sizeof(DWORD) +
+                           sizeof(AiPoseRaw));
+        memset(&pose, 0, sizeof(pose));
+        pose.latitude = 30.0;        /* 对象冻结在旧残影点 */
+        pose.longitude = 120.0;
+        players_on_probe_reply(req, &pose, cb);
+        players_on_probe_reply(req, &pose, cb);
+    }
+    check(p->state == AI_STATE_FAILED && p->object_id == 0 &&
+          p->drift_strikes == 0,
+          "连续 2 次漂移删对象（宽限期缩短后仍可重建）", NULL);
+    check(fabs(p->cur_lat - 31.2010) < 1e-9 &&
+          fabs(p->cur_lon - 121.5010) < 1e-9 && p->fix_count == 1,
+          "重建后渲染点=最新网络包，旧缓冲已清空", NULL);
+
+    p->retry_at = 0.0;
+    p->last_rebuild = 0.0;
+    update_players(now + 0.2);
+    check(fabs(g_last_pos.Latitude - 31.2010) < 1e-9 &&
+          fabs(g_last_pos.Longitude - 121.5010) < 1e-9,
+          "重建请求用最新网络位置出生（不是旧残影点）", NULL);
+}
+
 /* 在玩家表里造一个"有位置"的玩家：push_fix 一帧 + interpolate 一次
  * （interpolate 会置 have_first_fix 并填 cur_*，正是快照读取的字段）。 */
 static void make_player(int slot, const char* cs, const char* icao,
@@ -646,6 +731,12 @@ int main(void) {
 
     printf("\n[11] 创建退避 / 距离门 / 写入失败 / 探针漂移重建\n");
     check_lifecycle();
+
+    printf("\n[12] 断线重连位置复位 / 大跳吸附\n");
+    check_reconnect_position_reset();
+
+    printf("\n[13] 冻结重建使用最新网络位置 / 沉降期写位置\n");
+    check_reconnect_rebuild();
 
     restore_ai_stubs();
     catalog_stop(2000);

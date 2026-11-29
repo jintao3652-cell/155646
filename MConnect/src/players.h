@@ -32,12 +32,15 @@
 #define RENDER_DELAY_MAX      8.0   /* 秒：自适应上限 */
 #define RENDER_DELAY_RESERVE  1.0   /* 秒：期望间隔之外的余量 */
 #define EXTRAP_MAX_SEC        3.0   /* 秒：越过最新帧后的短时外推 */
+/* FSD 断线/重连造成的位置流中断：超过这个间隔到达的下一包视为"新会话首帧"。
+ * 必须清空时间缓冲、复位收敛控制器并直接吸附 —— 否则断线前的旧帧仍留在
+ * ring 里，渲染点被拉回旧机场，且 avg_interval 被长间隙污染成 8s 延迟。 */
+#define POS_GAP_RESET_SEC     2.0
 #define AI_CONVERGE_SEC       2.0   /* 秒：断流恢复误差收敛时间常数（τ）。
                                  * vPilot 3.0.7 "Fix rubber banding bug"/xPilot
                                  * 同款：外推耗尽后渲染点从当前位置向最新帧
                                  * 指数收敛，而不是瞬移 —— 瞬移正是"橡皮筋"。
                                  * 大跳（>SNAP_DIST_M，重连/重生）仍瞬移。 */
-#define SNAP_DIST_M           60000.0 /* 米：跳变判定阈值（重连/重生） */
 #define GROUND_CLAMP_AGL_M    8.0   /* 米：AGL 低于此值视为地面 */
 
 /* MSFS 的 AI 飞机由模拟器持有控制权，长时间不写位置会被 AI 逻辑接管
@@ -125,8 +128,12 @@
  * 在出生点（实测 CSN7556 卡在 ZBAA，机组已飞走）。 */
 #define AI_DRIFT_MAX_DEG     0.01  /* 度：回读偏离写入值超过此值算"未生效"（≈1km） */
 #define AI_DRIFT_REBUILD_STRIKES 2  /* 连续命中次数（≈4s）：判定写入失效并重建 */
-/* AIReleaseControl 宽限期：创建后申请控制权移交需要一点时间，期间写入
- * 无效是正常现象，不计数漂移（探针每 2s 一次，8s ≈ 4 次探测）。 */
+/* 位置漂移的检测宽限比部件短：控制权移交即使需要 8s 才能稳定，
+ * 探针每 2s 一次，连续 2 次命中就能在 ~4s 内发现"写入完全无效"的冻结
+ * 对象并重建。旧实现整段 8s 都不计数，冻结残影最长挂 12s。 */
+#define AI_DRIFT_GRACE_SEC   2.0
+/* AIReleaseControl 宽限期：部件/灯光/引擎/呼号在移交完成前写入会被
+ * 静默丢弃，8s 后统一作废去重状态全量重发。 */
 #define AI_RELEASE_GRACE_SEC 8.0
 
 /* 灯光同步哨兵：对象新建后必须先全量下发一次真实状态。
@@ -311,6 +318,11 @@ void push_fix(Player* p, double lat, double lon, double alt_m,
               double vx, double vy, double vz,
               double p_rate, double q_rate, double r_rate,
               int has_vel, double now);
+
+/* 复位插值状态（重连/对象重建用）。keep_latest=1 时只保留最新一帧网络
+ * 位置并把渲染点吸附到它；=0 时清空全部缓冲。重建必须走 keep_latest，
+ * 否则 AI 会按旧 cur_* 插值回出生前的坐标。 */
+void players_reset_position(Player* p, int keep_latest);
 
 void interpolate_player(Player* p, double now);
 const PositionFix* fix_at(const Player* p, int i);

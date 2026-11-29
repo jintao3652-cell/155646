@@ -102,6 +102,8 @@ static double lerp_angle(double a, double b, double t) {
     return a + angle_delta(a, b) * t;
 }
 
+static void snap_to(const PositionFix* f, Player* p);
+
 static double great_circle_m(const PositionFix* a, const PositionFix* b) {
     const double r = 6371000.0;
     const double d2r = 3.14159265358979323846 / 180.0;
@@ -121,6 +123,30 @@ const PositionFix* fix_at(const Player* p, int i) {
     return &p->fixes[(p->fix_head - i + FIX_MAX * 2) % FIX_MAX];
 }
 
+void players_reset_position(Player* p, int keep_latest) {
+    PositionFix keep;
+    int has_keep = 0;
+
+    if (keep_latest) {
+        const PositionFix* f = fix_at(p, 0);
+        if (f) { keep = *f; has_keep = 1; }
+    }
+    p->fix_count = 0;
+    p->fix_head = 0;
+    p->avg_interval = 0.0;      /* 断线长间隙不能污染渲染延迟 */
+    p->last_conv_ts = 0.0;
+    p->have_first_fix = 0;
+    p->cur_lat = p->cur_lon = p->cur_alt = 0.0;
+    p->cur_heading = p->cur_pitch = p->cur_roll = 0.0;
+    if (has_keep) {
+        p->fixes[0] = keep;
+        p->fix_count = 1;
+        p->fix_head = 0;
+        snap_to(&p->fixes[0], p);
+        p->have_first_fix = 1;
+    }
+}
+
 void push_fix(Player* p, double lat, double lon, double alt_m,
               double heading, double pitch, double roll, double gs,
               double agl_m, int on_ground,
@@ -129,8 +155,27 @@ void push_fix(Player* p, double lat, double lon, double alt_m,
               int has_vel, double now) {
     const PositionFix* newest = fix_at(p, 0);
     PositionFix* slot;
+    int restart = 0;
 
-    if (newest && fabs(now - newest->ts) < 1e-3) {
+    /* FSD 断线 1~30s：roster 保持不变（见 model.py::_on_fsd_socket_down），
+     * 但位置流中断。重连后的第一包与断线前的旧帧同处一个 ring：
+     *   - 插值会跨断线段取旧帧；
+     *   - 长间隙被 EWMA 吃进去 → player_delay 冲到 8s → 渲染点一直追旧帧；
+     *   - converge_to(oldest) 目标就是断线前的机场。
+     * 因此这里按"新会话首帧"处理：清 ring、清收敛计时、下一帧直接吸附。 */
+    if (newest && now - newest->ts > POS_GAP_RESET_SEC) {
+        xc_logf("ai: %s 位置流中断 %.1fs，复位插值缓冲并吸附到新位置"
+                "（%.4f/%.4f）", p->callsign, now - newest->ts, lat, lon);
+        players_reset_position(p, 0);
+        newest = NULL;
+        restart = 1;
+    }
+
+    if (restart) {
+        slot = &p->fixes[0];
+        p->fix_count = 1;
+        p->fix_head = 0;
+    } else if (newest && fabs(now - newest->ts) < 1e-3) {
         slot = &p->fixes[p->fix_head];
     } else {
         p->fix_head = (p->fix_head + 1) % FIX_MAX;
@@ -283,7 +328,24 @@ void interpolate_player(Player* p, double now) {
     if (!p->have_first_fix) {
         snap_to(newest, p);
         p->have_first_fix = 1;
+        p->last_conv_ts = 0.0;
         return;
+    }
+
+    /* 渲染点本身离最新网络包超过 SNAP_DIST_M：重建/重连/瞬移后的第二道
+     * 吸附门。只看 older↔newest 不够 —— 若整条 ring 都停在断线前的旧机场，
+     * 两帧彼此很近、速度判据也不触发，模型就会被"平滑"着推向旧位置。
+     * 这里按大跳直接吸附，不做指数收敛（收敛只用于小误差防橡皮筋）。 */
+    {
+        PositionFix cur;
+        memset(&cur, 0, sizeof(cur));
+        cur.lat = p->cur_lat;
+        cur.lon = p->cur_lon;
+        if (great_circle_m(&cur, newest) > SNAP_DIST_M) {
+            snap_to(newest, p);
+            p->last_conv_ts = 0.0;
+            return;
+        }
     }
 
     older = fix_at(p, 1);
@@ -476,6 +538,11 @@ static void ai_remove(Player* p) {
     p->atcid_written = 0;
     p->lib_wait_since = 0.0;
     p->last_write = 0.0;
+    /* 重建必须从**最新网络位置**出生：旧实现保留 have_first_fix/cur_*，
+     * 新对象在 fix_at(p,0) 出生后同一帧又被 interpolate_player 按滞后
+     * 1.5s 的旧插值点覆盖 —— 飞机先出现在正确位置，再被拉回残影点。
+     * 只保留一帧最新 fix，旧 ring 全部作废。 */
+    players_reset_position(p, 1);
     /* create_attempts 故意不清：它是"连续创建失败"计数，由成功分配
      * 对象时清零。写入失败/探针重建属于暂态，不能借机洗掉退避。 */
 }
@@ -777,6 +844,9 @@ void players_on_assigned_object(DWORD request_id, DWORD object_id) {
         p->probe_pending = 0;
         p->probe_sent = 0.0;
         p->drift_strikes = 0;
+        /* 对象异步分配期间可能又到了新位置包；以分配时刻的最新包为准，
+         * 保证首帧写入 = 出生位置 = 当前网络位置（不是旧缓冲）。 */
+        players_reset_position(p, 1);
         /* 对象真的建出来了：清零连续创建失败退避。之后写入失败/探针
          * 重建不得再消耗它（那是另一类故障）。 */
         p->create_attempts = 0;
@@ -845,9 +915,12 @@ void players_on_probe_reply(DWORD request_id, const void* data, DWORD cbData) {
                     dlat = AI_DRIFT_MAX_DEG + 1.0;
                     dlon = AI_DRIFT_MAX_DEG + 1.0;
                 }
-                /* 控制权移交宽限期内写入无效是正常的，不计数 */
-                if (now - ai_grace_start(p) < AI_RELEASE_GRACE_SEC) {
-                    /* 宽限期：只等 */
+                /* 位置写入的观察窗比部件短：连续 2 次探针（≈4s）偏离就
+                 * 重建，避免冻结残影挂满 8s 宽限期。第一帧偶发丢写不会
+                 * 触发重建（要连续 2 次），正常移交仍来得及生效。
+                 * 部件/灯光/呼号沿用 AI_RELEASE_GRACE_SEC 的完整宽限。 */
+                if (now - ai_grace_start(p) < AI_DRIFT_GRACE_SEC) {
+                    /* 刚建对象：等一次探针，不计数 */
                 } else if (dlat > AI_DRIFT_MAX_DEG || dlon > AI_DRIFT_MAX_DEG) {
                     p->drift_strikes++;
                     if (p->drift_strikes == 1 || p->drift_strikes % 15 == 0)
@@ -1003,10 +1076,17 @@ static int ai_write_pose(Player* p, double now) {
             }
         }
 
-        datadefs_fill_ai_pose(&pose, p->cur_lat, p->cur_lon,
-                              alt_m * 3.280839895,
-                              p->cur_heading, p->cur_pitch, p->cur_roll,
-                              f ? f->gs : 0.0, ground);
+        /* 地面低速（滑行/停机）禁止外推，速度也必须归零：断线重连后
+         * 残留的旧地速会让模拟器 AI 按最后速度继续滑行，模型慢慢爬出
+         * 机位；只写位置不写（正确的）速度又会被当成瞬移而回弹。 */
+        {
+            double gs_write = f ? f->gs : 0.0;
+            if (ground && gs_write < GROUND_EXTRAP_HOLD_KT) gs_write = 0.0;
+            datadefs_fill_ai_pose(&pose, p->cur_lat, p->cur_lon,
+                                  alt_m * 3.280839895,
+                                  p->cur_heading, p->cur_pitch, p->cur_roll,
+                                  gs_write, ground);
+        }
     }
 
     hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
@@ -1618,15 +1698,16 @@ void update_players(double now) {
         f = fix_at(p, 0);
         if (f && p->cur_alt < 0.0) p->cur_alt = 0.0;   /* 防御：负高度异常 */
 
-        /* 出生沉降：对象分配后先给模型/LOD 一点时间，再开始每帧改写位置，
-         * 否则模型还在流式加载就被连续瞬移，LOD 停在粗档（贴图发糊）。 */
-        if (p->activated_at > 0.0 && now - p->activated_at < AI_SPAWN_SETTLE)
-            continue;
-
         /* 宽限期结束：无条件全量重写（含 has_parts=0 的玩家）。
          * 必须在位置/部件/ATC ID 写入之前，这样同一帧就能补齐。 */
         ai_grace_flush(p, now);
+        /* 位置/速度必须在对象分配的**首帧**就开始 50Hz 写入：AIReleaseControl
+         * 宽限期不跳过；出生沉降只推迟部件/灯光/标签（它们对 LOD 流式
+         * 加载敏感），位置交给模拟器 AI 自己跑 0.6s 就会出现"重连后先
+         * 出现在旧位置、再被拉回来"的观感。 */
         ai_write_pose(p, now);
+        if (p->activated_at > 0.0 && now - p->activated_at < AI_SPAWN_SETTLE)
+            continue;
         ai_write_parts(p, f, now);
         ai_write_lights(p, now);
 

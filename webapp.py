@@ -518,8 +518,14 @@ class Api:
         save_config(self._cfg)
         self._cfg = load_config()
 
-        # 注入应用级共享插件客户端（保持监听插件上线，断开 FSD 不影响）
-        model = NetworkModel(xconnect=self._xconnect)
+        # 注入应用级共享插件客户端（保持监听插件上线，断开 FSD 不影响）。
+        # 意外断线后复用同一模型实例：roster 里还留着对端位置，重连后
+        # 立刻推全量即可；新建模型会空表重来，3s 内不可能出现飞机。
+        model = getattr(self, "_dropped_model", None)
+        keep_roster = model is not None
+        self._dropped_model = None
+        if model is None:
+            model = NetworkModel(xconnect=self._xconnect)
         model.aircraft_icao = self._cfg.aircraft_icao
         # 手填机型锁定：连线后插件上报机型不再覆盖用户明确选定的值
         model.aircraft_manual = manual
@@ -548,7 +554,7 @@ class Api:
         def worker() -> None:
             model.start_fsd(cfg.server_host, cfg.server_port,
                             cfg.callsign, cfg.cid.strip(), cfg.password,
-                            cfg.real_name, sim_type)
+                            cfg.real_name, sim_type, keep_roster=keep_roster)
             self._push("log", self._tr(f"[i] 已发送登录请求，呼号 {cfg.callsign}"))
             # 存在已保存的飞行计划 → 连线后自动提交
             fp = cfg.flight_plan
@@ -572,7 +578,8 @@ class Api:
 
         def worker() -> None:
             # 仅断开 FSD；X-Plane 数据源为应用级共享，保持监听
-            model.stop_fsd()
+            model.stop_fsd()      # 用户主动断开：清 roster
+            self._dropped_model = None
             self._push("disconnected", None)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -582,9 +589,11 @@ class Api:
         """FSD 意外断连（含 X-Plane 断开联动）：清理 FSD，复位前端按钮。"""
         if self._model is model:
             self._model = None
+        # 意外断连：只停 FSD，保留 roster 供重连复用（同步保存防竞态）。
+        self._dropped_model = model
 
         def worker() -> None:
-            model.stop_fsd()
+            model.stop_fsd(clear_roster=False)
 
         threading.Thread(target=worker, daemon=True).start()
         self._push("sys", self._tr("FSD 连接意外断开"))
