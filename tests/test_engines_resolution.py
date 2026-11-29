@@ -47,6 +47,24 @@ class TestResolveEngines(unittest.TestCase):
         """`A33X` 曾被模型名模糊匹配到单发机型上（=1 台）。必须走族表。"""
         self.assertEqual(db.resolve_engines("A33X"), (2, "heuristic"))
 
+    def test_normalize_icao_does_not_poison_engines(self):
+        """串联路径：`normalize_icao` 把 A33X 改成 A33 后，台数从 2 掉到 1。
+
+        这是只测 `resolve_engines("A33X")` 抓不到的路径 —— 身份解析先跑
+        normalize_icao，再把结果交给 resolve_engines。族前缀表有确定值时
+        normalize_icao 必须拒绝与它冲突的模糊猜测。
+        """
+        eq = db.normalize_icao("A33X", "", 0)
+        self.assertEqual(eq, "A33X", "库外码不能当名称模糊匹配成单发 A33")
+        self.assertEqual(db.resolve_engines(eq, "", 0), (2, "heuristic"))
+        ident = resolve_identity(icao="A33X", airline="CCA", measured_engines=0)
+        self.assertEqual(ident.equipment, "A33X")
+        self.assertEqual(ident.engines, 2)
+
+    def test_normalize_icao_still_infers_real_model_name(self):
+        """收紧不能误伤 `A350-900`（名称缺失时仍能反查成 A359）。"""
+        self.assertEqual(db.normalize_icao("A350-900", "", 0), "A359")
+
 
 class TestIdentityEngines(unittest.TestCase):
     def test_db_source_reported(self):

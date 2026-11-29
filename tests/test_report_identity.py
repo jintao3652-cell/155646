@@ -73,8 +73,8 @@ class TestResolveIdentity(unittest.TestCase):
         self.assertEqual(ident.equipment, "XXXX")
         self.assertIn("aircraft.livery", ident.missing)
         self.assertIn("aircraft.engines", ident.missing)
-        # 有机型码 → 仍允许发 PI（equipment 有价值），但不许伪造 livery
-        self.assertTrue(ident.pi_sendable)
+        # 没有 LIVERY 时任何 PI 都会让 REG 顶进 engines 槽 → 整条不发
+        self.assertFalse(ident.pi_sendable)
 
     def test_nothing_known_is_not_sendable(self):
         ident = resolve_identity(icao="ATCCOM", name="", airline="SJX",
@@ -92,7 +92,11 @@ class TestResolveIdentity(unittest.TestCase):
         self.assertNotIn("missing=", line)
 
     def test_registration_can_be_kept_out_of_livery(self):
-        with_reg = resolve_identity(icao="A320", registration="B-8493")
+        # 默认已关闭尾号后缀（严格服务器按纯 SWIFT_A<id> 反查）
+        self.assertFalse(resolve_identity(
+            icao="A320", registration="B-8493").livery.endswith("-B-8493"))
+        with_reg = resolve_identity(icao="A320", registration="B-8493",
+                                    registration_in_livery=True)
         without = resolve_identity(icao="A320", registration="B-8493",
                                    registration_in_livery=False)
         self.assertTrue(with_reg.livery.endswith("-B-8493"))

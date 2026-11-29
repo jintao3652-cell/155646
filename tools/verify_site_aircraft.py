@@ -55,7 +55,35 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_API = "https://api.xflysim.com/pilot/api/fsd/list/allOnlineUser"
 
 RE_REPORT = re.compile(r"\[report\] (?P<cs>\S+) PI (?P<rest>.+)$")
+# engines 的唯一来源是发往 SERVER 的全量 ACC，不是 PI 的 ENGINES= 占位。
+RE_ACC_RAW = re.compile(r":SERVER:ACC:(\{.*\})\s*$")
+RE_ACC_SENT = re.compile(r"\[parts\] full ACC -> SERVER（engines=(\d+)")
 FIELDS = ("equipment", "airline", "livery", "engines")
+
+
+def engines_from_acc_json(text: str) -> int:
+    """从 ACC payload 取 `config.aircraft.engines` 的台数（兼容顶层形状）。"""
+    try:
+        obj = json.loads(text)
+    except (ValueError, TypeError):
+        return 0
+    if not isinstance(obj, dict):
+        return 0
+    cfg = obj.get("config", obj)
+    if not isinstance(cfg, dict):
+        return 0
+    ac = cfg.get("aircraft")
+    eng = ac.get("engines") if isinstance(ac, dict) else None
+    if eng is None:
+        eng = cfg.get("engines")
+    if isinstance(eng, dict):
+        return len(eng)
+    if isinstance(eng, (list, tuple)):
+        return len(eng)
+    try:
+        return int(eng or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _force_utf8_stdout() -> None:
@@ -83,7 +111,21 @@ def read_local(path: str, callsign: str = "") -> dict:
     out: dict = {"path": path}
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            m = RE_REPORT.search(line.strip())
+            stripped = line.strip()
+            # ACC 通道（engines 真值）—— 与呼号无关，两类日志都记录一遍
+            rm = RE_ACC_RAW.search(stripped)
+            if rm:
+                n = engines_from_acc_json(rm.group(1))
+                if n > 0 or "acc_engines" not in out:
+                    out["acc_engines"] = n
+                    out["acc_raw"] = stripped
+            sm = RE_ACC_SENT.search(stripped)
+            if sm:
+                out["acc_sent_server"] = True
+                out["acc_log_engines"] = int(sm.group(1))
+                out["acc_audit_raw"] = stripped
+
+            m = RE_REPORT.search(stripped)
             if not m:
                 continue
             cs = m.group("cs")
@@ -102,7 +144,7 @@ def read_local(path: str, callsign: str = "") -> dict:
                     pairs[k] = v
             out["pairs"] = pairs
             out["missing_sent"] = miss
-            out["raw"] = line.strip()
+            out["raw"] = stripped
     if "pairs" not in out:
         out["error"] = "日志里没有 [report] PI 行（客户端需运行到连线状态）"
     return out
@@ -164,15 +206,25 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
     print(f"{'字段':10s} {'本地发出':28s} {'站点存储':28s} 判定")
     print("-" * 74)
     bad = 0
+    # PI 的 ENGINES= 只是第 4 槽占位，服务器忽略其取值；engines 真值只能
+    # 从发往 SERVER 的全量 ACC 里读，否则"PI 有 ENGINES=2"会被误判为已发。
+    pi_n = 0
+    try:
+        pi_n = int(lp.get("ENGINES") or 0)
+    except (TypeError, ValueError):
+        pass
+    acc_n = int(local.get("acc_engines") or 0) or int(local.get("acc_log_engines") or 0)
     for f in FIELDS:
-        if f == "engines":
-            lv = lp.get("ENGINES", "")
-        else:
-            lv = lp.get(f.upper(), "")
         sv = sa.get(f)
         sv_txt = "" if sv in (None, "", {}, 0) else str(sv)
-        ok = bool(lv) and bool(sv_txt)
-        verdict = "[OK]" if ok else ("[X] 本机没发" if not lv else "[X] 服务器未采纳")
+        if f == "engines":
+            sent = acc_n > 0
+            lv = str(acc_n) if sent else f"-（PI 占位={pi_n}，未知）"
+        else:
+            lv = lp.get(f.upper(), "")
+            sent = bool(lv)
+        ok = sent and bool(sv_txt)
+        verdict = "[OK]" if ok else ("[X] 本机没发" if not sent else "[X] 服务器未采纳")
         if not ok:
             bad += 1
         print(f"{f:10s} {lv or '-':28s} {sv_txt or '-':28s} {verdict}")
@@ -184,7 +236,13 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
     if local.get("missing_sent"):
         print(f"[本机] 该条 PI 缺键：{local['missing_sent']}")
     if local.get("raw"):
-        print(f"[本机] {local['raw']}")
+        print(f"[本机] {local['raw']}（ENGINES 仅为第 4 槽占位，非 engines 来源）")
+    if local.get("acc_raw"):
+        print(f"[ACC ] {local['acc_raw']}")
+    elif local.get("acc_audit_raw"):
+        print(f"[ACC ] {local['acc_audit_raw']}")
+    elif acc_n <= 0:
+        print("[ACC ] 日志里没有 `> $CQ…:SERVER:ACC:{…}` —— engines 的唯一通道未发出")
     print()
     if bad == 0:
         print("结论：四个字段两侧一致，无需处理。")
@@ -193,11 +251,18 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
         print("结论：本机这条 PI 是残缺报文（机型/涂装都没算出来）。"
               "看日志上一行的 `[report]` 与机型推断；残缺 PI 会被服务器"
               "整块覆盖，必须杜绝。")
-    elif lp.get("ENGINES") and sa.get("engines") in (None, "", {}):
-        print("结论：PI 侧（equipment/airline/livery）正常、engines 为 null —— "
-              "ACC 没被服务器采纳。检查日志里有没有 "
-              "`[parts] full ACC -> SERVER`，以及是否出现 "
-              "`服务器不接受直发 SERVER 的 ACC`。")
+    elif sa.get("engines") in (None, "", {}):
+        if acc_n <= 0:
+            print("结论：本机没有把全量 ACC 发到 SERVER —— engines 的唯一通道"
+                  "缺席。检查 `[parts] full ACC -> SERVER` 与 "
+                  "`服务器不接受直发 SERVER 的 ACC`；PI 的 ENGINES= 只是占位，"
+                  "服务器忽略它。")
+        else:
+            print(f"结论：本机已向 SERVER 发全量 ACC（engines={acc_n} 台），"
+                  "但站点仍为 null —— 服务器未采纳。pyfsd 本体只把 "
+                  "$CQ…:SERVER:ACC 当未知查询静默丢弃、无站点 API；"
+                  "需在服务器/插件侧解析 config.aircraft.engines 并合并进玩家记录"
+                  "（见 docs/上报四字段-根因与修复.md §12）。")
     else:
         print("结论：见上表逐字段判定。")
     return 1 if bad else 0

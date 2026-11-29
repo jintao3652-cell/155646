@@ -8,7 +8,11 @@
      仍发 ENGINES → ENGINES 顶到 LIVERY 的槽位 → 第 4 键是 REG →
      engines null（fsd.log 23:13 会话实证）。
 
-所以规则是：ENGINES 只能出现在 LIVERY 之后；LIVERY 缺失时连带省略。
+所以规则是：**只有 EQUIPMENT 与 LIVERY 都有值时才发 PI**，且 ENGINES
+固定排在第 4 槽、REG 永远最后。LIVERY 缺失时整条不发 —— 省略 ENGINES
+一样会让 REG 顶进第 4 槽（engines=null），残缺 PI 还可能覆盖站点记录。
+engines 的真值来源是全量 ACC 的 `config.aircraft.engines`，PI 的 ENGINES
+只是占位。
 """
 
 import unittest
@@ -30,15 +34,11 @@ class TestPlaneInfoEnginesSlot(unittest.TestCase):
                          ["EQUIPMENT=A320", "AIRLINE=SJX",
                           "LIVERY=SWIFT_A672", "ENGINES=2", "REG=B-6419"])
 
-    def test_no_livery_no_engines(self):
-        """LIVERY 缺失时 ENGINES 必须连带省略，否则顶错槽位 → engines null。"""
+    def test_no_livery_returns_empty(self):
+        """LIVERY 缺失时整条不发送：省 ENGINES 仍会让 REG 顶进第 4 槽。"""
         line = packet.plane_info("T1", "SERVER", "ATCCOM", "SJX",
                                  "", "B-6419", 2)
-        keys = _keys(line)
-        self.assertNotIn("ENGINES=2", keys)
-        self.assertNotIn("LIVERY=", keys)
-        # REG 仍在（按名解析，registration 不受位置影响）
-        self.assertIn("REG=B-6419", keys)
+        self.assertEqual(line, "")
 
     def test_zero_engines_keeps_slot(self):
         """台数未知时必须发 `ENGINES=0`，绝不能省略（2026-11-29 修）。
@@ -57,16 +57,11 @@ class TestPlaneInfoEnginesSlot(unittest.TestCase):
         self.assertEqual(keys[3].split("=")[0], "ENGINES")
         self.assertTrue(keys[3].split("=")[1].isdigit())
 
-    def test_empty_equipment_omitted(self):
-        """EQUIPMENT 有键无值会导致整条 PI 被服务器丢弃 —— 空值必须省键。"""
+    def test_empty_equipment_returns_empty(self):
+        """EQUIPMENT 缺失会让槽位左移；残缺 PI 一律不发。"""
         line = packet.plane_info("T1", "SERVER", "", "SJX",
                                  "SWIFT_A672", "B-6419", 2)
-        keys = _keys(line)
-        self.assertNotIn("EQUIPMENT=", keys)
-        self.assertIn("ENGINES=2", keys)
-        # LIVERY 仍在 ENGINES 之前
-        self.assertLess(keys.index("LIVERY=SWIFT_A672"),
-                        keys.index("ENGINES=2"))
+        self.assertEqual(line, "")
 
     def test_no_equipment_no_livery_returns_empty(self):
         """机型完全未知时整条不发送：残缺 PI 会覆盖服务器已有的正确记录。

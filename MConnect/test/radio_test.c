@@ -333,6 +333,30 @@ int main(void) {
     check(strstr(js, "\"engine_count\":4") != NULL,
           "错误低值不得覆盖已记忆台数", NULL);
 
+    /* 空表首帧的偶发脏值不得写进记忆表：旧实现把第一帧的 1 永久记住，
+     * 之后所有真实 0 帧都被兜成 1（4 发机长期少报）。 */
+    datadefs_clear_engine_memo();
+    memset(&g_flight, 0, sizeof(g_flight));
+    snprintf(g_flight.icao_type, sizeof(g_flight.icao_type), "B744");
+    g_flight.num_engines = 1;                 /* 偶发一帧 */
+    datadefs_build_flight_json(js, sizeof(js));
+    g_flight.num_engines = 0;                 /* 真值：机模未就绪 */
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"engine_count\":0") != NULL,
+          "空表首帧偶发脏值不得污染机型台数记忆", NULL);
+    /* 连续 3 帧稳定读数才写入记忆 */
+    {
+        int i;
+        for (i = 0; i < 3; i++) {
+            g_flight.num_engines = 2;
+            datadefs_build_flight_json(js, sizeof(js));
+        }
+    }
+    g_flight.num_engines = 0;
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"engine_count\":2") != NULL,
+          "连续稳定实测值才写记忆表", NULL);
+
     printf("\n[5] JSON 结构\n");
     memset(&g_flight, 0, sizeof(g_flight));
     g_flight.num_engines = 2;

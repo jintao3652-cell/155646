@@ -69,6 +69,30 @@
 
 ### Fixed
 
+- **engines 已上报但站点 API 仍为 null（2026-11-29 第四轮）**：
+  PI 的 `ENGINES=` 只是第 4 槽占位（服务器/swift 都忽略取值），engines
+  唯一来源是 `$CQ…:SERVER:ACC` 的 `config.aircraft.engines`。本轮堵住
+  五条"本机日志看着全对、站点仍 null"的残余路径：
+  1. `normalize_icao("A33X")` 把库外码模糊匹配成单发 `A33`，台数从 2 掉 1
+     → 族前缀表冲突时放弃猜测，保留原码走 heuristic。
+  2. 重连/登录后 `_acfg_full=None` 时全量 ACC 直接 return → 无部件帧也
+     发最小全量；`model.py` 在 STATE_ONLINE 与身份变化时显式补发。
+  3. 004 误归因永久关闭 SERVER ACC 通道 → 60s 后自动重探，日志明确
+     区分"本机已发"与"服务器未采纳"。
+  4. 增量 ACC 引擎状态未变时不带 engines → 沿用上次真实状态注入，
+     不注入"全关"（避免误画对端 AI）。
+  5. MConnect 台数记忆表可能被首帧偶发脏值污染 → 连续 3 帧稳定且
+     不低于会话最大值的实测才写表。
+  另外 `report_identity` 默认不再往 LIVERY 附尾号、`pi_sendable` 要求
+  EQUIPMENT+LIVERY 同时在位、`verify_site_aircraft.py` 的 engines 本地
+  真值改从 ACC 原文读（`ENGINES=0` 不再判 OK）。
+  核对 pyfsd（`tonestory6809/pyfsd` HEAD `fa3cafa`）：本体把
+  `$CQ…:SERVER:ACC` 当未知查询静默丢弃、不解析 JSON、无站点 API、
+  `Client(slots=True)` 无 engines 字段——最后一跳在服务器/插件侧，
+  最小复现报文与服务端补丁建议见 `docs/上报四字段-根因与修复.md` §12。
+  测试：新增 `tests/test_verify_site_aircraft.py` 与 8 条 Python/C 回归；
+  CTest 10/10、Python 397+ 全绿。
+
 - **断线重连后 AI 模型不跟随真实位置 / 冻结残影（2026-11-29 第三轮）**：
   断线 1~30s 再连后，模型出现在旧位置/0,0、跟随一段后冻结。五条链叠加：
   1. **MConnect 位置缓冲被断线污染**：`push_fix` 把 20s 空档喂进

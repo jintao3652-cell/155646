@@ -174,6 +174,9 @@ class FsdSession:
         # 服务器是否接受"直发 SERVER 的 ACC"（收到 004 自动关，见
         # `_maybe_disable_unsupported`）
         self._acfg_server_ok = True
+        # 004 降级后的重探时刻：永久关掉 SERVER 通道会让 engines 本会话
+        # 再也不更新（误归因时尤其致命）。到点重新开启并试发一次全量。
+        self._acfg_server_retry_at = 0.0
         self._last_acc_server_sent = 0.0
         self._last_pi_sent = 0.0     # 最近一次 PI 上线时刻（004 归因用）
         self._last_pi_audit = ""     # [report] 自检行去重
@@ -205,6 +208,7 @@ class FsdSession:
         self._info_acked = False
         self._last_pi_requester = ""
         self._acfg_server_ok = True
+        self._acfg_server_retry_at = 0.0
         self._last_acc_server_sent = 0.0
         self._last_pi_sent = 0.0
         self._last_pi_audit = ""
@@ -574,21 +578,21 @@ class FsdSession:
         位置敏感的部分也只会多一层，所以两个位置同时给，最大化命中率。
 
         `engine_count` > 0 且 `engines` 缺失时（桥当前帧没给引擎状态）
-        按台数补一份"全关"掩码 —— 站点 `aircraft.engines` 缺键就是 null，
-        宁可先报全关让下一帧覆盖，也不要留空。
+        按台数补一份掩码 —— 站点 `aircraft.engines` 缺键就是 null，
+        宁可先报占位让下一帧覆盖，也不要留空。
 
-        ⚠️ 掩码**只补在全量上**（`is_full_data=True`）。增量缺 `engines` 的
-        含义是"引擎状态没变"，必须保持缺键：swift 按字段合并增量，往增量里
-        注入全关掩码会把对端（以及我们自己渲染远端 AI 时）的引擎错画成
-        关车 —— 襟翼/灯光的任何一次变化都会殃及引擎上报，违反
-        "各字段上报相互独立"。服务器的 engines 只来自全量（增量只发
-        @94836，服务器不采纳），所以这个门不影响站点 engines 非 null。
+        ⚠️ 全量 **和增量** 都必须带 `engines`（2026-11-29 收敛）：站点只在
+        能读到 `config.aircraft.engines` 时才写 engines，任何一条 ACC 缺键
+        都可能把已存值冲掉。但增量绝不能注入"全关"掩码 —— 那样襟翼或灯光
+        的一次变化会把对端 AI 的引擎错画成关车。调用方（`notify_aircraft_parts`）
+        负责在增量缺 engines 时把**上次已发的真实状态**填进来，这里只是
+        兜底形状：仅在调用方也没给状态时才用全关占位。
         """
         out = dict(cfg)
         eng = out.get("engines")
         if not isinstance(eng, dict) or not eng:
             n = int(engine_count or 0)
-            if n > 0 and out.get("is_full_data"):
+            if n > 0:
                 from ..report_identity import engine_mask
                 eng = engine_mask(n)
                 out["engines"] = eng
@@ -628,6 +632,13 @@ class FsdSession:
             return
         prev = self._acfg_last_sent or {}
         diff = {k: v for k, v in norm.items() if prev.get(k) != v}
+        # 增量 ACC 也必须带 engines（站点只认这个键）。但"引擎状态没变"
+        # 不能变成"全关"：把上次已发的真实状态填进来，既让站点持续看到
+        # engines，又不会把对端 AI 的引擎错画成关车。
+        if not isinstance(diff.get("engines"), dict) or not diff["engines"]:
+            last_eng = prev.get("engines")
+            if isinstance(last_eng, dict) and last_eng:
+                diff["engines"] = dict(last_eng)
         if not diff:
             return
         payload = self._acfg_dump(
@@ -812,8 +823,11 @@ class FsdSession:
                 # 从"偶尔 null"变成"恒 null"的关键一步）。
                 and now - getattr(self, "_last_pi_sent", 0.0) > 1.5):
             self._acfg_server_ok = False
+            # 60s 后重试一次，避免一次误判把 engines 通道永久关掉。
+            self._acfg_server_retry_at = now + 60.0
             self._log("[fsd] 服务器不接受直发 SERVER 的 ACC，已退回仅广播"
-                      "（站点 engines 可能需要服务器侧支持）")
+                      "（本机已发但服务器未采纳；60s 后重试，站点 engines "
+                      "可能需要服务器侧支持）")
             return True
         return False
 
@@ -906,6 +920,15 @@ class FsdSession:
         位置 @ 每 5s 有包所以正常，但 equipment/gear/lights 会一直是 null。
         """
         self.send_aircraft_info()
+        # 004 降级后的自愈重探：到点重新打开 SERVER 通道再试一次。
+        # 若服务器真的不支持，下一轮 004 会再次降级（约 1 次/分钟），
+        # 不会刷屏，也不会让误归因永久掐死 engines 的唯一通道。
+        now = time.monotonic()
+        if (not self._acfg_server_ok and self._acfg_server_retry_at > 0.0
+                and now >= self._acfg_server_retry_at):
+            self._acfg_server_ok = True
+            self._acfg_server_retry_at = 0.0
+            self._log("[fsd] 重试 SERVER 全量 ACC 通道（站点 engines 自检）")
         self._broadcast_full_aircraft_config()
 
     def _broadcast_full_aircraft_config(self) -> None:
@@ -916,9 +939,13 @@ class FsdSession:
         也强制发**：旧实现让 `@94836` 先吃令牌，首帧部件到达时令牌刚好被
         增量 ACC 用尽 → `break` 掉 SERVER → engines 长时间 null。
         """
-        if not self._acfg_full or not self._link.connected:
+        if not self._link.connected:
             return
-        full = dict(self._acfg_full)
+        # `_acfg_full` 在 connect() / 重连后是 None：此前这里直接 return，
+        # 导致"本机日志有 [report] PI、但一条 SERVER 全量 ACC 都没发过"，
+        # 站点 engines 自然恒 null。没有部件帧时也要发一条最小全量
+        # （至少含 engines 掩码），真值等下一帧部件到达再覆盖。
+        full = dict(self._acfg_full or {})
         full["is_full_data"] = True       # 重播必须整块覆盖，不能当增量
         if not full.get("engines"):
             mask = self._engine_mask_or_none()
@@ -943,10 +970,26 @@ class FsdSession:
             self._send(pk.aircraft_config(self.callsign, target, payload))
             if target == ACFG_SERVER_TARGET:
                 sent_server = True
+        n_eng = len(full.get("engines") or {})
         if sent_server:
             self._last_acc_server_sent = time.monotonic()
-            self._log("[parts] full ACC -> SERVER（engines="
-                      f"{len(full.get('engines') or {})} 台）")
+            self._log(f"[parts] full ACC -> SERVER（engines="
+                      f"{n_eng if n_eng else '未知(0)'} 台）"
+                      " —— 本机已发；站点是否采纳请用 "
+                      "tools/verify_site_aircraft.py 对照")
+        elif n_eng:
+            self._log(f"[parts] 全量 ACC 仅发广播（engines={n_eng} 台），"
+                      "SERVER 通道已降级 —— 站点可能收不到 engines")
+
+    def send_full_aircraft_config(self) -> None:
+        """对外入口：身份/连接变化后立即补发全量 ACC（含 engines）。
+
+        `model.py` 在 STATE_ONLINE 与身份变化时必须调用它 —— 只补发 PI
+        不会让 engines 上线，而 `_acfg_full` 此时往往还是 None（等部件帧），
+        旧实现会直接 return，站点 engines 会一直 null 到下一次 60s 重播。
+        """
+        self._ensure_engines()
+        self._broadcast_full_aircraft_config()
 
     def _engine_mask_or_none(self) -> Optional[dict]:
         n = self._ensure_engines()

@@ -81,11 +81,14 @@ class AircraftIdentity:
     def pi_sendable(self) -> bool:
         """能不能发 PI。
 
-        `EQUIPMENT` 与 `LIVERY` 都为空时整条不发：残缺 PI 会被服务器当成一次
-        机型更新，把已存好的 aircraft 段整块覆盖成 null（实测 fsd.log
-        18:17:29，`PI:GEN:AIRLINE=SJX` → equipment/livery/engines 全 null）。
+        必须 `EQUIPMENT` **和** `LIVERY` 同时有值：服务器按固定 4 槽取
+        `EQUIPMENT / AIRLINE / LIVERY / ENGINES`，`REG=` 永远排最后。
+        缺 LIVERY 时即使发 `ENGINES=0`，第 4 槽也会被 `REG=` 顶掉 →
+        engines 必 null；缺 EQUIPMENT 则是残缺 PI，会把站点已存好的
+        aircraft 段整块覆盖（实测 fsd.log 18:17:29）。
+        任一缺失就整条不发，宁可保留上一帧的正确记录。
         """
-        return bool(self.equipment or self.livery)
+        return bool(self.equipment and self.livery)
 
     def source_of(self, field_name: str) -> str:
         for name, src in self.sources:
@@ -115,7 +118,7 @@ def resolve_identity(*, icao: str = "", name: str = "", airline: str = "",
                      registration: str = "", measured_engines: int = 0,
                      manual_icao: str = "", callsign: str = "",
                      livery_override: str = "",
-                     registration_in_livery: bool = True) -> AircraftIdentity:
+                     registration_in_livery: bool = False) -> AircraftIdentity:
     """把桥/配置/呼号里的碎料拼成可上报的身份。
 
     参数
@@ -206,11 +209,19 @@ def resolve_identity(*, icao: str = "", name: str = "", airline: str = "",
         eng_src = {"sim": "sim", "db": "db", "name": "db",
                    "heuristic": "heuristic"}.get(src, "missing")
     except Exception:                      # 机型库异常不能拖垮上报
+        # 不能直接退回实测值：桥给 0 时那样会绕过四级兜底，engines 恒 0。
+        # 库坏了也要把名称反查 / 族前缀两级再跑一遍（它们不依赖机型库文件）。
         try:
-            engines = int(measured_engines or 0)
-        except (TypeError, ValueError):
-            engines = 0
-        eng_src = "sim" if engines > 0 else "missing"
+            n2, src2 = aircraft_db.resolve_engines(
+                equipment, name or "", int(measured_engines or 0))
+            engines = int(n2 or 0)
+            eng_src = {"name": "db"}.get(src2, src2)
+        except Exception:
+            try:
+                engines = int(measured_engines or 0)
+            except (TypeError, ValueError):
+                engines = 0
+            eng_src = "sim" if engines > 0 else "missing"
     sources.append(("engines", eng_src))
     if engines <= 0:
         problems.append("engines")
@@ -233,10 +244,12 @@ def resolve_identity(*, icao: str = "", name: str = "", airline: str = "",
 
 
 def engine_mask(n: int) -> dict[str, dict[str, bool]]:
-    """给 ACC 用的"全部熄火"占位掩码（桥没给 engines 时的兜底）。
+    """给 ACC 用的"全部熄火"占位掩码（桥没给引擎状态时）。
 
-    服务器把 `config.engines` 原样抄进站点 `aircraft.engines`；缺这个键就是
-    null。宁可先报"全关"（下一帧真实值会覆盖），也不留 null。
+    站点 `aircraft.engines` 的唯一来源是全量 ACC 的
+    `config.aircraft.engines` —— 1-based **字符串**键、值 `{"on": bool}`。
+    缺这个键站点就是 null。桥只给了台数、没给每台的 on 状态时，
+    宁可先报"全关"（下一帧真实值会覆盖），也不留 null。
     """
     n = max(0, min(int(n or 0), 8))
     return {str(i): {"on": False} for i in range(1, n + 1)}

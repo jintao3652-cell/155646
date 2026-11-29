@@ -60,13 +60,12 @@ class TestAccNorm(unittest.TestCase):
         self.assertNotIn("aircraft", empty)
 
     def test_acfg_swift_shape_synthesizes_engines(self):
-        """桥没给 engines 时按台数补"全关"掩码 —— **只补在全量上**。
+        """桥没给 engines 时按台数补占位掩码 —— 全量与增量都要带。
 
-        站点 `aircraft.engines` 只来自 ACC 全量；缺这个键就是 null。宁可先报
-        全关（下一帧真实值覆盖），也不留空。
-        ⚠️ 增量缺 engines 的含义是"引擎状态没变"，必须保持缺键：swift 按字段
-        合并增量，往增量里注入全关掩码会把对端引擎错画成关车（任何襟翼/灯光
-        变化都会殃及引擎上报）。
+        站点 `aircraft.engines` 唯一来源是 ACC 的
+        `config.aircraft.engines`；任何一条 ACC 缺键都可能把已存值冲成 null。
+        ⚠️ 增量绝不能注入"全关"：调用方 `notify_aircraft_parts` 负责把上次
+        已发的真实引擎状态填进增量，本函数只在调用方也没给时才用占位。
         """
         full = FsdSession._acfg_swift_shape({"lights": {"beacon_on": True},
                                              "is_full_data": True},
@@ -75,12 +74,17 @@ class TestAccNorm(unittest.TestCase):
                          {"1": {"on": False}, "2": {"on": False}})
         self.assertEqual(full["aircraft"]["engines"],
                          {"1": {"on": False}, "2": {"on": False}})
-        # 增量（is_full_data=False 或缺省）不注入：缺键 = 没变
+        # 增量也必须带 engines（含嵌套形状）
         for cfg in ({"lights": {"beacon_on": True}, "is_full_data": False},
                     {"lights": {"beacon_on": True}}):
             out = FsdSession._acfg_swift_shape(cfg, engine_count=2)
-            self.assertNotIn("engines", out)
-            self.assertNotIn("aircraft", out)
+            self.assertEqual(out["engines"],
+                             {"1": {"on": False}, "2": {"on": False}})
+            self.assertEqual(out["aircraft"]["engines"], out["engines"])
+        # 调用方给了真实状态时不覆盖
+        real = {"1": {"on": True}, "2": {"on": False}}
+        out = FsdSession._acfg_swift_shape({"engines": real}, engine_count=2)
+        self.assertEqual(out["aircraft"]["engines"], real)
         # 台数未知（0）时不伪造
         self.assertNotIn("engines",
                          FsdSession._acfg_swift_shape(

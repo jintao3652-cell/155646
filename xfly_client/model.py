@@ -430,6 +430,10 @@ class NetworkModel:
             if fsd is not None:
                 self.refresh_identity()   # 首包就带全 equipment/livery/engines
                 fsd.send_aircraft_info()
+                # PI 只给 equipment/airline/livery；engines 只能靠全量 ACC
+                # 的 config.aircraft.engines。此处必须显式补发，否则要等
+                # 60s 周期重播，站点 engines 在这段时间恒 null。
+                fsd.send_full_aircraft_config()
             self._resync_roster_on_online()
         if self.on_fsd_state_changed is not None:
             self.on_fsd_state_changed(state)
@@ -505,6 +509,10 @@ class NetworkModel:
         fsd = self.fsd
         if fsd is not None:
             fsd.aircraft_icao = self.aircraft_icao
+            # LIVERY 也显式写回：session._effective_livery() 优先用它，
+            # 保证 PI 里的 A<id> 与身份解析结果同步（严格服务器按 A<id>
+            # 反查机型，任何不同步都会让整条 PI 的 aircraft 段被丢弃）。
+            fsd.livery_icao = ident.livery
             # 机模名与桥实测台数必须透传给 session：_ensure_engines() 的
             # 四级兜底要用它们，否则库外 designator 拿不到台数 → engines
             # 恒 null（与 resolve_identity 的水平不一致）。
@@ -1158,9 +1166,13 @@ class NetworkModel:
             # 数量会变，需重发。桥在机型未加载完时给 0 → 由 refresh_identity
             # 用机型库台数兜底，绝不让站点 engines 因为"没数据"变成 null。
             eng = int(fd.engine_count or 0)
-            if eng > 0 and eng != self.engine_count:
+            eng_changed = eng != self.engine_count
+            if eng_changed:
+                # 0 也必须写回：它表示"未知"，不是"保持上次台数"。
+                # 旧实现 `if eng > 0` 会让换机型后的 0 帧沿用上一机型的
+                # engine_count，refresh_identity 的四期兜底拿脏值当实测，
+                # 站点 engines 长期显示上一架飞机的台数。
                 self.engine_count = eng
-                fsd.engines = eng
                 changed = True
             reg_changed = False
             if identify_ok:
@@ -1173,6 +1185,10 @@ class NetworkModel:
             # 也必须触发重发：只看桥的 icao/eng 字段会漏掉这些路径。
             if changed or reg_changed or getattr(self, "_identity_changed", False):
                 fsd.send_aircraft_info()
+                # 身份变化（含四级兜底算出的台数变化）必须同步刷新 ACC；
+                # 只发 PI 不会改变站点的 engines（PI 的 ENGINES= 仅占槽位）。
+                if getattr(self, "_identity_changed", False) or eng_changed:
+                    fsd.send_full_aircraft_config()
             # 机模部件变化 → 增量机模配置 ACC 上报（$CQ:@94836）
             #
             # 油门不在插件的 parts 里（它是 flight_data 顶层字段），这里合并进去：

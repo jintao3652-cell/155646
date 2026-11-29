@@ -118,10 +118,10 @@ class TestPiIntegrity(unittest.TestCase):
             pk.plane_info("SJX110", "SERVER", "", "SJX", "", "B-8493", 2),
             "")
 
-    def test_partial_pi_with_equipment_is_kept(self):
-        """有 EQUIPMENT 就算机型信息存在（农机/Experimental 无 livery）。"""
-        line = pk.plane_info("SJX110", "SERVER", "A320", "SJX", "", "", 0)
-        self.assertIn("EQUIPMENT=A320", line)
+    def test_partial_pi_without_livery_is_suppressed(self):
+        """缺 LIVERY 时 ENGINES 会顶到 LIVERY 槽、REG 顶到第 4 槽 → 整条不发。"""
+        line = pk.plane_info("SJX110", "SERVER", "A320", "SJX", "", "B-8493", 2)
+        self.assertEqual(line, "")
 
 
 if __name__ == "__main__":

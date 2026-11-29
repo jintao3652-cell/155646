@@ -5,6 +5,7 @@
 """
 
 import json
+import time
 import unittest
 
 from xfly_client.fsd import packet as pk
@@ -186,6 +187,40 @@ class TestFullAccWire(unittest.TestCase):
         cfg = json.loads(s._link.sent[0].split("ACC:", 1)[1])["config"]
         self.assertEqual(cfg["engines"], {"1": {"on": False}, "2": {"on": False}})
 
+    def test_full_broadcast_without_parts_frame_still_sends_engines(self):
+        """重连后 `_acfg_full=None`（部件帧还没到）也必须发 SERVER 全量。
+
+        旧实现在这里直接 return：登录后只有 PI 上线、一条 SERVER ACC 都没发，
+        站点 engines 会一直 null 到下一次 60s 重播（或永远）。
+        """
+        s = _session()
+        s.engines = 2
+        s.aircraft_icao = "A320"
+        s.livery_icao = "SWIFT_A672"
+        self.assertIsNone(s._acfg_full)
+        s.send_full_aircraft_config()
+        server = [ln for ln in s._link.sent
+                  if ln.startswith("$CQ") and f":{ACFG_SERVER_TARGET}:ACC:" in ln]
+        self.assertTrue(server, "必须有一条发往 SERVER 的全量 ACC")
+        cfg = json.loads(server[0].split("ACC:", 1)[1])["config"]
+        self.assertTrue(cfg["is_full_data"])
+        self.assertEqual(len(cfg["aircraft"]["engines"]), 2)
+        self.assertEqual(cfg["aircraft"]["engines"], cfg["engines"])
+
+    def test_004_downgrade_self_heals(self):
+        """004 误归因关闭 SERVER 通道后必须在重探时恢复，不能整会话失效。"""
+        s = _session()
+        self._prime(s)
+        s._broadcast_full_aircraft_config()
+        self.assertTrue(s._maybe_disable_unsupported(pk.ERR_SYNTAX))
+        self.assertFalse(s._acfg_server_ok)
+        s._acfg_server_retry_at = time.monotonic() - 1.0
+        s._link.sent.clear()
+        s._resend_aircraft_info()
+        self.assertTrue(s._acfg_server_ok, "到点必须重新探测 SERVER 通道")
+        self.assertTrue(any(f":{ACFG_SERVER_TARGET}:ACC:" in ln
+                            for ln in s._link.sent))
+
     def test_syntax_error_disables_server_target_only(self):
         s = _session()
         self._prime(s)
@@ -233,14 +268,15 @@ class TestIncrementalAccWire(unittest.TestCase):
         # 全量里的 engines 是真实状态，不是全关掩码
         self.assertIs(full[0]["engines"]["1"]["on"], True)
 
-    def test_flaps_increment_has_no_engines(self):
+    def test_flaps_increment_keeps_last_engine_state(self):
         s = _session()
         s.engines = 2
         self._notify(s, {"lights": {"beacon_on": True},
                          "engines": {"1": {"on": True}, "2": {"on": True}},
                          "flaps_pct": 0})
         s._link.sent.clear()
-        # 襟翼变化（引擎状态不变）→ 增量只许带 flaps_pct，不许带 engines
+        # 襟翼变化（引擎状态不变）→ 增量必须沿用上次真实引擎状态：
+        # 站点只认 ACC 的 engines，缺键会冲掉已存值；注入全关又会误画对端 AI。
         self._notify(s, {"lights": {"beacon_on": True},
                          "engines": {"1": {"on": True}, "2": {"on": True}},
                          "flaps_pct": 35})
@@ -248,8 +284,9 @@ class TestIncrementalAccWire(unittest.TestCase):
                 for ln in s._link.sent if ":ACC:" in ln]
         self.assertEqual(len(cfgs), 1)
         self.assertEqual(cfgs[0].get("flaps_pct"), 35)
-        self.assertNotIn("engines", cfgs[0])
-        self.assertNotIn("aircraft", cfgs[0])
+        self.assertIs(cfgs[0]["engines"]["1"]["on"], True)
+        self.assertIs(cfgs[0]["engines"]["2"]["on"], True)
+        self.assertEqual(cfgs[0]["aircraft"]["engines"], cfgs[0]["engines"])
 
     def test_engine_change_increment_carries_true_state(self):
         s = _session()

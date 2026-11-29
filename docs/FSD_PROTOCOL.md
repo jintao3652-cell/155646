@@ -411,15 +411,14 @@ FSInn 格式字段序号（swift 解析只取 4、5、10、11）：
 > `XConnect-PROTOCOL.md`）。swift / FSInn 原生不发尾号，对端为它们时自动从
 > 第 2 级开始匹配。
 >
-> **`ENGINES=<数量>` 是 XFlySim 服务器识别的扩展键**（官方文档只列了
-> `EQUIPMENT`/`AIRLINE`/`LIVERY` 三个，但站点 `/pilots` JSON 的
-> `aircraft.engines` 字段对应它）。取值来自 X-Plane
-> `sim/aircraft/engine/acf_num_engines`（A333=2、B744=4、C172=1）；
-> 数量为 0/未知时**仍发 `ENGINES=0`**（2026-11-29 修）：省略会让 `REG=`
-> 顶到第 4 槽，服务器转数字失败 → engines 恒 null，与"没上报"同症状。
-> `0` 在本协议里就是"未知"的约定值，后续 PI 更新可写回真值。台数由
+> **`ENGINES=<数量>` 只是第 4 槽占位，不是 `aircraft.engines` 的来源。
+> 服务器与 swift 都忽略这个键的取值；engines 只能来自全量 ACC 的
+> `config.aircraft.engines`（1-based 字符串键 `{"1":{"on":true},…}`）。
+> 但槽位必须保住：数量为 0/未知时**仍发 `ENGINES=0`**，否则 `REG=` 顶到
+> 第 4 槽，整条 PI 的字段解析错位。`0` 是"未知"的约定值，真值由
 > `aircraft_db.resolve_engines()` 四级兜底（实测 → 机型库 → 机模名 →
-> 机型族）尽量消灭 0。swift 解析时忽略该键，无害。
+> 机型族）尽量消灭。EQUIPMENT 或 LIVERY 缺失时整条 PI 不发，避免残缺
+> 报文覆盖站点已存记录。详见 `docs/上报四字段-根因与修复.md` §12。
 >
 > ⚠️ 历史坑：插件曾把尾号 dataref 写成 `acf_tailnumber`，而 X-Plane 实际叫
 > **`acf_tailnum`**。写错名字时 `XPLMFindDataRef` 返回 NULL，尾号永远读到空串，

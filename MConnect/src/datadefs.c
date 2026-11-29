@@ -88,10 +88,40 @@ void datadefs_remember_engines(const char* icao, int n) {
     g_eng_memo_used++;
 }
 
+/* 只有**连续若干帧**读到同一个非零台数才写记忆表。
+ *
+ * 只升不降还不够：若第一帧恰好是 WASM 未就绪的脏值（4 发机报 1），
+ * 表里就永久留下 1，之后所有真实 0 帧都被兜成 1，站点 engines 长期少报。
+ * 连续帧确认把"偶发一帧"挡在门外；再要求该值不低于本会话见过的最大值
+ * （燃烧标志已证明有 4 号机时，脏的 1 永远通不过）。
+ * 0 = 未知，不参与确认，也不推翻已记住的值。 */
+#define ENG_STABLE_FRAMES 3
+static int g_eng_stable_n = 0;
+static int g_eng_stable_frames = 0;
+
+static void engine_memo_reset_stability(void) {
+    g_eng_stable_n = 0;
+    g_eng_stable_frames = 0;
+}
+
+static void engine_memo_observe(int raw, int chosen) {
+    if (raw <= 0 || raw > 4) return;
+    if (raw != g_eng_stable_n) {
+        g_eng_stable_n = raw;
+        g_eng_stable_frames = 1;
+    } else if (g_eng_stable_frames < ENG_STABLE_FRAMES) {
+        g_eng_stable_frames++;
+    }
+    if (g_eng_stable_frames >= ENG_STABLE_FRAMES && chosen == raw &&
+        raw >= g_max_engines_seen)
+        datadefs_remember_engines(g_flight.icao_type, raw);
+}
+
 /* 仅供测试：清空记忆表（生产路径不需要 —— 进程退出即丢弃）。 */
 void datadefs_clear_engine_memo(void) {
     memset(g_eng_memo, 0, sizeof(g_eng_memo));
     g_eng_memo_used = 0;
+    engine_memo_reset_stability();
 }
 
 /* ---------------- 冻结检测（对齐 xPilot simPaused / vPilot frozen） ----------------
@@ -1238,6 +1268,7 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
         g_icao[0] = '\0';
         g_flight.icao_type[0] = '\0';
         g_max_engines_seen = 0;   /* 换机模：台数记忆不能跨机型复用 */
+        engine_memo_reset_stability();
         xc_logf("datadefs: aircraft changed -> \"%s\", re-detect ICAO",
                 g_flight.title);
     }
@@ -1572,10 +1603,9 @@ void datadefs_build_flight_json(char* out, int size) {
         if (en < 0) en = 0;
         if (en > 4) en = 4;
     }
-    /* 只记忆"最终采信"的台数：直接记 g_flight.num_engines 会把偶发的
-     * 错误非零值（4 发机 WASM 未就绪时报 1）写进机型表，之后真值 0
-     * 的帧反而被这个 1 兜底，站点 engines 长期少报。 */
-    if (en > 0) datadefs_remember_engines(g_flight.icao_type, en);
+    /* 只记忆"连续稳定且不低于会话最大值"的实测台数（见
+     * engine_memo_observe）：兜底链算出的值、偶发一帧的脏值都不写表。 */
+    engine_memo_observe(g_flight.num_engines, en);
     char eng[512];
     int el = 0;
     int ei;
@@ -1883,6 +1913,7 @@ void datadefs_session_reset(void) {
     g_icao[0] = '\0';
     g_last_title[0] = '\0';
     g_max_engines_seen = 0;
+    engine_memo_reset_stability();
     g_has_good_pos = 0;          /* 新会话不继承上一会话的坐标 */
     g_combustion_trusted = 0;    /* 本机模是否实现 combustion 需重新证实 */
     g_ini_lt_valid = 0;          /* A350 LVar 包需在新会话重新到达 */

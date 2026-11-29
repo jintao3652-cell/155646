@@ -268,8 +268,11 @@ XFlySim 服务器**从 `LIVERY` 反查机型**，而不是直接用 `EQUIPMENT=`
 `aircraft_db.swift_livery()` 生成的 `SWIFT_A<id>`；
 尾号单独走 `REG=`（服务器认这个键，JSON 里 registration 有值）。
 
-`ENGINES=<数量>` 是服务器识别的扩展键（对应 `aircraft.engines`）。
-不传则整键省略，服务器侧为 null。
+`ENGINES=<数量>` **不是** `aircraft.engines` 的来源（服务器与 swift 都
+忽略这个键的取值，engines 只能来自全量 ACC 的
+`config.aircraft.engines`）。它在这里的作用只有一个：**占住第 4 槽**。
+服务器按固定位置解析 `EQUIPMENT / AIRLINE / LIVERY / ENGINES`，缺一项
+后面的 `REG=` 就会顶进 engines 槽，整条 PI 的字段全错位。
 
 **字段顺序很重要**：`ENGINES=` 必须紧跟 `LIVERY=`，排在 `REG=` 之前。
 服务器 JSON 里 `engines` 的位置恰好夹在 `livery`（PI 组）与
@@ -278,26 +281,20 @@ XFlySim 服务器**从 `LIVERY` 反查机型**，而不是直接用 `EQUIPMENT=`
 `engines` 恒为 null（实测踩过）。所以顺序固定为：
     EQUIPMENT, AIRLINE, LIVERY, ENGINES, REG
 
-⚠️ **LIVERY 缺失时必须连带省略 ENGINES**（2026-11-27 实锤的第二种
-engines=null 路径）：机型 ICAO 无法反查 swift id（如 MSFS 老插件上报
-`ATCCOM` 占位符）时 LIVERY 为空——若仍发 ENGINES，报文变成
-`EQUIPMENT=ATCCOM:AIRLINE=SJX:ENGINES=2:REG=B-6419`，ENGINES 顶到
-LIVERY 的槽位，服务器按位置取第 4 项拿到 `REG=B-6419` → engines 恒
-null（fsd.log 23:13 会话实证：PI 里明明有 ENGINES=2，站点 JSON 里
-engines 却是 null）。所以本函数强制：`engines` 只在 `livery` 非空时
-才发 —— ENGINES 永远不会占错槽位。根治靠上游把 ICAO 识别对
-（model.py/webapp.py 统一走 aircraft_db.normalize_icao：空值、ATC*
-占位符、以及 `A350-900` 这类查不到 swift id 的非标准码，都按机模
-名称重推成库内标准码）。
+⚠️ **LIVERY 或 EQUIPMENT 缺失时整条不发**（2026-11-27 两种 engines=null
+路径的根治）：按位置解析的服务器要求第 4 槽一定是数字；缺 LIVERY 时
+`EQUIPMENT=ATCCOM:AIRLINE=SJX:ENGINES=2:REG=B-6419` 的 ENGINES 顶到
+LIVERY 槽、REG 顶到第 4 槽 → engines 恒 null。缺 EQUIPMENT 的残缺 PI
+（`PI:GEN:AIRLINE=SJX`）更会把站点已存好的 aircraft 段整块覆盖成 null。
+因此本函数强制：**只有在 EQUIPMENT 与 LIVERY 都有值时才发 PI**，
+保证每条 PI 的第 4 槽都是数字型 `ENGINES=<n>`、REG 永远最后。
+根治靠上游把 ICAO 识别对（model.py 统一走 aircraft_db.normalize_icao）。
 """
     eq0 = (equipment or "").strip()
     lv0 = (livery or "").strip()
-    # **机型完全未知时整条不发送**（2026-11-27 断线幽灵帧覆盖站点数据的根因）：
-    # EQUIPMENT 与 LIVERY 都为空时，只剩 AIRLINE/REG，服务器按位置解析会把
-    # 这条残缺 PI 当成一次机型更新，覆盖掉之前正确的 equipment/livery/engines
-    # （实测 fsd.log 18:17:29：`PI:GEN:AIRLINE=SJX` 让站点四个字段全变 null）。
-    # 返回空串 → FsdSession._send 会跳过，不产生任何报文。
-    if not eq0 and not lv0:
+    # 返回空串 → FsdSession._send 会跳过，不产生任何报文；
+    # 保留站点上一条正确记录，比发一条残缺 PI 覆盖它安全得多。
+    if not eq0 or not lv0:
         return ""
     tail = registration or ""
     parts = ["#SB" + callsign + ":" + to + ":PI:GEN"]
@@ -317,20 +314,12 @@ engines 却是 null）。所以本函数强制：`engines` 只在 `livery` 非�
     if lv:
         parts.append(f"LIVERY={lv}")
     # ENGINES 必须在 REG 之前（见上，服务器按位置取第 4 项）。
-    # 且必须在 LIVERY 存在时才发：没有 LIVERY 时 ENGINES 会顶到 LIVERY
-    # 的槽位，服务器位置解析拿到的就不是数字 → engines 恒 null
-    # （另一种实测过的 engines=null 路径）。
-    #
-    # ⚠️ **台数未知时也要发 `ENGINES=0`，不能整键省略**（2026-11-29 修）：
-    # 省略看起来"更诚实"，但服务器按位置取第 4 项 → 拿到的是被顶到前面的
-    # `REG=<尾号>` → 转数字失败 → engines 恒 null，与"没上报"完全同症状。
-    # 0 在本协议里就是"未知"的约定值（ACC 的 `engine_count=0` 同义），
-    # 保住槽位比留空更安全：后续任何一次 PI 更新都能把真值写回去。
-    # 真正消灭 0 的是上游 `resolve_engines()` 的四级兜底；这里只负责
-    # **不让一个未知值破坏整条报文的字段对齐**。
-    if lv:
-        n = int(engines) if engines and engines > 0 else 0
-        parts.append(f"ENGINES={n}")
+    # ⚠️ **台数未知时也要发 `ENGINES=0`，不能整键省略**：省略会让 REG
+    # 顶进第 4 槽，站点 engines 恒 null。0 在本协议里就是"未知"的约定值，
+    # 保住槽位比留空安全。真正消灭 0 的是上游 resolve_engines() 的四级兜底，
+    # 这里只负责**不让未知值破坏整条报文的字段对齐**。
+    n = int(engines) if engines and engines > 0 else 0
+    parts.append(f"ENGINES={n}")
     if tail:
         parts.append(f"REG={tail}")
     return ":".join(parts)

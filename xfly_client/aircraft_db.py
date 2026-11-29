@@ -989,8 +989,20 @@ equipment 也是非标准码）。空值路径（F-14 空 ICAO）早已修掉，
         icao = ""
     if icao and swift_livery(icao):
         return icao                      # 规则 2：库里有 id，直接用
-    # 名称缺失时把 ICAO 码本身当名称输入（"A350-900" 自身就能推出 A359）
+    # 名称缺失时把 ICAO 码本身当名称输入（"A350-900" 自身就能推出 A359）。
+    # ⚠️ 但库外 ICAO 码**不能**当名称做模糊匹配：`A33X`（A330-300 的
+    # 非标准码）会被 guess_designator 错配到库内单发的 `A33`，equipment
+    # 变成 A33 后 resolve_engines 走 `db` 级给出 1 台 —— 与族前缀表
+    # （A33X → 2 发）矛盾，站点 engines 从 2 变 1。
+    # 判据：名称缺失 + 族前缀表有确定值 + 猜测结果的库内台数与它冲突 →
+    # 放弃猜测，保留原码交给 resolve_engines 的 heuristic 级。
     guessed = guess_designator(name or icao, engines)
+    if guessed and not name:
+        hint = _engines_hint(icao)
+        row = _des_index().get(guessed)
+        known = int((row[3] if row else 0) or 0)
+        if hint > 0 and known > 0 and hint != known:
+            guessed = ""
     return guessed or icao               # 规则 3/4
 
 
