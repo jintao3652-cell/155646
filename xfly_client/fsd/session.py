@@ -58,10 +58,25 @@ ACFG_INFO_RETRY_DELAYS = (2.0, 6.0, 12.0)
 # 是否在 LIVERY 中附带当前实际尾号，例如 `SWIFT_A685-D-AIKI`。
 # swift 的完整格式是 `SWIFT_L<涂装库id>A<机型库id>M<模型库id>`；本项目没有
 # swift 的涂装/模型数据库，算不出真实的 L/M，只能给出 `A<id>`。
-# `A<id>` 段必须保留（服务器据此反查机型），尾号附在其后便于站点/他人识别
-# 实际飞机。若某台服务器对 LIVERY 校验很严导致 aircraft 段丢失，把这里改成
-# False 即回到纯 `SWIFT_A<id>`。
-LIVERY_INCLUDE_REGISTRATION = True
+#
+# ⚠️ 2026-11-29 起默认 **关闭**：XFlySim 服务器对 LIVERY 的 `A<id>` 反查
+# 使用严格形状（纯 `SWIFT_A<id>`）。带 `-B-8493` 尾号后缀时整条 aircraft
+# 段会被静默丢弃 —— equipment/airline/livery/engines 四个字段一起变 null，
+# 且服务器不回 $ER。尾号走 `REG=` 键，站点 registration 字段照样有值。
+# 只有确认某台服务器容忍后缀时才切回 True（旧日志里的 `SWIFT_A672-B-8493`
+# 就是这条路径踩坑留下的）。
+LIVERY_INCLUDE_REGISTRATION = False
+
+# 真正的服务器采集器呼号特征。只有这类请求者的 PIR 应答会被服务器采纳为
+# aircraft 字段；普通玩家请求 PIR 时不能覆盖 `_last_pi_requester`，否则
+# 换机型后 PI 会发给普通玩家，站点机型停在登录时的旧值/null。
+PI_COLLECTOR_HINTS = ("collector", "atis", "atis_collector")
+
+
+def is_pi_collector(callsign: str) -> bool:
+    """判断 PIR 请求者是否为服务器采集器（大小写不敏感）。"""
+    cs = (callsign or "").strip().lower()
+    return bool(cs) and any(h in cs for h in PI_COLLECTOR_HINTS)
 
 
 class FsdSession:
@@ -79,10 +94,12 @@ class FsdSession:
         self._auth.init(auth_client_id, auth_key)
 
         self.aircraft_icao = "A320"
+        self.aircraft_name = ""     # 桥上报的机模名（引擎数库外反查的第二把钥匙）
         self.airline_icao = ""
         self.livery_icao = ""
         self.registration = ""      # 本机尾号（PI 的 LIVERY/REG= 扩展字段）
-        self.engines = 0            # 发动机数量（PI 的 ENGINES= 扩展键；0 = 不发送）
+        self.engines = 0            # 发动机数量（PI 的 ENGINES= 扩展键；0 = 未知）
+        self.measured_engines = 0   # 桥实测台数（_ensure_engines 的权威输入）
 
         self.state = STATE_DISCONNECTED
 
@@ -155,6 +172,7 @@ class FsdSession:
         # `_maybe_disable_unsupported`）
         self._acfg_server_ok = True
         self._last_acc_server_sent = 0.0
+        self._last_pi_sent = 0.0     # 最近一次 PI 上线时刻（004 归因用）
         self._last_pi_audit = ""     # [report] 自检行去重
 
         # 机型信息/机模配置的重发调度（见 ACFG_INFO_RETRY_DELAYS）
@@ -185,6 +203,7 @@ class FsdSession:
         self._last_pi_requester = ""
         self._acfg_server_ok = True
         self._last_acc_server_sent = 0.0
+        self._last_pi_sent = 0.0
         self._last_pi_audit = ""
         # 新连接重新探测（服务器可能不同）
         self._visual_pos_disabled = False
@@ -224,6 +243,11 @@ class FsdSession:
             self._last_visual_sent = time.monotonic()
         elif line.startswith("#SB") and ":VI:" in line:
             self._last_interim_sent = time.monotonic()
+        elif line.startswith("#SB") and ":PI:" in line:
+            # 004 归因必须区分 PI 与 ACC：服务器拒绝 ENGINES=/LIVERY= 时
+            # 也会回 004，旧实现把它误判成"ACC 直发 SERVER 不支持"，
+            # 永久关掉 ACC 的 SERVER 通道 → engines 从此恒 null。
+            self._last_pi_sent = time.monotonic()
         with self._send_lock:
             try:
                 self._link.send(line)
@@ -270,9 +294,18 @@ class FsdSession:
             return self.engines
         try:
             from .. import aircraft_db
-            n, _src = aircraft_db.resolve_engines(self.aircraft_icao or "")
+            # 旧实现只传 icao：库外 designator（如 A350-900）拿不到台数，
+            # 即使机模名能反查、桥实测有值也照样返回 0 → PI 的 ENGINES=0、
+            # ACC 掩码缺席 → 站点 engines 恒 null。与 report_identity 的
+            # 四级兜底对齐，把 name / measured 一起传下去。
+            n, _src = aircraft_db.resolve_engines(
+                self.aircraft_icao or "", getattr(self, "aircraft_name", "") or "",
+                int(getattr(self, "measured_engines", 0) or 0))
         except Exception:                  # 机型库异常不能拖垮上报
-            n = 0
+            try:
+                n = int(getattr(self, "measured_engines", 0) or 0)
+            except (TypeError, ValueError):
+                n = 0
         if n > 0:
             self.engines = int(n)
         return self.engines
@@ -304,6 +337,10 @@ class FsdSession:
         pairs = [kv for kv in body.split(":") if "=" in kv]
         missing = [k for k in ("EQUIPMENT", "AIRLINE", "LIVERY", "ENGINES")
                    if not any(p.startswith(k + "=") for p in pairs)]
+        # `ENGINES=0` 虽然保住了槽位，但站点仍按 null/0 显示 —— 自检必须
+        # 如实报出来，否则日志看着"四字段齐全"，问题被掩盖。
+        if any(p == "ENGINES=0" for p in pairs) and "ENGINES" not in missing:
+            missing.append("ENGINES")
         # 带呼号：`tools/verify_site_aircraft.py` 靠它把本地发放与站点记录对齐
         text = f"[report] {self.callsign} PI " + " ".join(pairs)
         if missing:
@@ -622,7 +659,9 @@ class FsdSession:
         的说明）；被服务器拒绝（004）后自动剔除，只留广播。
         """
         if self._acfg_server_ok:
-            return (ACFG_BROADCAST_TO, ACFG_SERVER_TARGET)
+            # SERVER 放前面：令牌桶被增量 ACC 吃紧时，先保证站点 engines
+            # 的唯一来源发出去；广播地址那条错过还能靠下一条增量补。
+            return (ACFG_SERVER_TARGET, ACFG_BROADCAST_TO)
         return (ACFG_BROADCAST_TO,)
 
     # ---------- 接收 ----------
@@ -685,10 +724,18 @@ class FsdSession:
 
         elif p.kind == "#SB":
             if p.type in ("PIR", "FSIPIR"):
-                if p.from_:
+                # 只记录采集器：普通玩家请求 PIR 时若覆盖它，换机型后
+                # send_aircraft_info() 会把新 PI 发给该玩家，站点机型
+                # 就停在登录时的旧值/null。
+                if p.from_ and is_pi_collector(p.from_):
                     self._last_pi_requester = p.from_
                 if self.on_plane_info_requested:
                     self.on_plane_info_requested(p.from_, p.type)
+                if p.type == "FSIPIR" and p.from_:
+                    # FSIPI 线序里没有 EQUIPMENT/LIVERY/ENGINES 键，
+                    # 服务器采集器无法据此更新 aircraft 段 —— 补一条
+                    # PI:GEN 到同一目标，四字段才不会停在 null。
+                    self._send(self._pi_line(p.from_))
             elif p.type in ("PI", "FSIPI"):
                 if self.on_plane_info_received:
                     self.on_plane_info_received(p.from_, p.type, p.flds, p.raw)
@@ -751,7 +798,12 @@ class FsdSession:
         if (getattr(self, "_acfg_server_ok", True)
                 and now - getattr(self, "_last_acc_server_sent", 0.0) < 2.0
                 and now - self._last_visual_sent > 1.5
-                and now - self._last_interim_sent > 1.5):
+                and now - self._last_interim_sent > 1.5
+                # PI 与 ACC 常在同一轮补发里前后发出。服务器拒绝
+                # ENGINES= / LIVERY= 扩展键时回的 004 必须归因到 PI，
+                # 不能再把 ACC 的 SERVER 通道永久关掉（这是 engines
+                # 从"偶尔 null"变成"恒 null"的关键一步）。
+                and now - getattr(self, "_last_pi_sent", 0.0) > 1.5):
             self._acfg_server_ok = False
             self._log("[fsd] 服务器不接受直发 SERVER 的 ACC，已退回仅广播"
                       "（站点 engines 可能需要服务器侧支持）")
@@ -853,8 +905,9 @@ class FsdSession:
         """全量机模配置重播：广播地址 **+ 服务器本体**。
 
         服务器本体那条是站点 `aircraft.engines` 的唯一可能来源（PI 里没有
-        engines；见 `ACFG_SERVER_TARGET`）。每个目标各吃一个令牌，令牌不足
-        时按顺序优先广播地址。
+        engines；见 `ACFG_SERVER_TARGET`）。SERVER 目标排在前面且**令牌不足
+        也强制发**：旧实现让 `@94836` 先吃令牌，首帧部件到达时令牌刚好被
+        增量 ACC 用尽 → `break` 掉 SERVER → engines 长时间 null。
         """
         if not self._acfg_full or not self._link.connected:
             return
@@ -874,8 +927,12 @@ class FsdSession:
             return
         sent_server = False
         for target in self._acfg_targets():
-            if not self._acfg_take_token():
-                break
+            if target == ACFG_SERVER_TARGET:
+                # 有令牌就消耗，没有也发：每轮全量最多一条 SERVER，流量可忽略，
+                # 但它是四字段里 engines 的唯一通道，不能让令牌桶掐断。
+                self._acfg_take_token()
+            elif not self._acfg_take_token():
+                continue
             self._send(pk.aircraft_config(self.callsign, target, payload))
             if target == ACFG_SERVER_TARGET:
                 sent_server = True

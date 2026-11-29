@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include <windows.h>
 
 ScApi g_sc;
@@ -302,6 +303,35 @@ int main(void) {
     datadefs_build_flight_json(js, sizeof(js));
     check(strstr(js, "\"engine_count\":4") != NULL,
           "实测值优先于记忆", NULL);
+
+    /* [4g] 采集侧脏数据消毒：NaN 一旦进 JSON，客户端 json.loads 抛异常，
+     * 整条 flight_data 被丢弃（位置/PI/ACC 全部停更）。 */
+    printf("\n[4g] NaN 消毒与台数记忆防污染\n");
+    datadefs_clear_engine_memo();
+    memset(&g_flight, 0, sizeof(g_flight));
+    snprintf(g_flight.icao_type, sizeof(g_flight.icao_type), "ZZZZ");
+    g_flight.num_engines = 2;
+    g_flight.throttle_ratio = NAN;
+    g_flight.spoilers_ratio = NAN;
+    g_flight.gear_ratio = 0.4;
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "nan") == NULL && strstr(js, "inf") == NULL,
+          "NaN 油门/扰流板不得污染 JSON", NULL);
+    check(strstr(js, "\"throttle_ratio\":0.00") != NULL,
+          "NaN 油门消毒为 0", NULL);
+    check(strstr(js, "\"gear_deploy\":0.40") != NULL,
+          "gear_deploy 是 0..1 连续值（与 XConnect 同义）", NULL);
+
+    /* 偶发的错误低值不得覆盖已记忆的台数（4 发机 WASM 未就绪报 1） */
+    datadefs_clear_engine_memo();
+    datadefs_remember_engines("B744", 4);
+    datadefs_remember_engines("B744", 1);
+    memset(&g_flight, 0, sizeof(g_flight));
+    snprintf(g_flight.icao_type, sizeof(g_flight.icao_type), "B744");
+    g_flight.num_engines = 0;
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"engine_count\":4") != NULL,
+          "错误低值不得覆盖已记忆台数", NULL);
 
     printf("\n[5] JSON 结构\n");
     memset(&g_flight, 0, sizeof(g_flight));

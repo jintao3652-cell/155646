@@ -40,9 +40,13 @@ class TestPlaneInfoWire(unittest.TestCase):
         s.registration = "B-8493"
         s.engines = 2
         line = s._pi_line("SERVER")
-        for key in ("EQUIPMENT=A320", "AIRLINE=SJX", "LIVERY=SWIFT_A672-B-8493",
+        # LIVERY 必须是纯 `SWIFT_A<id>`：服务器按严格形状反查机型，
+        # 带尾号后缀会让整条 aircraft 段被静默丢弃（四字段全 null）。
+        # 尾号只走 REG=，站点 registration 字段照常有值。
+        for key in ("EQUIPMENT=A320", "AIRLINE=SJX", "LIVERY=SWIFT_A672",
                     "ENGINES=2", "REG=B-8493"):
             self.assertIn(key, line)
+        self.assertNotIn("LIVERY=SWIFT_A672-B-8493", line)
 
     def test_pi_engines_fall_back_to_aircraft_db(self):
         """桥给 0 台时靠机型库兜底，PI 里不许缺 ENGINES。"""
@@ -76,6 +80,83 @@ class TestPlaneInfoWire(unittest.TestCase):
         self.assertFalse(s._has_fix)
 
 
+class TestIdentityFallbackWire(unittest.TestCase):
+    """四字段兜底链路上线前的最后几道门（历史上每一条都导致过 null）。"""
+
+    def test_livery_never_carries_registration(self):
+        """默认不带尾号后缀：严格服务器对 LIVERY 的 A<id> 反查不容忍。"""
+        s = _session()
+        s.aircraft_icao = "A320"
+        s.registration = "B-8493"
+        self.assertEqual(s._effective_livery(), "SWIFT_A672")
+
+    def test_engines_fallback_uses_name_and_measured(self):
+        """库外 designator 也要靠机模名/桥实测拿到台数，不能只查 icao。"""
+        s = _session()
+        s.aircraft_icao = "A350-900"       # swift 库外码
+        s.livery_icao = "SWIFT_A1234"      # 上游 normalize_icao 已反查到 livery
+        s.aircraft_name = "Airbus A350-900"
+        s.measured_engines = 2
+        s.engines = 0
+        self.assertEqual(s._ensure_engines(), 2)
+        self.assertIn("ENGINES=2", s._pi_line("SERVER"))
+
+    def test_audit_flags_zero_engines(self):
+        """ENGINES=0 虽然保住槽位，但站点仍是 null，自检必须如实报。"""
+        s = _session()
+        logs: list[str] = []
+        s.on_log = logs.append
+        s.aircraft_icao = "ZZZZ"           # 真·未知机型
+        s.airline_icao = "SJX"
+        s.engines = 0
+        s._pi_line("SERVER")
+        audit = [x for x in logs if x.startswith("[report]")]
+        self.assertTrue(audit)
+        self.assertIn("ENGINES", audit[-1].split("missing=")[-1])
+
+    def test_004_from_pi_does_not_disable_acc_server(self):
+        """PI 引起的 004（如拒绝 ENGINES=）不能关掉 ACC 的 SERVER 通道。"""
+        import time
+        s = _session()
+        self.assertTrue(s._acfg_server_ok)
+        s._last_acc_server_sent = time.monotonic() - 0.5
+        s._last_pi_sent = time.monotonic()       # 004 紧跟 PI
+        self.assertFalse(s._maybe_disable_unsupported(pk.ERR_SYNTAX))
+        self.assertTrue(s._acfg_server_ok, "PI 的 004 不得误伤 ACC 通道")
+
+    def test_full_acc_reaches_server_when_tokens_exhausted(self):
+        """令牌桶空时 SERVER 那条也必须发出去（engines 唯一来源）。"""
+        s = _session()
+        s.engines = 2
+        s._acfg_full = {"engines": {"1": {"on": True}}}
+        s._acfg_tokens = 0
+        s._broadcast_full_aircraft_config()
+        targets = [ln.split(":")[1] for ln in s._link.sent]
+        self.assertIn(ACFG_SERVER_TARGET, targets)
+
+    def test_fsipir_gets_pi_gen_reply(self):
+        """FSIPI 不含四字段，采集器用 FSIPIR 请求时必须补一条 PI:GEN。"""
+        s = _session()
+        s.aircraft_icao = "A320"
+        s.airline_icao = "SJX"
+        s.engines = 2
+        s._on_line("#SBatis_collector:SJX110:FSIPIR:0")
+        self.assertTrue(any(":PI:GEN:" in ln and "EQUIPMENT=A320" in ln
+                            for ln in s._link.sent))
+
+    def test_only_collector_pir_is_remembered(self):
+        """普通玩家的 PIR 不能顶掉采集器，否则换机型后 PI 发错目标。"""
+        from xfly_client.fsd.session import is_pi_collector
+        self.assertTrue(is_pi_collector("atis_collector"))
+        self.assertTrue(is_pi_collector("ATIS"))
+        self.assertFalse(is_pi_collector("SJX110"))
+        s = _session()
+        s._on_line("#SBatis_collector:SJX110:PIR")
+        self.assertEqual(s._last_pi_requester, "atis_collector")
+        s._on_line("#SBSJX110:SJX110:PIR")
+        self.assertEqual(s._last_pi_requester, "atis_collector")
+
+
 class TestFullAccWire(unittest.TestCase):
     def _prime(self, s: FsdSession) -> None:
         s.engines = 2
@@ -88,9 +169,10 @@ class TestFullAccWire(unittest.TestCase):
         self._prime(s)
         s._broadcast_full_aircraft_config()
         targets = [line.split(":")[1] for line in s._link.sent]
-        self.assertEqual(targets, [ACFG_BROADCAST_TO, ACFG_SERVER_TARGET])
+        # SERVER 必须在前：令牌桶被增量吃紧时优先保住 engines 的唯一通道
+        self.assertEqual(targets, [ACFG_SERVER_TARGET, ACFG_BROADCAST_TO])
 
-        cfg = json.loads(s._link.sent[1].split("ACC:", 1)[1])["config"]
+        cfg = json.loads(s._link.sent[0].split("ACC:", 1)[1])["config"]
         self.assertIs(cfg["is_full_data"], True)
         self.assertEqual(cfg["engines"]["1"]["on"], True)
         # swift 形状副本同时保留（服务器实测读这个位置）

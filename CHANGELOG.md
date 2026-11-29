@@ -69,6 +69,63 @@
 
 ### Fixed
 
+- **站点 aircraft 四字段仍为 null + MC 采集侧脏数据（2026-11-29 第二轮）**：
+  对照 pyfsd 协议实现与 MC 采集链，定位到十条残余路径：
+  1. **LIVERY 带尾号后缀**（`SWIFT_A672-B-8493`）让服务器 `A<id>` 反查失败 →
+     整条 aircraft 段静默丢弃、四字段全 null；`LIVERY_INCLUDE_REGISTRATION`
+     改为默认 `False`，尾号只走 `REG=`。
+  2. **004 误归因**：服务器拒绝 PI 扩展键的 004 被判成"ACC 不支持 SERVER" →
+     永久关掉 engines 唯一通道。现在 `_send()` 分别记 PI/VI/^/ACC 时间，
+     004 就近归因，PI 在 1.5s 内发过时不关 ACC。
+  3. **令牌桶掐断 SERVER 全量 ACC**：`@94836` 先占令牌 → `break` 掉 SERVER。
+     `_acfg_targets()` 改为 SERVER 优先且其令牌不足也强制发。
+  4. **身份兜底变化不触发 PI 重发**：`refresh_identity()` 暴露
+     `_identity_changed` 合并进重发判据；同时把 `aircraft_name` /
+     `measured_engines` 透传给 session，`_ensure_engines()` 与
+     `resolve_identity()` 四级兜底对齐。
+  5. **采集器 PIR 被普通玩家顶掉 / FSIPIR 应答无四字段**：只记录
+     `is_pi_collector()` 命中的请求者，FSIPIR 补一条 `PI:GEN`。
+  6. `_audit_pi()` 把 `ENGINES=0` 计入 `missing`，自检不再掩盖 null。
+  7. **MC NaN 污染整包**：`throttle_ratio`/`spoilers_ratio` 未消毒 →
+     `%.2f` 输出 `nan` → 非法 JSON → 客户端整条 flight_data 丢弃；
+     已加 `sane()` 并在输出前兜底。
+  8. **本机 NaN 坐标消毒成 (0,0)**：带有效尾号的幽灵帧绕过 Python 僵尸护栏；
+     改为 last-good 坐标，无效帧沿用上一帧。
+  9. **A350 灯光 LVar 无到达标志**：2020 上注册失败时每帧把标准灯清零；
+     加 `g_ini_lt_valid`，无数据不覆盖。台数记忆改在三级兜底后写入且只升不降；
+     燃烧位以 `g_combustion_trusted` 对齐 XP 的权威来源优先语义；
+     `gear_deploy` 从二值改回 0..1 连续值（与 XConnect 同义）。
+  10. **富探针长度门错误**：`sizeof(AiPoseRaw)=104B` 挡掉了 84B 的
+      `AiProbeRaw` 回包 → 正常路径下冻结检测完全失效；门控改为只需
+      `2*sizeof(double)`。`datadefs_write_ai_engines()` 台数未知时从
+      `engines_on` 最高位推导，4 发全开不再只写 1 号。
+  所有改动**未改任何线上线序**，XC 侧无需改动；文档 `docs/上报四字段-根因与修复.md`
+  与 `docs/FSD_PROTOCOL.md` 同步纠正了过时的 LIVERY / ENGINES 结论。
+  测试：Python 383/383；C players_test 53/53、radio_test 49/49。
+- **落地/滑行机组在 MSFS 场景里不显示（2026-11-29）**：五条独立缺陷叠加，
+  任一都能让玩家"有尾号、有航司、有 ICAO"却一架都看不到：
+  1. **距离门用了假坐标**：断线后 `g_flight` 停在最后一帧（实测常在 (0,0)
+     附近），roster 缺经纬度时也按 0 入队。新增 `players_pos_usable()` /
+     `players_local_pos_usable()`：NaN、Inf、(0,0)、>2s 陈旧帧一律不启用
+     40nm 创建门 / 42nm 移除门；对端假坐标也绝不拿去建 AI。
+  2. **创建降级链不完整且失败日志不可诊断**：旧实现只在有涂装/模块化时
+     才走 `_EX1`，2024 上无涂装的 legacy 条目直接掉基础版；现在无条件
+     `_EX1(title,livery)` → `_EX1(title,"")` → 基础版，失败时一条日志给全
+     title/livery/尾号/HRESULT(数值+可读名)/退避档位。初始 Airspeed 强制 0。
+  3. **2020 模块化过滤被变体分绕过**：旧 `-100` 扣分挡不住 REG 100 + 变体
+     +8 的条目（仍剩 8 分），选中后 `AICreateNonATCAircraft` 必失败。
+     改成打分前硬跳过；冷门机型仍回 41 条 Asobo 内置表。
+  4. **宽限期写入丢失**：`ai_grace_flush()` 提到所有 ACTIVE 对象共用，
+     不再埋在 `ai_write_parts` 的 `has_parts` early-return 后面；8s 后
+     位置/部件/灯光/引擎/ATC ID 全量重写。`AIReleaseControl` 失败会重试，
+     宽限期从移交成功时刻起算；`ai_remove` 补清 `atcid_written`。
+  5. **失败重建吃满创建退避**：`create_attempts` 改为只统计整条创建链
+     都失败的次数；`SetDataOnSimObject` 任何失败都 `ai_remove` + 2s/5s
+     短退避重建，不消耗它。探针回读 NaN 按漂移计，连续 2 次 >0.01°
+     必定删对象重建。
+  测试：players_test 新增 [9]-[11] 26 条（模拟三级降级/退避/宽限期/
+  控制权重试/写入失败/探针漂移/距离门）；catalog_test 新增 [18]-[20]
+  9 条；CTest 10/10、Python 376/376。
 - **站点 `aircraft.engines` 仍是 null / MC 换机模后报 0 台（2026-11-29）**：
   两条独立缺陷叠加，症状都是"engines 没上报"：
   1. **MConnect 侧台数记忆缺失**：`NUMBER OF ENGINES` 在 WASM 机模未就绪、

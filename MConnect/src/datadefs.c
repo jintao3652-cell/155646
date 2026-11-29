@@ -26,6 +26,21 @@ static double g_last_frame_tick = -1.0;
  * 换机模（TITLE 变化）与会话重置时清零。 */
 static int g_max_engines_seen = 0;
 
+/* 最近一次有效经纬度。SimConnect 在切机型/机模加载中会给 NaN/Inf，
+ * sane() 的 fallback 0.0 会让上报瞬间跳到 (0,0)（几内亚湾）—— 而 Python
+ * 侧僵尸帧护栏只在"身份全空"时才拦，带有效尾号的帧会照发到 (0,0)。
+ * 这里保留 last-good，无效帧沿用上一帧坐标，会话重置时清空。 */
+static double g_last_good_lat = 0.0;
+static double g_last_good_lon = 0.0;
+static int g_has_good_pos = 0;
+
+/* GENERAL ENG COMBUSTION 是否在本机模上被证实实现。
+ * XConnect 对 ENGN_running 是"存在就权威，缺了才退 N1>5"；MConnect
+ * 旧代码无条件 `combustion || N1>5`，关车风车（N1>5%）会误报引擎在转。
+ * 一旦任一帧看到 combustion=1 就认定该 SimVar 有效，之后只信它；
+ * 从未见过的机模（WASM 未实现）继续用 N1 兜底，行为与 XP 侧一致。 */
+static int g_combustion_trusted = 0;
+
 /* ---------------- 发动机台数记忆（按 ICAO 机型码） ----------------
  *
  * 为什么还要一张表：`g_max_engines_seen` 只在**本次会话**里记住最大值，
@@ -52,14 +67,17 @@ static int engines_memo_get(const char* icao) {
     return 0;
 }
 
-/* 记录"某机型读到过的台数"。对外暴露给测试；生产路径在
- * datadefs_on_simobject_data 的 ICAO 识别之后调用。 */
+/* 记录"某机型读到过的最大台数"。对外暴露给测试；生产路径在
+ * datadefs_build_flight_json() 算出最终台数后调用。
+ *
+ * 只升不降：台数是机型属性，偶发的偏低读数（WASM 未就绪时 4 发报 1）
+ * 一旦覆盖真值，后续所有 0 帧都会被这个 1 兜底，站点长期少报。 */
 void datadefs_remember_engines(const char* icao, int n) {
     int i;
     if (!icao || !icao[0] || n <= 0 || n > 4) return;
     for (i = 0; i < g_eng_memo_used; i++) {
         if (strcmp(g_eng_memo[i].icao, icao) == 0) {
-            g_eng_memo[i].n = n;
+            if (n > g_eng_memo[i].n) g_eng_memo[i].n = n;
             return;
         }
     }
@@ -637,7 +655,16 @@ int datadefs_write_ai_engines(DWORD object_id, unsigned engines_on,
     HRESULT hr;
     int i;
     if (!g_sc_handle || !g_sc.SetDataOnSimObject || !object_id) return -1;
-    if (engine_count < 1) engine_count = 1;
+    /* 台数未知时从掩码的最高置位推导：对端 ACC 有 4 发全开（0xF）但
+     * engine_count=0 时，旧代码只写 combustion[0]，其余 3 台静默熄火。
+     * 与 datadefs_fill_ai_parts() 的推导口径一致。 */
+    if (engine_count < 1) {
+        int hi = 0, i;
+        for (i = 3; i >= 0; --i) {
+            if (engines_on & (1u << i)) { hi = i + 1; break; }
+        }
+        engine_count = hi > 0 ? hi : 1;
+    }
     if (engine_count > 4) engine_count = 4;
     memset(&raw, 0, sizeof(raw));
     for (i = 0; i < engine_count; ++i)
@@ -834,6 +861,10 @@ static int mhz_to_mhz1000(double mhz) {
 /* A350 灯开关 LVar 暂存（DEF_INI_LIGHTS 每帧更新，apply_ini_lights 消费）。
  * 顺序：0=BEACON 1=LANDING 2=LOGO 3=NAV 4=STROBE 5=WING 6=NOSE */
 static double g_ini_lt[7];
+/* LVar 包是否真的到过。零初始化的 g_ini_lt[] 与"全部灯关闭"无法区分：
+ * 2020 上 DEF_INI_LIGHTS 注册失败（或包还没到）时，旧代码每帧都把
+ * 标准 SimVar 读到的灯强制清零 → 深度机模灯光全灭。没有数据就不覆盖。 */
+static int g_ini_lt_valid = 0;
 
 /* IniBuilds A350 外部灯开关 LVar（独立定义，见 DEF_INI_LIGHTS 说明）。
  *
@@ -958,6 +989,8 @@ static void apply_ini_lights(void) {
         }
     }
     if (!is_a35) return;
+    /* 没有真实 LVar 数据时绝不覆盖标准 SimVar 的灯态。 */
+    if (!g_ini_lt_valid) return;
 
     g_flight.light_beacon  = g_ini_lt[0] > 0.5;
     g_flight.light_landing = g_ini_lt[1] > 0.5 ||
@@ -993,6 +1026,7 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
         g_ini_lt[4] = sane(q->strobe,  0.0, 3.0, 0.0);
         g_ini_lt[5] = sane(q->wing,    0.0, 3.0, 0.0);
         g_ini_lt[6] = sane(q->nose,    0.0, 3.0, 0.0);
+        g_ini_lt_valid = 1;             /* 真数据到过，才允许覆盖标准灯 */
         apply_ini_lights();
         return;
     }
@@ -1049,8 +1083,22 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
      * 若原样塞进 `%f`，输出 `nan`/`inf` —— **非法 JSON**，客户端整包丢弃。
      * 范围取物理上可能的宽区间，只为挡住 NaN/Inf 和明显离谱的值，
      * 不做精确校验（那属于上层业务）。 */
-    g_flight.lat_deg        = sane(p->lat_rad,   -90.0,     90.0,   0.0);
-    g_flight.lon_deg        = sane(p->lon_rad,  -180.0,    180.0,   0.0);
+    /* 经纬度单独走 last-good：NaN 的 fallback 0.0 与"真在 (0,0)"无法区分，
+     * 但后者几乎不存在且 Python 侧本来就把它当僵尸帧 —— 一并排除。 */
+    if (p->lat_rad >= -90.0 && p->lat_rad <= 90.0 &&
+        p->lon_rad >= -180.0 && p->lon_rad <= 180.0 &&
+        (p->lat_rad != 0.0 || p->lon_rad != 0.0)) {
+        g_last_good_lat = p->lat_rad;
+        g_last_good_lon = p->lon_rad;
+        g_has_good_pos = 1;
+    }
+    if (g_has_good_pos) {
+        g_flight.lat_deg = g_last_good_lat;
+        g_flight.lon_deg = g_last_good_lon;
+    } else {
+        g_flight.lat_deg = 0.0;
+        g_flight.lon_deg = 0.0;
+    }
     g_flight.alt_msl_ft     = sane(p->alt_ft,  -2000.0, 100000.0,   0.0);
     g_flight.alt_agl_ft     = sane(p->agl_ft,  -2000.0, 100000.0,   0.0);
     g_flight.alt_indicated_ft = sane(p->alt_ind_ft, -2000.0, 100000.0, 0.0);
@@ -1130,8 +1178,11 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
         if (!(r >= 0.0 && r <= 100.0)) r = 0.0;
         g_flight.flaps_ratio = (l + r) * 0.5;
     }
-    g_flight.throttle_ratio = p->throttle_pct;
-    g_flight.spoilers_ratio = p->spoilers_pct;
+    /* 油门/扰流板也必须消毒：GENERAL ENG THROTTLE LEVER POSITION 在
+     * WASM 机模未就绪时给 NaN → `%.2f` 输出 `nan` → 非法 JSON →
+     * 客户端整条 flight_data 丢弃（位置/PI/ACC 全部停更）。 */
+    g_flight.throttle_ratio = sane(p->throttle_pct, 0.0, 1.0, 0.0);
+    g_flight.spoilers_ratio = sane(p->spoilers_pct, 0.0, 1.0, 0.0);
     g_flight.light_landing = p->lt_landing != 0;
     g_flight.light_taxi = p->lt_taxi != 0;
     g_flight.light_nav = p->lt_nav != 0;
@@ -1148,12 +1199,16 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
     g_flight.n1_pct[2] = p->n1_3;
     g_flight.n1_pct[3] = p->n1_4;
     /* 引擎燃烧标志（swift 的判定来源）：N1 对活塞机恒 0，只看 N1 会把
-     * 活塞机全部上报熄火。on = combustion || N1>5（build_flight_json）。
-     * 变量未实现的机模返回 0，退化回纯 N1 判定，行为不变。 */
+     * 活塞机全部上报熄火。只要任一帧看到 combustion=1，就认定这个 SimVar
+     * 在本机模上有效，之后以它为准（对齐 XConnect 的 ENGN_running 语义，
+     * 关车风车不再误报 ON）；从未见过的机模继续走 N1>5 兜底。 */
     g_flight.eng_on[0] = p->eng_comb_1 != 0;
     g_flight.eng_on[1] = p->eng_comb_2 != 0;
     g_flight.eng_on[2] = p->eng_comb_3 != 0;
     g_flight.eng_on[3] = p->eng_comb_4 != 0;
+    if (g_flight.eng_on[0] || g_flight.eng_on[1] ||
+        g_flight.eng_on[2] || g_flight.eng_on[3])
+        g_combustion_trusted = 1;
     /* 在转的引擎也参与"最大台数"记忆：个别机模 NUMBER OF ENGINES 恒 0，
      * 但 3/4 号发动机照样会点燃，用最高在转编号兜底。 */
     {
@@ -1244,10 +1299,10 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
     /* IniBuilds A350 外部灯 LVar 覆盖（需 ICAO 判定，见函数注释） */
     apply_ini_lights();
 
-    /* 机型识别完、台数已知 → 记进按机型的记忆表。放在这里而不是解析
-     * num_engines 处：那一刻 icao_type 还是上一帧的值（识别在其后），
-     * 会把 A320 的台数记到上一架飞机头上。 */
-    datadefs_remember_engines(g_flight.icao_type, g_flight.num_engines);
+    /* 台数记忆已移到 datadefs_build_flight_json()：这里记的是 SimVar
+     * 原始值，偶发的错误非零值（4 发机在 WASM 未就绪时报 1）会污染
+     * 记忆表，反过来把后面正确的 0 帧钉死在 1 上。只在三级兜底算出的
+     * 最终台数落定后才记。 */
 
     /* 每帧刷新新鲜度时间戳。断线检测完全依赖它 —— 必须在赋值之后、
      * 任何早退之前更新。 */
@@ -1517,6 +1572,10 @@ void datadefs_build_flight_json(char* out, int size) {
         if (en < 0) en = 0;
         if (en > 4) en = 4;
     }
+    /* 只记忆"最终采信"的台数：直接记 g_flight.num_engines 会把偶发的
+     * 错误非零值（4 发机 WASM 未就绪时报 1）写进机型表，之后真值 0
+     * 的帧反而被这个 1 兜底，站点 engines 长期少报。 */
+    if (en > 0) datadefs_remember_engines(g_flight.icao_type, en);
     char eng[512];
     int el = 0;
     int ei;
@@ -1542,9 +1601,12 @@ void datadefs_build_flight_json(char* out, int size) {
     XSTR_APPEND(eng, el, "\"engines\":{");
     for (ei = 0; ei < en; ei++) {
         double n1 = n1_sane(g_flight.n1_pct[ei]);
-        /* swift 的判定：GENERAL ENG COMBUSTION 优先，N1>5 兜底。
-         * 活塞机 N1 恒 0，只看 N1 会把活塞机全部报熄火。 */
-        int on = g_flight.eng_on[ei] || n1 > 5.0;
+        /* combustion 被证实实现时只信它（对齐 XConnect 的权威来源优先）：
+         * 关车风车 N1>5 不再误报 ON；未实现的机模仍用 N1>5 兜底，
+         * 活塞机不会因 N1 恒 0 被全报熄火。 */
+        int on = g_combustion_trusted
+            ? (g_flight.eng_on[ei] != 0)
+            : (g_flight.eng_on[ei] || n1 > 5.0);
         XSTR_APPEND(eng, el, "%s\"%d\":{\"on\":%s}",
                     ei ? "," : "", ei + 1, on ? "true" : "false");
     }
@@ -1681,6 +1743,9 @@ void datadefs_build_flight_json(char* out, int size) {
          * MSFS 无对应物 → 发 -1（客户端语义 = 该机型无此字段）。 */
         "\"tcas_filter\":0,\"tcas_alert\":0,\"tcas_advisory\":0,"
         "\"xpdr_sys\":-1,\"xpdr_pwr\":-1,\"xpdr_tcas_mode\":-1,\"xpdr_tcas_alt\":-1,"
+        /* gear_deploy 与 XConnect 同义：0..1 连续展开比例，不是二值。
+         * 二值化会让放轮过程的中间态丢失，Python 侧的 onGround 兜底
+         * （gear_deploy > 0.9）在两侧行为不一致。 */
         "\"gear_deploy\":%.2f,"
         "\"flaps_ratio\":%.2f,\"throttle_ratio\":%.2f,"
         "\"parts\":{\"lights\":{\"strobe_on\":%d,\"landing_on\":%d,\"taxi_on\":%d,"
@@ -1727,8 +1792,8 @@ void datadefs_build_flight_json(char* out, int size) {
         (g_flight.pilot_xmit_type >= 0) ? g_flight.pilot_xmit_type + 1 : 0,
         g_flight.com_receive_all, g_flight.audio_panel_on, g_flight.audio_panel_on,
         g_flight.transponder, g_flight.xpdr_state, squark,
-        g_flight.gear_ratio > 0.5 ? 1.0 : 0.0,
-        g_flight.flaps_ratio, g_flight.throttle_ratio,
+        sane(g_flight.gear_ratio, 0.0, 1.0, 0.0),
+        g_flight.flaps_ratio, sane(g_flight.throttle_ratio, 0.0, 1.0, 0.0),
         /* 灯光：逐灯 Bool ∨ LIGHT ON STATES 掩码位。
          * 深度机模（PMDG/Fenix/iFly/A2A）只维护灯光总线，逐灯 SimVar
          * 恒 false —— 之前对端看到的是一架"全灭"的飞机。 */
@@ -1818,6 +1883,9 @@ void datadefs_session_reset(void) {
     g_icao[0] = '\0';
     g_last_title[0] = '\0';
     g_max_engines_seen = 0;
+    g_has_good_pos = 0;          /* 新会话不继承上一会话的坐标 */
+    g_combustion_trusted = 0;    /* 本机模是否实现 combustion 需重新证实 */
+    g_ini_lt_valid = 0;          /* A350 LVar 包需在新会话重新到达 */
     g_sim_running = 1;
     g_aux_valid = 0;
     g_last_frame_tick = xc_now_sec();   /* 给重连后的首帧一个宽限期 */

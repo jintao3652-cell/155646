@@ -73,6 +73,322 @@ static void check(int cond, const char* what, const char* detail) {
     else { g_fail++; printf("  FAIL  %s   [%s]\n", what, detail ? detail : ""); }
 }
 
+/* ---------------- AI 生命周期桩（不连 SimConnect） ----------------
+ * 只替换创建/删除/控制权/写数据四个函数指针，就能在单测里走完整的
+ * PENDING → ACTIVE → 宽限期 → 写入失败重建 / 探针漂移重建链路。 */
+static int g_ex1_calls, g_base_calls, g_remove_calls, g_release_calls;
+static int g_setdata_calls;
+static HRESULT g_ex1_hr = E_FAIL, g_base_hr = S_OK;
+static HRESULT g_release_hr = S_OK, g_setdata_hr = S_OK;
+static SC_DATA_INITPOSITION g_last_pos;
+static char g_last_title[112], g_last_livery[64], g_last_tail[24];
+static char g_ex1_first_livery[64], g_ex1_second_livery[64];
+
+static HRESULT WINAPI fake_create_ex1(HANDLE h, const char* title,
+                                      const char* livery, const char* tail,
+                                      SC_DATA_INITPOSITION pos, DWORD req) {
+    (void)h; (void)req;
+    g_ex1_calls++;
+    snprintf(g_last_title, sizeof(g_last_title), "%s", title ? title : "");
+    snprintf(g_last_livery, sizeof(g_last_livery), "%s", livery ? livery : "");
+    snprintf(g_last_tail, sizeof(g_last_tail), "%s", tail ? tail : "");
+    g_last_pos = pos;
+    if (g_ex1_calls == 1)
+        snprintf(g_ex1_first_livery, sizeof(g_ex1_first_livery), "%s",
+                 livery ? livery : "");
+    else if (g_ex1_calls == 2)
+        snprintf(g_ex1_second_livery, sizeof(g_ex1_second_livery), "%s",
+                 livery ? livery : "");
+    return g_ex1_hr;
+}
+static HRESULT WINAPI fake_create_base(HANDLE h, const char* title,
+                                       const char* tail,
+                                       SC_DATA_INITPOSITION pos, DWORD req) {
+    (void)h; (void)req;
+    g_base_calls++;
+    snprintf(g_last_title, sizeof(g_last_title), "%s", title ? title : "");
+    snprintf(g_last_tail, sizeof(g_last_tail), "%s", tail ? tail : "");
+    g_last_pos = pos;
+    return g_base_hr;
+}
+static HRESULT WINAPI fake_remove(HANDLE h, DWORD obj, DWORD req) {
+    (void)h; (void)obj; (void)req;
+    g_remove_calls++;
+    return S_OK;
+}
+static HRESULT WINAPI fake_release(HANDLE h, DWORD obj, DWORD req) {
+    (void)h; (void)obj; (void)req;
+    g_release_calls++;
+    return g_release_hr;
+}
+static HRESULT WINAPI fake_setdata(HANDLE h, DWORD flags, DWORD obj,
+                                   DWORD def, DWORD cnt, DWORD cb, void* data) {
+    (void)h; (void)flags; (void)obj; (void)def; (void)cnt; (void)cb; (void)data;
+    g_setdata_calls++;
+    return g_setdata_hr;
+}
+
+static void mkdir_p(const char* path) {
+    char tmp[MAX_PATH];
+    char* p;
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (p = tmp + 3; *p; p++) {
+        if (*p == '\\') {
+            *p = '\0';
+            CreateDirectoryA(tmp, NULL);
+            *p = '\\';
+        }
+    }
+    CreateDirectoryA(tmp, NULL);
+}
+
+static char g_catalog_root[MAX_PATH];
+
+/* 一个真实的 B738/CCA 涂装条目：保证创建链拿到 livery，
+ * 能覆盖 _EX1(title,livery) → _EX1(title,"") → 基础版三级降级。 */
+static void make_ai_catalog(void) {
+    char dir[MAX_PATH], cfg[MAX_PATH];
+    FILE* f;
+
+    snprintf(g_catalog_root, sizeof(g_catalog_root),
+             "%s\\mconnect_players_test_%lu",
+             getenv("TEMP") ? getenv("TEMP") : ".",
+             (unsigned long)GetCurrentProcessId());
+    snprintf(dir, sizeof(dir), "%s\\SimObjects\\Airplanes\\TEST_B738",
+             g_catalog_root);
+    mkdir_p(dir);
+    snprintf(cfg, sizeof(cfg), "%s\\aircraft.cfg", dir);
+    f = fopen(cfg, "wb");
+    if (f) {
+        fputs("[VERSION]\r\nmajor=1\r\nminor=0\r\n\r\n"
+              "[GENERAL]\r\nicao_type_designator=\"B738\"\r\n\r\n"
+              "[FLTSIM.0]\r\ntitle=\"TEST B738 CCA\"\r\n"
+              "texture=\"CCA_LIV\"\r\nicao_airline=\"CCA\"\r\n"
+              "atc_id=\"B-1234\"\r\n", f);
+        fclose(f);
+    }
+    catalog_start_scan(g_catalog_root);
+    {
+        int waited = 0;
+        while (!catalog_ready() && waited < 5000) {
+            Sleep(50);
+            waited += 50;
+        }
+    }
+}
+
+static Player* make_ai_player(int slot) {
+    Player* p = &g_players[slot];
+    double now = xc_now_sec();
+    memset(p, 0, sizeof(*p));
+    p->active = 1;
+    p->state = AI_STATE_IDLE;
+    snprintf(p->callsign, sizeof(p->callsign), "CCA1234");
+    snprintf(p->icao, sizeof(p->icao), "B738");
+    snprintf(p->airline, sizeof(p->airline), "CCA");
+    snprintf(p->reg, sizeof(p->reg), "B-1234");
+    snprintf(p->family, sizeof(p->family), "7M8");
+    p->last_seen = now;   /* QPC 是开机秒数：不设会被 15s 墙钟立刻清理 */
+    /* 落地/滑行：地面、零高、低速 */
+    push_fix(p, 31.20, 121.50, 0.0, 90.0, 0.0, 0.0, 8.0, 0.0, 1,
+             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, now);
+    interpolate_player(p, now);
+    return p;
+}
+
+static void install_ai_stubs(void) {
+    memset(&g_sc, 0, sizeof(g_sc));
+    g_sc_handle = (HANDLE)0x1234;
+    g_sc.supports_modular = 0;          /* 按 MSFS 2020 验证降级链 */
+    g_sc.AICreateNonATCAircraft_EX1 = fake_create_ex1;
+    g_sc.AICreateNonATCAircraft = fake_create_base;
+    g_sc.AIRemoveObject = fake_remove;
+    g_sc.AIReleaseControl = fake_release;
+    g_sc.SetDataOnSimObject = fake_setdata;
+    g_ex1_calls = g_base_calls = g_remove_calls = g_release_calls = 0;
+    g_setdata_calls = 0;
+    g_ex1_hr = E_FAIL;                  /* EX1 两次都失败 → 走基础版 */
+    g_base_hr = S_OK;
+    g_release_hr = S_OK;
+    g_setdata_hr = S_OK;
+    g_ex1_first_livery[0] = g_ex1_second_livery[0] = '\0';
+    g_last_title[0] = g_last_livery[0] = g_last_tail[0] = '\0';
+}
+
+static void restore_ai_stubs(void) {
+    memset(&g_sc, 0, sizeof(g_sc));
+    g_sc_handle = NULL;
+    g_flight.valid = 0;
+}
+
+/* [9] 位置有效性：距离门的输入必须是真的坐标。 */
+static void check_pos_gate(void) {
+    check(players_pos_usable(31.2, 121.5), "正常坐标可用", NULL);
+    check(!players_pos_usable(0.0, 0.0), "0,0 不算有效位置", NULL);
+    check(!players_pos_usable(NAN, 121.5), "NaN 维度不算有效位置", NULL);
+    check(!players_pos_usable(31.2, INFINITY), "Inf 经度不算有效位置", NULL);
+    check(players_local_pos_usable(1, 31.2, 121.5, 0.5),
+          "本机帧新鲜且坐标有效 → 允许距离门", NULL);
+    check(!players_local_pos_usable(1, 0.0, 0.0, 0.5),
+          "本机卡在 0,0 → 不启用距离门", NULL);
+    check(!players_local_pos_usable(1, 31.2, 121.5, 10.0),
+          "本机帧过期 → 不启用距离门", NULL);
+    check(!players_local_pos_usable(0, 31.2, 121.5, 0.5),
+          "还没收到本机帧 → 不启用距离门", NULL);
+}
+
+/* [10] 创建三级降级 + 初始 Airspeed=0 + 宽限期无 ACC 玩家也重写 ATC ID。 */
+static void check_create_chain(void) {
+    Player* p;
+    double now = xc_now_sec();
+
+    install_ai_stubs();
+    make_ai_catalog();
+    p = make_ai_player(5);
+    update_players(now);
+    check(p->state == AI_STATE_PENDING, "创建请求已发出（PENDING）", NULL);
+    check(g_ex1_calls == 2 && g_base_calls == 1,
+          "降级链 EX1(livery)→EX1(空漆)→基础版各调用一次", NULL);
+    check(strcmp(g_ex1_first_livery, "CCA_LIV") == 0 &&
+          g_ex1_second_livery[0] == '\0',
+          "第二级 EX1 明确传空涂装", g_ex1_first_livery);
+    check(strcmp(g_last_title, "TEST B738 CCA") == 0,
+          "使用目录匹配到的可创建 title", g_last_title);
+    check(g_last_pos.Airspeed == 0, "初始 Airspeed 强制为 0", NULL);
+
+    players_on_assigned_object(p->create_request_id, 4242);
+    check(p->state == AI_STATE_ACTIVE && p->object_id == 4242 &&
+          g_release_calls == 1,
+          "对象分配后立即申请控制权移交", NULL);
+
+    /* 模拟宽限期已过（不真的等 8s） */
+    p->activated_at = now - 9.0;
+    p->released_at = now - 9.0;
+    p->last_write = 0.0;
+    update_players(now + 0.1);
+    check(p->grace_flushed == 1, "宽限期结束触发全量重写", NULL);
+    check(p->atcid_written == 1,
+          "无 ACC 的落地机组也在宽限期后重写 ATC ID", NULL);
+
+    /* AIReleaseControl 失败必须重试，否则写入静默无效 */
+    g_release_hr = E_FAIL;
+    p->release_hr = E_FAIL;            /* 桩返回码要同步进 Player 状态 */
+    p->release_sent = now - 2.0;
+    {
+        int before = g_release_calls;
+        update_players(now + 0.2);
+        check(g_release_calls > before, "控制权移交失败会重试", NULL);
+    }
+    g_release_hr = S_OK;
+}
+
+/* [11] 创建失败退避 / 距离门 / 写入失败重建 / 探针漂移重建。 */
+static void check_lifecycle(void) {
+    Player* p;
+    double now = xc_now_sec();
+    int before;
+
+    /* 整条链都失败才算 1 次创建失败，5s 退避 */
+    p = make_ai_player(6);
+    g_ex1_hr = E_FAIL;
+    g_base_hr = E_FAIL;
+    update_players(now);
+    check(p->state == AI_STATE_FAILED && p->create_attempts == 1,
+          "三次 HR 失败只计一次创建失败", NULL);
+    check(p->retry_at >= now + 4.5 && p->retry_at <= now + 5.5,
+          "首次创建失败退避 5s", NULL);
+    g_base_hr = S_OK;
+    g_ex1_hr = E_FAIL;
+
+    /* 本机位置无效/过期时不设距离门：同机场落地机组照常创建 */
+    g_flight.valid = 1;
+    g_flight.lat_deg = 0.0;
+    g_flight.lon_deg = 0.0;
+    p = make_ai_player(7);
+    before = g_base_calls;
+    update_players(now + 0.3);
+    check(g_base_calls > before, "本机位置 0,0 时不误判落地机组超距", NULL);
+
+    /* 本机位置有效且对端在 40nm 外 → 不建 */
+    datadefs_session_reset();
+    g_flight.valid = 1;
+    g_flight.lat_deg = 0.1;
+    g_flight.lon_deg = 100.0;
+    p = make_ai_player(8);
+    before = g_base_calls;
+    update_players(now + 0.4);
+    check(g_base_calls == before, "真实超距时仍不建（40nm 门保留）", NULL);
+    g_flight.valid = 0;
+
+    /* 位置写入失败：删对象 + 短退避，且不消耗创建失败计数 */
+    p = make_ai_player(9);
+    update_players(now + 0.5);
+    players_on_assigned_object(p->create_request_id, 4243);
+    p->activated_at = now - 9.0;
+    p->released_at = now - 9.0;
+    p->last_write = 0.0;
+    p->create_attempts = 3;
+    p->last_rebuild = 0.0;
+    g_setdata_hr = E_FAIL;
+    before = g_remove_calls;
+    update_players(now + 0.6);
+    check(p->state == AI_STATE_FAILED && p->object_id == 0 &&
+          g_remove_calls == before + 1,
+          "SetDataOnSimObject 失败自动删对象并重建", NULL);
+    check(p->create_attempts == 3,
+          "写入失败重建不消耗创建失败退避计数", NULL);
+    check(p->retry_at <= now + 0.6 + 2.5,
+          "写入失败用短退避（2s），不是 60s", NULL);
+    g_setdata_hr = S_OK;
+
+    /* 探针回读连续 2 次漂移 >0.01° → 删对象重建 */
+    p = make_ai_player(10);
+    update_players(now + 0.7);
+    players_on_assigned_object(p->create_request_id, 4244);
+    p->activated_at = now - 9.0;
+    p->released_at = now - 9.0;
+    p->cur_lat = 31.2;
+    p->cur_lon = 121.5;
+    {
+        AiPoseRaw pose;
+        DWORD req = AI_PROBE_REQ_BASE + 10;
+        DWORD cb = (DWORD)(sizeof(SC_RECV_SIMOBJECT_DATA) - sizeof(DWORD) +
+                           sizeof(AiPoseRaw));
+        memset(&pose, 0, sizeof(pose));
+        pose.latitude = 32.5;          /* 偏离 1.3° */
+        pose.longitude = 121.5;
+        players_on_probe_reply(req, &pose, cb);
+        check(p->state == AI_STATE_ACTIVE && p->drift_strikes == 1,
+              "第一次漂移只计数不重建", NULL);
+        players_on_probe_reply(req, &pose, cb);
+        check(p->state == AI_STATE_FAILED && p->object_id == 0 &&
+              p->obj_deaths == 1,
+              "连续 2 次漂移删对象重建", NULL);
+    }
+
+    /* 富探针只有 84B（AiProbeRaw），旧门按 sizeof(AiPoseRaw)=104B 判，
+     * 正常路径 DEF_AI_PROBE 的每一帧回包都被跳过 → 冻结对象永不重建。 */
+    p = make_ai_player(11);
+    update_players(now + 0.8);
+    players_on_assigned_object(p->create_request_id, 4245);
+    p->activated_at = now - 9.0;
+    p->released_at = now - 9.0;
+    p->cur_lat = 31.2;
+    p->cur_lon = 121.5;
+    {
+        AiProbeRaw probe;
+        DWORD req = AI_PROBE_REQ_BASE + 11;
+        DWORD cb = (DWORD)(sizeof(SC_RECV_SIMOBJECT_DATA) - sizeof(DWORD) +
+                           sizeof(AiProbeRaw));
+        memset(&probe, 0, sizeof(probe));
+        probe.latitude = 32.5;          /* 偏离 1.3° */
+        probe.longitude = 121.5;
+        players_on_probe_reply(req, &probe, cb);
+        check(p->drift_strikes == 1,
+              "富探针 84B 回包仍触发漂移检测", NULL);
+    }
+}
+
 /* 在玩家表里造一个"有位置"的玩家：push_fix 一帧 + interpolate 一次
  * （interpolate 会置 have_first_fix 并填 cur_*，正是快照读取的字段）。 */
 static void make_player(int slot, const char* cs, const char* icao,
@@ -321,6 +637,23 @@ int main(void) {
 
     printf("\n[8] ACC rpm_pct → 油门杆推导\n");
     check_rpm_throttle();
+
+    printf("\n[9] 距离门位置有效性（0,0 / NaN / 过期帧）\n");
+    check_pos_gate();
+
+    printf("\n[10] AI 创建三级降级 / 初始速度 / 宽限期 / 控制权重试\n");
+    check_create_chain();
+
+    printf("\n[11] 创建退避 / 距离门 / 写入失败 / 探针漂移重建\n");
+    check_lifecycle();
+
+    restore_ai_stubs();
+    catalog_stop(2000);
+    {
+        char cmd[MAX_PATH + 64];
+        snprintf(cmd, sizeof(cmd), "cmd /c rmdir /s /q \"%s\"", g_catalog_root);
+        system(cmd);
+    }
 
     printf("\n== 结果: %d 通过, %d 失败 ==\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

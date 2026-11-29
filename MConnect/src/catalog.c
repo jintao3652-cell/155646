@@ -1068,8 +1068,18 @@ int catalog_source_count(int source) {
     int i, n = 0;
     if (!g_cat_lock_init) return 0;
     LOCK_ENTER(&g_cat_lock);
-    for (i = 0; i < g_cat_n; i++)
-        if (g_cat[i].source == source) n++;
+    for (i = 0; i < g_cat_n; i++) {
+        const CatalogEntry* e = &g_cat[i];
+        if (e->source != source) continue;
+        /* "首批条目到达"必须是**可创建**的条目：
+         * 2024 的 livery.cfg 先扫到时只留下空标题占位，等枚举回包才有
+         * title。旧实现把它也算进去 → 偏好库门提前放行，先建了 AIG
+         * 白机，几秒后 FSLTL 条目到位又整架删了重建。
+         * 2020 上模块化条目同样不算（根本创建不出来）。 */
+        if (!e->title[0]) continue;
+        if (e->modular && !g_sc.supports_modular) continue;
+        n++;
+    }
     LOCK_LEAVE(&g_cat_lock);
     return n;
 }
@@ -1326,7 +1336,7 @@ static int variant_score(const char* icao, const char* family,
  *    78 航司码字段一致           70 航司码作为"词"出现在涂装/标题里
  *    45 同型通用/白机涂装        35 无涂装名的容器（基型）
  *     5 同型但是别家航司的涂装（仅作最后兜底，绝不主动选它）
- * 另加变体分（见 variant_score），并按"2020 不支持模块化"扣分。 */
+ * 另加变体分（见 variant_score）；"2020 不支持模块化"是硬过滤，不是扣分。 */
 static int match_in_catalog(const char* icao, const char* airline,
                             const char* reg, const char* family,
                             CatalogMatch* out, int lib) {
@@ -1351,6 +1361,11 @@ static int match_in_catalog(const char* icao, const char* airline,
         if (!e->title[0]) continue;
         if (lib && e->source != lib) continue;   /* 用户指定的模型库优先 */
         if (_stricmp(e->icao, icao) != 0) continue;
+        /* 模块化条目在 2020 上根本创建不出来。旧实现只扣 100 分，
+         * 但 REG 精确 100 + 变体 +8 仍能剩 8 分被选中（>0），
+         * 于是 AICreateNonATCAircraft 必失败 → 该机型永远不显示。
+         * 这里是硬过滤，不是扣分。 */
+        if (e->modular && !g_sc.supports_modular) continue;
 
         /* 第 1 级：尾号一致（涂装名/标题含同一尾号，或 atc_id 精确相同） */
         if (reg && reg[0]) {
@@ -1385,9 +1400,6 @@ static int match_in_catalog(const char* icao, const char* airline,
         }
 
         score += variant_score(icao, family, e->title, e->livery);
-
-        /* 模块化条目在 2020 上创建不出来；非模块化优先 */
-        if (e->modular && !g_sc.supports_modular) score -= 100;
 
         if (score > best_score) {
             best_score = score;
@@ -1482,15 +1494,19 @@ void catalog_match_ex(const char* icao_in, const char* airline, const char* reg,
         }
     }
 
-    if (best.found && best.score > 0) {
+    if (best.found && best.score > 0 && best.title[0]) {
         if (used_alias) best.level = 4;
         best.airline_missing =
             (airline && airline[0] && best.score < 68) ? 1 : 0;
         *out = best;
         return;
     }
+    /* 占位条目（空 title）不能当成可创建结果；清掉后走内置兜底表。 */
+    memset(&best, 0, sizeof(best));
 
-    /* 5) 扫描目录完全不可用（未装第三方包）→ 内置兜底表 */
+    /* 5) 扫描目录完全不可用 / 该机型不在库里 → 内置兜底表（41 条 Asobo）。
+     * 冷门机型必须有可创建 title，不能因为目录里一条同 ICAO 的占位
+     * 记录就返回 found=1 却让 AICreate 拿到空字符串。 */
     alias = alias_target(icao);
     level_icao = (alias && _stricmp(alias, icao) != 0) ? alias : icao;
     {
@@ -1499,6 +1515,8 @@ void catalog_match_ex(const char* icao_in, const char* airline, const char* reg,
             snprintf(out->title, sizeof(out->title), "%s", title);
             out->livery[0] = '\0';
             out->modular = 0;
+            out->source = CAT_SRC_OTHER;
+            out->score = 0;
             out->found = 1;
             out->level = (alias ? 4 : 3);
             out->airline_missing = (airline && airline[0]) ? 1 : 0;
@@ -1509,6 +1527,8 @@ void catalog_match_ex(const char* icao_in, const char* airline, const char* reg,
             snprintf(out->title, sizeof(out->title), "%s", title);
             out->livery[0] = '\0';
             out->modular = 0;
+            out->source = CAT_SRC_OTHER;
+            out->score = 0;
             out->found = 1;
             out->level = 4;
             out->airline_missing = (airline && airline[0]) ? 1 : 0;

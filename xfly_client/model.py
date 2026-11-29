@@ -416,6 +416,10 @@ class NetworkModel:
         每帧都会调用它，所以先用输入指纹挡掉重复计算：机型库反查是线性扫描
         （~1 万条），20~50Hz 直接跑会白烧 CPU。
         """
+        # 每次重算都给出"身份是否真的变了"——调用方靠它决定是否重发 PI。
+        # 旧实现把这个信息只用于打日志，airline/livery 由兜底推导变化时
+        # 不重发，站点要等 60s 周期补发才更新（期间显示 null/旧值）。
+        self._identity_changed = False
         key = (self.aircraft_icao, self._sim_aircraft_name, self.airline_icao,
                self.registration, self.engine_count, self.aircraft_manual,
                self.my_callsign)
@@ -433,6 +437,7 @@ class NetworkModel:
         changed = ident != self.identity
         self.identity = ident
         self._identity_key = key
+        self._identity_changed = changed
         if ident.equipment:
             self.aircraft_icao = ident.equipment
         if ident.airline:
@@ -440,10 +445,16 @@ class NetworkModel:
         fsd = self.fsd
         if fsd is not None:
             fsd.aircraft_icao = self.aircraft_icao
+            # 机模名与桥实测台数必须透传给 session：_ensure_engines() 的
+            # 四级兜底要用它们，否则库外 designator 拿不到台数 → engines
+            # 恒 null（与 resolve_identity 的水平不一致）。
+            fsd.aircraft_name = self._sim_aircraft_name
+            fsd.measured_engines = self.engine_count
             fsd.airline_icao = self.airline_icao
             fsd.registration = self.registration
-            if ident.engines > 0:
-                fsd.engines = ident.engines
+            # 无条件写回（含 0）：引擎数为 0 表示"未知"，让 session 的
+            # _ensure_engines() 当场兜底，而不是沿用上一机型的错误台数。
+            fsd.engines = ident.engines
         if changed:
             self._log(ident.audit())
         return ident
@@ -1083,7 +1094,9 @@ class NetworkModel:
             # 四个上报字段的统一出口：补全 airline/livery/engines 的兜底值，
             # 并把当前身份写回 session（PI 直接读它）。
             self.refresh_identity()
-            if changed or reg_changed:
+            # identity 的兜底结果（airline/livery/equipment 修正、台数变化）
+            # 也必须触发重发：只看桥的 icao/eng 字段会漏掉这些路径。
+            if changed or reg_changed or getattr(self, "_identity_changed", False):
                 fsd.send_aircraft_info()
             # 机模部件变化 → 增量机模配置 ACC 上报（$CQ:@94836）
             #

@@ -158,14 +158,23 @@ class AiObjectLifecycleTest(unittest.TestCase):
         襟翼 75%/扰流板放出在站点 JSON 里清清楚楚，游戏内机翼却全收起。
         位置有探针漂移兜底、引擎/灯光有重申兜底，部件结构必须有同等的
         自愈：宽限期结束全量重发一次 + 探针回读漂移触发重写。"""
-        start = self.players.index("static void ai_write_parts")
-        end = self.players.index("void players_channels_reset", start)
+        # 全量重发已从 ai_write_parts 提到 ai_grace_flush：后者对所有
+        # ACTIVE 对象生效（含 has_parts=0 的落地机组），前者只负责部件通道。
+        start = self.players.index("static void ai_grace_flush")
+        end = self.players.index("static void ai_rebuild_after_write_failure",
+                                 start)
         body = self.players[start:end]
         self.assertIn("grace_flushed", body,
                       "宽限期结束后必须作废去重状态全量重发")
         self.assertIn("parts_sent_valid = 0;", body)
         self.assertIn("LIGHTS_UNSYNCED", body,
                       "灯光也要随宽限期结束全量重发（首份 ACC 灯态同样被丢弃）")
+        self.assertIn("last_write = 0.0", body, "位置也必须立刻全量重写")
+        parts_start = self.players.index("static void ai_write_parts")
+        parts_end = self.players.index("void players_channels_reset", parts_start)
+        parts_body = self.players[parts_start:parts_end]
+        self.assertIn("ai_grace_flush(p, now);", parts_body,
+                      "部件通道也必须调用统一的全量重发")
         # 探针回读：襟翼/扰流板
         reply_start = self.players.index("void players_on_probe_reply")
         reply_end = self.players.index("void players_roster_frame_end", reply_start)
@@ -197,11 +206,16 @@ class AiObjectLifecycleTest(unittest.TestCase):
                       "探针定义必须注册 ATC ID 回读")
         self.assertIn("atc_id[32]", self.datadefs_h,
                       "探针结构必须带 ATC ID 字段")
-        start = self.players.index("static void ai_write_parts")
-        end = self.players.index("void players_channels_reset", start)
+        start = self.players.index("static void ai_grace_flush")
+        end = self.players.index("static void ai_rebuild_after_write_failure",
+                                 start)
         body = self.players[start:end]
         self.assertIn("p->atcid_written = 0;", body,
                       "宽限期结束时必须作废呼号写入状态触发重写")
+        remove = self.players[self.players.index("static void ai_remove"):
+                              self.players.index("static double ai_grace_start")]
+        self.assertIn("p->atcid_written = 0;", remove,
+                      "ai_remove 也必须清呼号写入状态（旧实现漏了，重建后标签不显示）")
         reply_start = self.players.index("void players_on_probe_reply")
         reply_end = self.players.index("void players_roster_frame_end", reply_start)
         reply = self.players[reply_start:reply_end]
@@ -342,6 +356,83 @@ class AiObjectLifecycleTest(unittest.TestCase):
         """旧的 4 参数入口必须保留（其它调用点/测试仍在用）。"""
         self.assertIn("void catalog_match(const char* icao, const char* airline",
                       self.catalog)
+
+    # ---------------- 落地机组不显示：根因链守卫 ----------------
+
+    def test_ai_create_fallback_chain_and_diagnosable_log(self):
+        """_EX1(title,livery) → _EX1(title,"") → 基础版，且失败日志可定位。
+
+        旧实现只在有涂装/模块化时才走 _EX1；2024 上无涂装的 legacy
+        条目直接掉到基础版，某些机模只有 _EX1 能创建 —— 落地机组
+        一架都不出现。失败日志必须同时给出 title/livery/尾号/HRESULT。
+        """
+        start = self.players.index("static void ai_create")
+        end = self.players.index("void players_on_assigned_object", start)
+        body = self.players[start:end]
+        self.assertIn("g_sc.AICreateNonATCAircraft_EX1", body)
+        self.assertIn("g_sc.AICreateNonATCAircraft(", body)
+        self.assertIn("create EX1 (no livery)", body)
+        self.assertIn("CREATE FAILED", body)
+        self.assertIn('title=\\"%s\\" livery=\\"%s\\"', body)
+        self.assertIn("hr=0x%08lx", body)
+        self.assertIn("ai_hr_name(hr)", body)
+        self.assertIn("pos.Airspeed = 0;", body,
+                      "vPilot 3.11.3：初始高空速会让后续部件写入被吞")
+
+    def test_create_backoff_not_consumed_by_object_loss(self):
+        """重建（写入失败/探针漂移）不得消耗创建失败退避计数。"""
+        create = self.players[self.players.index("static void ai_create"):
+                              self.players.index("void players_on_assigned_object")]
+        self.assertEqual(create.count("p->create_attempts++"), 1,
+                         "三次 HR 调用只能算一次创建失败")
+        rb_start = self.players.index("static void ai_rebuild_after_write_failure")
+        rb_end = self.players.index("/* 创建 AI 飞机。level 仅用于日志。",
+                                    rb_start)
+        rb = self.players[rb_start:rb_end]
+        self.assertNotIn("p->create_attempts++", rb)
+        self.assertIn("ai_remove(p)", rb, "写入失败必须删对象再重建")
+        pose = self.players[self.players.index("static int ai_write_pose"):
+                            self.players.index("/* ---------------- AI 部件驱动")]
+        self.assertIn("ai_rebuild_after_write_failure(p, now, hr, \"position\")",
+                      pose)
+
+    def test_local_position_gate_requires_fresh_valid_coords(self):
+        """本机位置无效/过期时禁止启用 40nm 距离门。"""
+        self.assertIn("AI_LOCAL_POS_MAX_AGE", self.header)
+        self.assertIn("int players_pos_usable(double lat, double lon)", self.header)
+        self.assertIn("int players_local_pos_usable(", self.header)
+        body = self.players[self.players.index("void update_players"):
+                            self.players.index("void players_remove_all")]
+        self.assertIn("players_local_pos_usable(", body)
+        self.assertIn("players_pos_usable(f->lat, f->lon)", body,
+                      "对端 0,0/NaN 不能拿去建 AI 或判超距")
+
+    def test_release_control_failure_is_retried(self):
+        """AIReleaseControl 失败必须重试，宽限期从移交成功时刻起算。"""
+        self.assertIn("double released_at", self.header)
+        self.assertIn("HRESULT release_hr", self.header)
+        body = self.players[self.players.index("void update_players"):
+                            self.players.index("void players_remove_all")]
+        self.assertIn("FAILED(p->release_hr)", body,
+                      "控制权移交失败不能只发一次就完事")
+        self.assertIn("ai_grace_start(p)", self.players)
+        reply = self.players[self.players.index("void players_on_probe_reply"):
+                             self.players.index("void players_roster_frame_end")]
+        self.assertIn("!isfinite(rlat) || !isfinite(rlon)", reply,
+                      "NaN 回包不能因为比较为假被当成位置吻合")
+        self.assertIn("2 * sizeof(double)", reply,
+                      "富探针 84B < AiPoseRaw 104B，门控必须只读两个 double")
+
+    def test_catalog_modular_is_hard_filtered_on_2020(self):
+        """2020 的模块化过滤必须是硬跳过，不能只扣 100 分。"""
+        self.assertIn("if (e->modular && !g_sc.supports_modular) continue;",
+                      self.catalog)
+        self.assertNotIn("score -= 100", self.catalog,
+                         "REG 100 + 变体 8 - 100 仍会选中模块化条目，创建必失败")
+        src = self.catalog[self.catalog.index("int catalog_source_count"):
+                           self.catalog.index("int catalog_builtin_count")]
+        self.assertIn("if (!e->title[0]) continue;", src)
+        self.assertIn("if (e->modular && !g_sc.supports_modular) continue;", src)
 
 
 if __name__ == "__main__":

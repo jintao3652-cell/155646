@@ -63,9 +63,24 @@ class AiCreateLatencyTest(unittest.TestCase):
         self.assertIn("p->catalog_miss_count = 0", self.mconnect)
         self.assertIn("p->state = AI_STATE_IDLE", self.mconnect)
 
+    def test_probe_mode_bypasses_preferred_library_wait(self):
+        """--parts-probe 只有 12s 窗口；15s 首选库等待门必须跳过。
+
+        g_skip_catalog_wait 过去定义了却从未在 ai_create 的门上读取，
+        探针窗口内一直等，导致部件探测一无所获。正常路径仍必须等
+        首选库的**可创建**首批条目（空标题占位不算）。
+        """
+        start = self.players.index("static void ai_create")
+        end = self.players.index("void players_on_assigned_object", start)
+        body = self.players[start:end]
+        self.assertIn("if (g_skip_catalog_wait)", body)
+        self.assertIn("catalog_source_count(catalog_lib()) == 0", body)
+        self.assertIn("15.0", body)
+
     def test_new_fields_exist(self):
         self.assertIn("catalog_miss_count", self.header)
         self.assertIn("model_provisional", self.header)
+        self.assertIn("lib_wait_since", self.header)
 
 
 if __name__ == "__main__":

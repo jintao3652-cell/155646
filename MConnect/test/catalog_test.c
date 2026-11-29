@@ -308,6 +308,30 @@ int main(void) {
                 sizeof(all) - strlen(all) - 1);
         make_package(root, "FSLTL_B77LF_FDX", "B77L", all, "");
     }
+    /* 包 12：2020 模块化竞态回归。两条 legacy"别家航司漆"只值 5 分，
+     * 后面 catalog_add_enumerated 造出的模块化条目带精确尾号（100）+变体
+     * （+8）。旧逻辑扣 100 后仍剩 8 分 > 5 → 2020 选中模块化 title →
+     * AICreateNonATCAircraft 必失败。新逻辑打分前硬跳过。 */
+    {
+        char all[2048] = "";
+        strncat(all, fltsim("LEGACY B738 CES", "CES", "CES", ""),
+                sizeof(all) - strlen(all) - 1);
+        strncat(all, fltsim("ICAO SOURCE B738", "CES", "CES", ""),
+                sizeof(all) - strlen(all) - 1);
+        make_package(root, "ZZZ_B738_LEGACY", "B738", all, "");
+    }
+
+    /* 包 13：只有 livery.cfg 的 FSLTL 占位（空 title）。偏好库首批条目
+     * 门不能把这种占位算成"库已就绪"，否则会先建别家库再翻模。 */
+    {
+        char dir[MAX_PATH], cfg[MAX_PATH];
+        snprintf(dir, sizeof(dir),
+                 "%s\\SimObjects\\Airplanes\\FSLTL_LIVERY_PLACEHOLDER", root);
+        mkdir_p(dir);
+        snprintf(cfg, sizeof(cfg), "%s\\livery.cfg", dir);
+        write_file(cfg, "[GENERAL]\r\nname = \"PLACEHOLDER_LIV\"\r\n");
+    }
+
     /* 扫描 */
     g_sc.supports_modular = 0;     /* 先按 2020 测 */
     catalog_start_scan(root);
@@ -321,6 +345,10 @@ int main(void) {
                catalog_count(), catalog_builtin_count());
     }
     catalog_dump_stats();
+
+    /* 2024 枚举回包：给"ICAO SOURCE B738"这个 title 配一个模块化涂装。
+     * catalog_icao_for_title 会从同名 legacy 条目继承 ICAO=B738。 */
+    catalog_add_enumerated("ICAO SOURCE B738", "B-7777");
 
     /* --- 1. 尾号精确匹配（REG） --- */
     printf("\n[1] 尾号匹配（B738 / CCA / B-1234）\n");
@@ -522,6 +550,49 @@ int main(void) {
     check(m.level == 2, "级别 = AIRLINE(2)", NULL);
     check(strstr(m.title, "Cargo") == NULL,
           "B77L 客机不串货机条目", m.title);
+
+    /* --- 18. 落地机组必须拿到可创建 title；2020 硬过滤模块化 --- */
+    printf("\n[18] 落地机组可创建 title / 2020 模块化硬过滤\n");
+    g_sc.supports_modular = 0;
+    catalog_match_ex("B738", "CCA", "B-7777", "MAX 200", &m);
+    check(m.found == 1 && m.title[0] != '\0',
+          "有尾号/航司/ICAO 的落地机组仍有可创建标题", m.title);
+    check(m.modular == 0,
+          "2020 下 REG+变体高分也不能选中模块化条目（旧 -100 扣分漏网）",
+          m.title);
+    check(strcmp(m.livery, "B-7777") != 0,
+          "不会把模块化涂装传给基础版 AICreate", m.livery);
+    g_sc.supports_modular = 1;
+    catalog_match_ex("B738", "CCA", "B-7777", "MAX 200", &m);
+    check(m.modular == 1 && strcmp(m.livery, "B-7777") == 0,
+          "2024 下同一条目仍可正常选中", m.title);
+
+    /* --- 19. 冷门机型 / 内置 41 条兜底 --- */
+    printf("\n[19] 内置兜底表（41 条）与冷门机型\n");
+    check(catalog_builtin_count() == 41, "内置表 41 条", NULL);
+    catalog_match("A60X", "ZZZ", "B-9999", &m);
+    check(m.found == 1 && m.title[0] != '\0',
+          "库外冷门机型仍返回可创建标题", m.title);
+    check(strstr(m.title, "Generic Airliner") != NULL,
+          "落到通用双发客机兜底", m.title);
+
+    /* --- 20. 偏好库门只数可创建条目 --- */
+    printf("\n[20] 偏好库首批条目门（空标题占位不算）\n");
+    {
+        char d[64];
+        int nfsltl = catalog_source_count(CAT_SRC_FSLTL);
+        snprintf(d, sizeof(d), "got=%d want=2", nfsltl);
+        check(nfsltl == 5,
+              "FSLTL 只算 5 条真实 FLTSIM 条目（livery.cfg 占位不入库）", d);
+    }
+    g_sc.supports_modular = 1;
+    {
+        int with_mod = catalog_source_count(CAT_SRC_OTHER);
+        g_sc.supports_modular = 0;
+        check(catalog_source_count(CAT_SRC_OTHER) < with_mod,
+              "2020 下模块化条目不计入可创建数", NULL);
+        g_sc.supports_modular = 1;
+    }
 
     /* 汇总 */
     printf("\n== 结果: %d 通过, %d 失败 ==\n", g_pass, g_fail);

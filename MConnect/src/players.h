@@ -114,6 +114,10 @@
  * 机型匹配缓存不动），回范围内自动重建。 */
 #define AI_DRAW_DIST_M       74080.0   /* 40 nm：绘制距离（创建门） */
 #define AI_DRAW_REMOVE_M     77784.0   /* 42 nm：移除阈值（创建门 + 滞回） */
+/* 本机位置新鲜度上限。断线后 g_flight 会停在最后一帧，实测常是 (0,0)
+ * 附近；此时距离门会把同机场的落地机组全判成超距 → 不建/被删。
+ * 超过这个时长（正常 20~50Hz 帧）就当本机位置不可用，**不启用距离门**。 */
+#define AI_LOCAL_POS_MAX_AGE 2.0
 
 /* 写入失效检测（冻结对象）。探针回包里有对象的真实位置；写入生效时它
  * 只落后毫秒级传输延迟（几十米）。持续偏离 = 对象被模拟器冻结（写入
@@ -202,6 +206,9 @@ typedef struct {
     double last_engine_write;   /* 引擎燃烧位上次下发时刻（周期重申）；
                                  * 探针回读漂移时清零 → 下一帧立刻重写 */
     double activated_at;        /* 对象分配时刻（出生沉降 AI_SPAWN_SETTLE） */
+    double release_sent;        /* 上次申请 AIReleaseControl 的时刻（0=未发） */
+    double released_at;         /* 移交成功时刻；宽限期以它为准（0=未成功） */
+    HRESULT release_hr;         /* 上次 AIReleaseControl 结果（失败则重试） */
     double last_rebuild;        /* 上次重建时刻（AI_REBUILD_MIN_GAP 防抖） */
 
     /* roster 缺席计数：客户端每秒推一次权威名单，连续 3 次不含该玩家
@@ -244,6 +251,9 @@ typedef struct {
     AiState state;
     DWORD   object_id;
     DWORD   create_request_id;   /* 创建时用的 RequestID，与回包配对 */
+    /* 连续「创建调用返回失败」次数（不是调用次数）：_EX1 → _EX1(空漆) →
+     * 基础版是**同一次**创建尝试，只在全部失败时 +1。对象被回收/写入失败
+     * 后的重建不消耗这个计数（否则暂态故障会吃满 60s 退避）。 */
     int     create_attempts;
     double  retry_at;            /* 下次允许重试的时间 */
     int     write_fail_logged;
@@ -340,6 +350,14 @@ DWORD players_next_request_id(void);
 
 /* 探针模式：--parts-probe 跳过机型目录等待门（窗口只有 12s）。 */
 void players_set_probe_mode(int on);
+
+/* 位置有效性判定（纯函数，单测直接调用）：
+ * 0,0 / NaN / Inf 都是"还没拿到真实位置"，不能拿去算距离门，更不能
+ * 把 AI 创建到几内亚湾。落地机组在机场附近时距离门才允许生效。 */
+int players_pos_usable(double lat, double lon);
+/* 本机位置是否可用于距离门：收到过帧、不过期、坐标有效。
+ * age 由调用方传 datadefs_frame_age()，便于单测直接覆盖陈旧场景。 */
+int players_local_pos_usable(int valid, double lat, double lon, double age);
 
 /* AI 部件/灯光写入能力探测结果（--parts-probe 用）。 */
 void players_parts_status(int* parts_writable, int* parts_tried,

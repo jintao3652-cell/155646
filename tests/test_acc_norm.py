@@ -94,7 +94,8 @@ class TestAccNorm(unittest.TestCase):
         """
         fsd = FsdSession.__new__(FsdSession)
         fsd._acfg_server_ok = True
-        self.assertEqual(fsd._acfg_targets(), ("@94836", "SERVER"))
+        # SERVER 在前：令牌不足时先保住站点 engines 的唯一来源
+        self.assertEqual(fsd._acfg_targets(), ("SERVER", "@94836"))
         fsd._acfg_server_ok = False          # 服务器拒绝后自动退回
         self.assertEqual(fsd._acfg_targets(), ("@94836",))
 

@@ -333,7 +333,7 @@ $CR<发送方>:<接收方>:<查询类型>[:应答数据...]
 | 子类型 | 报文 | 说明 |
 |---|---|---|
 | `PIR` | `#SB<呼号>:<目标>:PIR` | 请求机型信息 |
-| `PI` | `#SB<呼号>:<目标>:PI:GEN:EQUIPMENT=<机型>[:AIRLINE=<航司>][:LIVERY=<尾号或涂装>][:REG=<尾号>][:ENGINES=<数量>]` | 应答（`GEN` 现代格式） |
+| `PI` | `#SB<呼号>:<目标>:PI:GEN:EQUIPMENT=<机型>[:AIRLINE=<航司>][:LIVERY=<swift A id>][:ENGINES=<数量>][:REG=<尾号>]` | 应答（`GEN` 现代格式；**键顺序固定**，见下） |
 | `FSIPIR` | `#SB<呼号>:<目标>:FSIPIR:0:<航司>:<机型>::::::<组合类型>:<model>` | FSInn 请求（12 字段） |
 | `FSIPI` | `#SB<呼号>:<目标>:FSIPI:0:<航司>:<机型>::::::<组合类型>:<model>` | FSInn 应答 |
 
@@ -383,10 +383,15 @@ FSInn 格式字段序号（swift 解析只取 4、5、10、11）：
 > `FSIPIR`（FSInn），每个目标 30s 节流；收到应答后不再重复请求。`EQUIPMENT`
 > 会去掉 `/W` 之类尾流后缀再做 CSL 匹配。
 >
-> **`LIVERY` 放注册号（尾号），不放涂装码。** 原因：swift 收到 PI 后只保存
-> `EQUIPMENT/AIRLINE/LIVERY` 三个已知键，`REG=` 这类未知键会被丢弃，再转发给
-> 下一个请求者时尾号就丢了；把尾号塞进 `LIVERY` 才能穿透 swift 中继（
-> `ours → swift → 第三方`）。没有尾号时退回原涂装码，报文与旧版一致。
+> **`LIVERY` 放 swift 格式 `SWIFT_A<id>`，不放尾号**（2026-11-25 实锤）。
+> XFlySim 服务器从 `A<id>` 反查机型；曾把尾号塞进 `LIVERY` 试图"穿透 swift
+> 中继"，结果服务器解析不出机型 → **整条 aircraft 段被静默丢弃**，四字段
+> 全 null 且不回 `$ER`。2026-11-29 起 `LIVERY_INCLUDE_REGISTRATION` 默认
+> `False`，尾号只走 `REG=`，站点 registration 字段照常有值。
+>
+> **键顺序固定为 `EQUIPMENT, AIRLINE, LIVERY, ENGINES, REG`**：服务器对这组
+> 扩展键按位置取第 4 项当 engines。`ENGINES` 必须在 `LIVERY` 之后、`REG`
+> 之前；把 `REG` 插到中间会让第 4 槽变成尾号，转数字失败 → engines 恒 null。
 >
 > 接收侧判定规则（`_looks_like_registration`，与插件 `tail_like` 同规则）：
 > `REG=` 存在则直接采信；否则 `LIVERY` 归一化后按形态判定——
@@ -410,8 +415,11 @@ FSInn 格式字段序号（swift 解析只取 4、5、10、11）：
 > `EQUIPMENT`/`AIRLINE`/`LIVERY` 三个，但站点 `/pilots` JSON 的
 > `aircraft.engines` 字段对应它）。取值来自 X-Plane
 > `sim/aircraft/engine/acf_num_engines`（A333=2、B744=4、C172=1）；
-> 数量为 0/未知时整键省略——此时站点 JSON 表现为 `"engines": null`，
-> 与旧版行为一致。swift 解析时忽略该键，无害。
+> 数量为 0/未知时**仍发 `ENGINES=0`**（2026-11-29 修）：省略会让 `REG=`
+> 顶到第 4 槽，服务器转数字失败 → engines 恒 null，与"没上报"同症状。
+> `0` 在本协议里就是"未知"的约定值，后续 PI 更新可写回真值。台数由
+> `aircraft_db.resolve_engines()` 四级兜底（实测 → 机型库 → 机模名 →
+> 机型族）尽量消灭 0。swift 解析时忽略该键，无害。
 >
 > ⚠️ 历史坑：插件曾把尾号 dataref 写成 `acf_tailnumber`，而 X-Plane 实际叫
 > **`acf_tailnum`**。写错名字时 `XPLMFindDataRef` 返回 NULL，尾号永远读到空串，
