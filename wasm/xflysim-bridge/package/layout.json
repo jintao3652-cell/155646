@@ -1,0 +1,14 @@
+﻿{
+    "content":  [
+                    {
+                        "path":  "manifest.json",
+                        "size":  337,
+                        "date":  0
+                    },
+                    {
+                        "path":  "modules/xflysim-bridge.wasm",
+                        "size":  34222,
+                        "date":  0
+                    }
+                ]
+}
