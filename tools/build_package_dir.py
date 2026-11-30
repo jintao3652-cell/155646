@@ -172,46 +172,55 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--version", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--only", choices=["all", "client", "mconnect", "xconnect"],
+                    default="all",
+                    help="只重打某个组件（默认全部）。客户端正在运行时 "
+                         "XFlySimClient.exe 会被锁住，此时用 --only mconnect")
     args = ap.parse_args()
     v, out = args.version, Path(args.out)
+    want = args.only
+    built: list[str] = []
 
-    # client
-    d = out / f"client-{v}"
-    d.mkdir(parents=True, exist_ok=True)
-    _copy(ROOT / "dist/XFlySimClient.exe", d / "XFlySimClient.exe")
-    _copy(ROOT / "dist/XUpdate.exe", d / "XUpdate.exe")
-    _finish(d, v, client_readme(v))
+    if want in ("all", "client"):
+        d = out / f"client-{v}"
+        d.mkdir(parents=True, exist_ok=True)
+        _copy(ROOT / "dist/XFlySimClient.exe", d / "XFlySimClient.exe")
+        _copy(ROOT / "dist/XUpdate.exe", d / "XUpdate.exe")
+        _finish(d, v, client_readme(v))
+        built.append(f"client-{v}")
 
-    # mconnect
-    d = out / f"mconnect-{v}"
-    d.mkdir(parents=True, exist_ok=True)
-    _copy(ROOT / "MConnect/build/MConnect.exe", d / "MConnect.exe")
-    _copy(ROOT / "MConnect/build/MConnectConsole.exe", d / "MConnectConsole.exe")
-    wasm = ROOT / "wasm/xflysim-bridge/package"
-    # 必须先清空：留着上一版的文件（比如早先放进来的 README.md）会让
-    # layout.json 与目录不一致，MSFS 会当成无效包静默不加载。
-    community = d / "community/xflysim-bridge"
-    if community.exists():
-        shutil.rmtree(community)
-    for p in wasm.rglob("*"):
-        if p.is_file():
-            _copy(p, community / p.relative_to(wasm))
-    # README **不能**放进 community 目录：MSFS 的 layout.json 必须逐文件列全，
-    # 多一个未登记的文件包会静默不加载（layout 与目录不一致）。放到包根目录。
-    _copy(ROOT / "wasm/xflysim-bridge/README.md",
-          d / "xflysim-bridge-README.md")
-    probe = ROOT / "wasm/xflysim-bridge/probe"
-    _copy(probe / "probe.cpp", d / "tools/probe.cpp")
-    _copy(probe / "build/probe.exe", d / "tools/probe.exe")
-    _copy(probe / "build/SimConnect.dll", d / "tools/SimConnect.dll")
-    _finish(d, v, mconnect_readme(v))
+    if want in ("all", "mconnect"):
+        d = out / f"mconnect-{v}"
+        d.mkdir(parents=True, exist_ok=True)
+        _copy(ROOT / "MConnect/build/MConnect.exe", d / "MConnect.exe")
+        _copy(ROOT / "MConnect/build/MConnectConsole.exe", d / "MConnectConsole.exe")
+        wasm = ROOT / "wasm/xflysim-bridge/package"
+        # 必须先清空：留着上一版的文件（比如早先放进来的 README.md）会让
+        # layout.json 与目录不一致，MSFS 会当成无效包静默不加载。
+        community = d / "community/xflysim-bridge"
+        if community.exists():
+            shutil.rmtree(community)
+        for p in wasm.rglob("*"):
+            if p.is_file():
+                _copy(p, community / p.relative_to(wasm))
+        # README **不能**放进 community 目录：MSFS 的 layout.json 必须逐文件列全，
+        # 多一个未登记的文件包会静默不加载（layout 与目录不一致）。放到包根目录。
+        _copy(ROOT / "wasm/xflysim-bridge/README.md",
+              d / "xflysim-bridge-README.md")
+        probe = ROOT / "wasm/xflysim-bridge/probe"
+        _copy(probe / "probe.cpp", d / "tools/probe.cpp")
+        _copy(probe / "build/probe.exe", d / "tools/probe.exe")
+        _copy(probe / "build/SimConnect.dll", d / "tools/SimConnect.dll")
+        _finish(d, v, mconnect_readme(v))
+        built.append(f"mconnect-{v}")
 
-    # xconnect
-    d = out / f"xconnect-{v}"
-    d.mkdir(parents=True, exist_ok=True)
-    _copy(ROOT / "XConnect/build/XConnect.xpl", d / "XConnect.xpl")
-    _copy(ROOT / "XConnect/radio.json", d / "radio.json")
-    _finish(d, v, xconnect_readme(v))
+    if want in ("all", "xconnect"):
+        d = out / f"xconnect-{v}"
+        d.mkdir(parents=True, exist_ok=True)
+        _copy(ROOT / "XConnect/build/XConnect.xpl", d / "XConnect.xpl")
+        _copy(ROOT / "XConnect/radio.json", d / "radio.json")
+        _finish(d, v, xconnect_readme(v))
+        built.append(f"xconnect-{v}")
 
     # 总说明
     (out / f"README-{v}.txt").write_text(f"""XFlySim 打包产物 {v}
@@ -247,6 +256,8 @@ def main() -> int:
       Get-FileHash <文件> -Algorithm SHA256
 """, encoding="utf-8-sig")
     print(f"[+] 总说明 {out / f'README-{v}.txt'}")
+    if want != "all":
+        print(f"[i] 本次只重打: {', '.join(built)}（--only {want}）")
     return 0
 
 

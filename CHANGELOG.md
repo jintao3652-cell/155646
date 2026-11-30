@@ -13,7 +13,23 @@
   → 读回比对，返回码 0/1，可直接用在装机验收与 CI 里。不依赖机模。
   2026-11-30 真机（MSFS 2020 + Fenix A319）：`[√] 自检通过：写 4242 → 读回 4242`。
 
+- **2026-11-30 12:31：MSFS 2024（Steam 侧）同样 ready + 自检通过**，
+  同一份 wasm 在两版行为一致（模块日志：`module_init ver=0.0.2`、`SC_Open hr=0`、
+  `boot probe hr=0`、`recv[mconnect] "MF.SimVars.Set.4242 (>L:XFYSIM_SELFTEST)"`）。
+
+- **`build_package_dir.py --only client|mconnect|xconnect`**：只重打某个组件。
+  客户端正在运行时 `XFlySimClient.exe` 会被锁住导致整包失败，此前只能先关客户端；
+  现在可以只补打 mconnect / xconnect。
+
 ### Fixed
+
+- **2024 上 `--dump-wasm` 失败时打不出模块日志（2026-11-30，第十四轮）**。
+  日志落点随安装方式不同：Store 版在 `%LOCALAPPDATA%\Packages\<包>\LocalState\
+  packages\…`，而 Steam 侧 2024 在 `%APPDATA%\Microsoft Flight Simulator 2024\
+  WASM\MSFS2020\xflysim-bridge\work\`（子目录名仍是 MSFS2020 —— 2024 跑的还是
+  2020 那套 WASI host）。旧实现只查 LOCALAPPDATA，2024 一 failed 就"一个字都
+  打不出来"，看起来像模块没加载。现在 7 条候选路径全试，并按修改时间**取最新
+  那份**（两版日志会同时存在）；`--wasm-selftest` 失败时也会自动 dump 模块日志。
 
 - **命令区只有一格，同一帧发多条命令会静默丢命令（2026-11-30，第十三轮）**。
   `wasmbridge_poll` 原来每轮最多发 8 条，而 WASM 侧 Command 区是一格

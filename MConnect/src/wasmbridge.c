@@ -635,29 +635,64 @@ static int wasm_log_is_key(const char* s) {
 }
 
 void wasmbridge_dump_module_log(void) {
-    static const char* kPkgs[] = {
-        "Microsoft.FlightSimulator_8wekyb3d8bbwe",   /* MSFS 2020 */
-        "Microsoft.Limitless_8wekyb3d8bbwe",         /* MSFS 2024 */
+    /* 模块日志落点随安装方式变化，两条根路径都要试：
+     *   MS Store（2020/2024）  %LOCALAPPDATA%\Packages\<包>\LocalState\packages\<模块>\…
+     *   Steam / 非打包（2024） %APPDATA%\Microsoft Flight Simulator 2024\WASM\MSFS2020\<模块>\…
+     * 2026-11-30 实测：2024（Steam 侧）的日志就在 APPDATA 那条，且子目录名是
+     * **MSFS2020**（2024 仍在跑 2020 那套 WASI host）。旧实现只查 LOCALAPPDATA，
+     * 于是 2024 一失败就"一个字都打不出来"，看起来像模块没加载。
+     *
+     * 多处都有日志时按修改时间取**最新**那份：2020 和 2024 的日志会同时存在，
+     * 取错就会拿另一个模拟器的日志去解释这次的失败。 */
+    static const char* kTpl[] = {
+        "%s\\Packages\\Microsoft.FlightSimulator_8wekyb3d8bbwe\\LocalState\\packages"
+        "\\xflysim-bridge\\work\\xflysim-bridge.log",
+        "%s\\Packages\\Microsoft.FlightSimulator_8wekyb3d8bbwe\\LocalState\\packages"
+        "\\xflysim-bridge\\xflysim-bridge.log",
+        "%s\\Packages\\Microsoft.Limitless_8wekyb3d8bbwe\\LocalState\\packages"
+        "\\xflysim-bridge\\work\\xflysim-bridge.log",
+        "%s\\Packages\\Microsoft.Limitless_8wekyb3d8bbwe\\LocalState\\packages"
+        "\\xflysim-bridge\\xflysim-bridge.log",
+        "%s\\Microsoft Flight Simulator 2024\\WASM\\MSFS2020\\xflysim-bridge\\work"
+        "\\xflysim-bridge.log",
+        "%s\\Microsoft Flight Simulator 2024\\WASM\\MSFS2024\\xflysim-bridge\\work"
+        "\\xflysim-bridge.log",
+        "%s\\Microsoft Flight Simulator\\WASM\\MSFS2020\\xflysim-bridge\\work"
+        "\\xflysim-bridge.log",
     };
-    const char* la = getenv("LOCALAPPDATA");
+    const char* roots[2];
+    char best[MAX_PATH];
     char path[MAX_PATH];
     char line[512];
-    int pi, si, total = 0, shown = 0;
+    int ri, ti, total = 0, shown = 0;
     FILE* f = NULL;
+    WIN32_FILE_ATTRIBUTE_DATA best_attr;
+    int have_best = 0;
 
-    if (!la) return;
-    path[0] = '\0';
-    for (pi = 0; pi < (int)(sizeof(kPkgs) / sizeof(kPkgs[0])) && !f; pi++) {
-        static const char* kSub[] = {
-            "\\LocalState\\packages\\xflysim-bridge\\work\\xflysim-bridge.log",
-            "\\LocalState\\packages\\xflysim-bridge\\xflysim-bridge.log",
-        };
-        for (si = 0; si < (int)(sizeof(kSub) / sizeof(kSub[0])) && !f; si++) {
-            snprintf(path, sizeof(path), "%s\\Packages\\%s%s", la, kPkgs[pi], kSub[si]);
-            f = fopen(path, "rb");
+    roots[0] = getenv("LOCALAPPDATA");
+    roots[1] = getenv("APPDATA");
+    best[0] = '\0';
+    memset(&best_attr, 0, sizeof(best_attr));
+
+    for (ri = 0; ri < 2; ri++) {
+        if (!roots[ri]) continue;
+        for (ti = 0; ti < (int)(sizeof(kTpl) / sizeof(kTpl[0])); ti++) {
+            WIN32_FILE_ATTRIBUTE_DATA a;
+            char cand[MAX_PATH];
+            snprintf(cand, sizeof(cand), kTpl[ti], roots[ri]);
+            if (!GetFileAttributesExA(cand, GetFileExInfoStandard, &a)) continue;
+            if (have_best &&
+                CompareFileTime(&a.ftLastWriteTime, &best_attr.ftLastWriteTime) <= 0)
+                continue;
+            snprintf(best, sizeof(best), "%s", cand);
+            best_attr = a;
+            have_best = 1;
         }
     }
+    if (!have_best) return;
+    f = fopen(best, "rb");
     if (!f) return;
+    snprintf(path, sizeof(path), "%s", best);
 
     while (fgets(line, sizeof(line), f)) total++;
     fclose(f);

@@ -2,8 +2,9 @@
 
 - 日期：2026-11-30
 - 范围：自研 `xflysim-bridge`（WASM 模块）+ `MConnect` 客户端 WASM 通道
-- 结论：**MSFS 2020 真机全通** —— `WASM 桥状态: ready（通道前缀 XFlySimBridge.*）`，
-  模块版本 `0.0.2`，端到端自检（写 LVar → 读回）连续三次通过。
+- 结论：**MSFS 2020 与 2024 均已真机打通** —— `WASM 桥状态: ready（通道前缀
+  XFlySimBridge.*）`，模块版本 `0.0.2`，端到端自检（写 LVar → 读回）在两版上
+  都连续通过。
 - 产物：`xflysim-bridge.wasm` 70,628 B / sha256 前缀 `b2af3701`（本次 wasm 未改动，
   修复全在客户端侧与构建记录）；`MConnect.exe` / `MConnectConsole.exe` 已重建并重打包。
 
@@ -61,6 +62,22 @@
 - **修法**：就绪后补问 `MF.Version.Get`；`wasmbridge_shutdown()` 同时清空版本缓存
   （否则换机或重启模拟器后，日志会一直报上次的版本号，比不给更误导）。
 
+### 3.4 2024 的模块日志路径不同 → failed 时一个字都打不出来
+
+- **现象**：2024 上跑 `--dump-wasm` 若失败，控制台里没有 `--- wasm/…log ---`
+  段，看起来像"模块根本没加载"。
+- **根因**：模块日志落点随安装方式变化。Store 版 2020/2024 在
+  `%LOCALAPPDATA%\Packages\<包>\LocalState\packages\xflysim-bridge\work\`，
+  而 Steam 侧 2024 在 `%APPDATA%\Microsoft Flight Simulator 2024\WASM\MSFS2020\
+  xflysim-bridge\work\`（子目录名仍是 **MSFS2020**：2024 跑的还是 2020 那套
+  WASI host）。旧实现只查 LOCALAPPDATA 那一组。
+- **修法**：候选路径扩到 7 条（两个根 × Store/Steam、`work\` 与模块根），
+  并在多处都存在时按 `ftLastWriteTime` **取最新那份** —— 两版日志会同时存在，
+  取错就会拿另一个模拟器的日志去解释这次的失败。
+- **验证**：本机 2020 日志 10:45、2024 日志 12:32，选路结果指向 2024 那份。
+- 顺带：自检失败时也会自动 dump 模块日志（此前只在 `--dump-wasm` 的 FAILED
+  分支里打）。
+
 ## 4. 新增能力：`--wasm-selftest`
 
 `ready` 只证明 `MF.Clients.Add` 的 `Finished` 回包到了（注册握手成功），并不证明
@@ -96,6 +113,29 @@ wasm: 注册完成，独立通道就绪（state=ready）
 
 **10:20 发布包内复验**：`G:\XFlySim-Client\打包\mconnect-0.0.2` 下同命令同样通过。
 
+**12:31 MSFS 2024（Steam 侧）**
+
+```
+  模拟器: MSFS 2024（模块化机型支持: 是）
+  WASM 桥状态: ready（通道前缀 XFlySimBridge.*）
+  WASM 模块版本: 0.0.2
+[√] 自检通过：写 4242 → 读回 4242（RPN 执行 + 变量回读双向可用）
+```
+
+2024 的模块日志同样干净（`%APPDATA%\Microsoft Flight Simulator 2024\WASM\MSFS2020\
+xflysim-bridge\work\xflysim-bridge.log`）：
+
+```
+module_init enter ver=0.0.2 log=work/xflysim-bridge.log
+SC_Open hr=0 handle=2727700791424
+subscribe Frame(id=1) hr=0 / subscribe FlightLoaded(id=0) hr=0
+boot probe "XFYSIM-BOOT ok ver=0.0.2" hr=0
+recv[mconnect] "MF.SimVars.Set.4242 (>L:XFYSIM_SELFTEST)"
+recv[mconnect] "MF.SimVars.Add.(L:XFYSIM_SELFTEST)"
+```
+
+即：同一份 wasm、同一套协议在 2020 与 2024 上行为一致。
+
 ## 6. 影响面与兼容性
 
 - **协议**：仍是 MobiFlight `MF.*` 文本协议，`MConnect` 与 MobiFlight WASM Module
@@ -104,7 +144,7 @@ wasm: 注册完成，独立通道就绪（state=ready）
   MobiFlight Connector 不再被我们退出时打断。
 - **机模无关**：自检只用自造 LVar；档案层的 RPN 写入路径不变，只是命令发送节奏
   从"爆发"改成"每帧一条"。
-- **未验证**：MSFS 2024 侧（同一份 wasm，2020 已全通）。
+- **2020 与 2024 均已真机验证**（2024 为 Steam 侧安装，日志落点不同，见 3.4）。
 
 ## 7. 测试
 
@@ -112,13 +152,12 @@ wasm: 注册完成，独立通道就绪（state=ready）
 |---|---|
 | `MConnect/build/wasmbridge_test.exe` | 60 项全过（新增：一次一条、版本补问、shutdown 不清零全局上限） |
 | `ctest`（MConnect） | 10/10 |
-| `tests/test_wasm_bridge_contract.py` | 39 项全过（新增 4 条契约：命令区一次一条、版本补问、`MAX_VARS_PER_FRAME` 不清零、自检闭环存在） |
+| `tests/test_wasm_bridge_contract.py` | 40 项全过（新增 5 条契约：命令区一次一条、版本补问、`MAX_VARS_PER_FRAME` 不清零、自检闭环存在、模块日志覆盖 2024 落点） |
 | 全量 Python | 453 项全过 |
 
 ## 8. 已知遗留
 
-1. MSFS 2024 真机验证（进飞行后跑 `--wasm-selftest`）。
-2. 深度机模（Fenix 应答机等）实测写一次真实控件，确认档案层 RPN 生效。
+1. 深度机模（Fenix 应答机等）实测写一次真实控件，确认档案层 RPN 生效。
 
 ## 附录：同期在途改动（非本项目，同批提交）
 

@@ -1637,6 +1637,12 @@ int main(int argc, char** argv) {
             xc_infof("[x] 自检失败：写入 %.0f，读回 %.0f（RPN 未生效）",
                      kWant, got);
         }
+        if (!pass) {
+            /* 自检失败必须给出模块侧证据：命令到没到、RPN 有没有被执行、
+             * 异常码是多少，全在模块日志里（2020 与 2024 落点不同，由
+             * wasmbridge_dump_module_log 自己挑最新那份）。 */
+            wasmbridge_dump_module_log();
+        }
         wasmbridge_shutdown();
         sc_close();
         return pass ? 0 : 1;

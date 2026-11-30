@@ -457,6 +457,24 @@ class TestCommandPacingAndVersion(unittest.TestCase):
         self.assertIn("wasmbridge_exec_rpn(rpn)", src)
         self.assertIn("wasmbridge_get_value(0, &got)", src)
 
+    def test_module_log_lookup_covers_2024_install_paths(self):
+        """模块日志落点随安装方式不同，2024 不在 LOCALAPPDATA\\Packages 下。
+
+        2026-11-30 实测：Steam 侧 MSFS 2024 的日志在
+        `%APPDATA%\\Microsoft Flight Simulator 2024\\WASM\\MSFS2020\\<模块>\\work\\`，
+        子目录名仍是 MSFS2020（2024 跑的还是 2020 那套 WASI host）。旧实现只查
+        LOCALAPPDATA，2024 一 failed 就一个字都打不出来，看起来像模块没加载。
+        """
+        src = read("MConnect/src/wasmbridge.c")
+        seg = src[src.index("void wasmbridge_dump_module_log(void)"):]
+        seg = seg[:seg.index("void wasmbridge_dump_module_log(void)") + 4000]
+        self.assertIn("APPDATA", seg)
+        self.assertIn("Microsoft Flight Simulator 2024", seg)
+        self.assertIn("WASM", seg)
+        # 两个模拟器的日志会同时存在，必须按时间挑最新那份
+        self.assertIn("CompareFileTime", seg)
+        self.assertIn("GetFileAttributesExA", seg)
+
     def test_max_vars_setting_is_restored_and_never_zeroed(self):
         """MAX_VARS_PER_FRAME 是**模块全局**设置，不是客户端私有开关。
 

@@ -297,7 +297,8 @@ boot probe "XFYSIM-BOOT ok ver=0.0.2" hr=0
 自检探针写入成功。**这份日志本身也证明了 WASI 文件写入在该宿主里是可用的。**
 
 **已全通**：`--dump-wasm` 报 `ready`、前缀是 `XFlySimBridge.*`，
-端到端自检（写 LVar 再读回）通过。详见下面 10:05 / 10:13 两段实测。
+端到端自检（写 LVar 再读回）通过。**2020 与 2024 均已真机验证**。详见下面
+10:05 / 10:13 / 12:31 三段实测。
 
 ### 2026-11-30 09:26 实测：客户端侧已通（回退前缀）
 
@@ -362,6 +363,27 @@ register("mconnect") slot=1 lvars=1004 cmd=1005 rsp=1006
 这一条才真正证明 RPN 通道可用：`ready` 只说明注册握手成功，不说明命令区
 能写、RPN 会被执行、LVars 数组能读回。
 
+### 2026-11-30 12:31 实测：MSFS 2024（Steam 侧）同样通过
+
+```
+  模拟器: MSFS 2024（模块化机型支持: 是）
+  WASM 桥状态: ready（通道前缀 XFlySimBridge.*）
+  WASM 模块版本: 0.0.2
+[√] 自检通过：写 4242 → 读回 4242（RPN 执行 + 变量回读双向可用）
+```
+
+同一份 wasm、同一套协议，2020 与 2024 行为一致。**但 2024 的模块日志落点不同**：
+
+| 安装方式 | 日志路径 |
+|---|---|
+| MS Store（2020 / 2024） | `%LOCALAPPDATA%\Packages\<包>\LocalState\packages\xflysim-bridge\work\xflysim-bridge.log` |
+| **Steam 侧 2024（实测）** | `%APPDATA%\Microsoft Flight Simulator 2024\WASM\MSFS2020\xflysim-bridge\work\xflysim-bridge.log` |
+
+注意 2024 的子目录名仍是 **MSFS2020**（2024 跑的还是 2020 那套 WASI host）。
+`--dump-wasm` 现在会把这 7 条候选都试一遍，并在多处都存在时**取修改时间最新
+的那份**（两版日志会同时存在，取错就会拿另一个模拟器的日志解释这次失败）；
+自检失败时也会自动 dump 模块日志。
+
 ### 本轮新增的两个坑（都不报错，只表现为"读不到值"）
 
 | 坑 | 现象 | 原因与修法 |
@@ -378,9 +400,8 @@ register("mconnect") slot=1 lvars=1004 cmd=1005 rsp=1006
 3. 应报 `WASM 桥状态: ready（通道前缀 XFlySimBridge.*）`，日志里有
    `recv[XFlySimBridge] cb=… avail=… "MF.Clients.Add.mconnect"`
 4. 同一目录跑 `MConnectConsole.exe --wasm-selftest`，应打出
-   `[√] 自检通过：写 4242 → 读回 4242`（2020 已通过）
+   `[√] 自检通过：写 4242 → 读回 4242`（2020 / 2024 均已通过）
 5. 对一台只暴露 LVar 的深度机模（如 Fenix 应答机）做一次写入，确认生效
-6. **MSFS 2024 侧仍待验证**（同一份 wasm，2020 已验证）
 
 ### `failed` 的排查顺序
 
