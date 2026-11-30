@@ -58,6 +58,45 @@ def current_log_path() -> str:
     return getattr(_FSD_LOG, "path", os.path.join(LOG_DIR, "xflysim.log"))
 
 
+# 单实例保护：两个客户端同时在线会各自拉起 MConnect、各自推 roster，
+# SimConnect 侧看到两轮 create/remove，他机模型反复删建、加载不连贯。
+# 用 Windows 命名互斥锁（Local\\ 按会话隔离，进程退出自动释放），
+# 重复启动时只写一行日志后直接退出，不创建窗口、不连 FSD。
+_SINGLE_INSTANCE_HANDLE = None
+_SINGLE_INSTANCE_NAME = f"Local\\XFlySimClient-SingleInstance-{CLIENT_VERSION}"
+
+
+def acquire_single_instance() -> bool:
+    """抢到单实例锁返回 True；已有实例在跑则写日志并返回 False。"""
+    global _SINGLE_INSTANCE_HANDLE
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = (
+            wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_NAME)
+        if not handle:
+            return True  # 建锁失败不应阻断启动
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            try:
+                _FSD_LOG.write(format_log_line(
+                    "WARN", "[single-instance] 已有 XFlySimClient 在运行，"
+                            "本次启动已退出") + "\n")
+            except OSError:
+                pass
+            return False
+        _SINGLE_INSTANCE_HANDLE = handle  # 持有到进程退出，防止被 GC 释放
+        return True
+    except Exception:
+        return True  # 非 Windows / ctypes 异常：降级为不保护
+
+
 def _validate(cfg: AppConfig) -> list[str]:
     missing = []
     if not cfg.callsign.strip():
@@ -953,6 +992,8 @@ def _apply_window_icon_async(ico: str) -> None:
 
 
 def run_web(debug: bool = False) -> None:
+    if not acquire_single_instance():
+        return
     from _noise import suppress_noise
     suppress_noise()
     if not os.path.exists(WEBUI_DIST):

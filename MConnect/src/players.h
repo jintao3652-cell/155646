@@ -122,11 +122,17 @@
  * 超过这个时长（正常 20~50Hz 帧）就当本机位置不可用，**不启用距离门**。 */
 #define AI_LOCAL_POS_MAX_AGE 2.0
 
-/* 写入失效检测（冻结对象）。探针回包里有对象的真实位置；写入生效时它
- * 只落后毫秒级传输延迟（几十米）。持续偏离 = 对象被模拟器冻结（写入
- * S_OK 但不动），旧探针只检测"死对象"（无回包），冻结对象会永远残留
- * 在出生点（实测 CSN7556 卡在 ZBAA，机组已飞走）。 */
-#define AI_DRIFT_MAX_DEG     0.01  /* 度：回读偏离写入值超过此值算"未生效"（≈1km） */
+/* 写入失效检测（冻结对象）。判据是**运动**而不是绝对偏差：渲染点自带
+ * RENDER_DELAY（1.5~8s）网络滞后，MSFS AI 对象跟随写入流又有数秒追点
+ * 滞后，巡航机型的回读常态偏差就有 1~3km —— 固定 1km 偏差阈值对任何
+ * 巡航机型都是全量误报（实测 3 架战斗机 10s 一轮删建循环，模型 LOD/
+ * 贴图反复重载、引擎声每轮从头起播）。能区分"冻结"的是推进量：追踪中
+ * 的对象每个探针窗自推进 ≈ 渲染点推进（与滞后大小无关），被冻结的
+ * 对象推进 ≈ 0 而渲染点照跑，偏差每窗扩大一格。 */
+#define AI_DRIFT_MAX_M        600.0 /* 米：回读偏离渲染点超过此值才有嫌疑 */
+#define AI_DRIFT_MIN_ADV_M    80.0  /* 米：探针窗内渲染点推进低于此值
+                                       * （≈40m/s：滑行/停机/低速抖动）不做判据 */
+#define AI_DRIFT_MOTION_RATIO 0.5   /* 回读自推进 < 渲染点推进×此值 = 对象没跟上 */
 #define AI_DRIFT_REBUILD_STRIKES 2  /* 连续命中次数（≈4s）：判定写入失效并重建 */
 /* 位置漂移的检测宽限比部件短：控制权移交即使需要 8s 才能稳定，
  * 探针每 2s 一次，连续 2 次命中就能在 ~4s 内发现"写入完全无效"的冻结
@@ -135,6 +141,19 @@
 /* AIReleaseControl 宽限期：部件/灯光/引擎/呼号在移交完成前写入会被
  * 静默丢弃，8s 后统一作废去重状态全量重发。 */
 #define AI_RELEASE_GRACE_SEC 8.0
+
+/* 创建请求发出后等 ASSIGNED_OBJECT_ID 的上限。正常回包是毫秒级；超过这个
+ * 时间还停在 PENDING 且没有 object_id，说明创建请求被模拟器吞了（title 无效、
+ * 管道半断、对象上限）。旧实现没有超时，PENDING 既不重试也不清理，机组
+ * 永远没有模型；只能靠 FSD 重连清空玩家表才会再试。 */
+#define AI_PENDING_TIMEOUT_SEC 6.0
+
+/* 创建被"外部条件"挡住的原因（不是机型匹配失败）。条件恢复时必须清掉
+ * retry_at/退避并立即重试，否则进港机组要等完 30s 退避才出现。 */
+#define AI_BLOCK_NONE       0
+#define AI_BLOCK_NO_POS     1   /* 还没有可用位置（0,0/NaN/首包未到） */
+#define AI_BLOCK_RANGE      2   /* 在本机 40nm 绘制门外 */
+#define AI_BLOCK_LOCAL_POS  3   /* 本机位置尚不可用（桥刚连/数据停滞） */
 
 /* 灯光同步哨兵：对象新建后必须先全量下发一次真实状态。
  * 旧实现把"已发送状态"初始化成 0，对端灯全灭时 0==0 → 一次事件都不发，
@@ -209,6 +228,9 @@ typedef struct {
     double lights_refresh_at;   /* OFF→ON 刷新的点亮时刻（vPilot 2.8.4：
                                  * 创建 5s 后全灭、0.1s 后点亮真实状态）*/
     double last_range_log;      /* 上次"绘制距离外"节流日志时刻 */
+    int    create_blocked;      /* AI_BLOCK_*：上次因何没创建（0=未挡） */
+    double last_block_log;      /* 创建被挡原因日志节流 */
+    double pending_since;       /* 创建请求发出时刻（PENDING 超时用） */
     double last_conv_ts;        /* 上次误差收敛步的时刻（帧率无关指数收敛） */
     double last_engine_write;   /* 引擎燃烧位上次下发时刻（周期重申）；
                                  * 探针回读漂移时清零 → 下一帧立刻重写 */
@@ -228,7 +250,12 @@ typedef struct {
     double probe_sent;
     int    probe_alive_seen;    /* 累计收到的回包数（诊断） */
     int    obj_deaths;          /* 探针判定对象死亡次数（诊断） */
-    int    drift_strikes;       /* 连续"回读偏离写入值"次数（冻结检测） */
+    int    drift_strikes;       /* 连续"对象没跟上"次数（冻结检测） */
+    int    drift_ref_valid;     /* 探针窗基线有效（渲染点+回读快照已建立） */
+    double drift_ref_lat;       /* 上窗回包时刻的渲染点（算期望推进） */
+    double drift_ref_lon;
+    double drift_rb_lat;        /* 上窗回读位置（算实际推进） */
+    double drift_rb_lon;
     unsigned eng_rb_drift;      /* 累计"燃烧位回读 ≠ 想写值"次数（诊断 +
                                  * ≥AI_ENGINE_EVT_DRIFT 时升级 K 事件兜底） */
     unsigned light_rb_drift;    /* 累计"灯光掩码回读 ≠ 想写值"次数（诊断） */

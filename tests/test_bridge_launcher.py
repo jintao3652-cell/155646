@@ -56,6 +56,31 @@ class TestBridgeLauncher(unittest.TestCase):
         self.assertIn("app_base_dir()", block)
         self.assertNotIn("dirname(os.path.dirname", block)
 
+    def test_webapp_has_single_instance_guard(self):
+        """两个客户端双开会各自拉起 MConnect → roster 双推、AI 反复删建。
+
+        Windows 命名互斥锁必须在建窗口前抢；锁句柄要全局持有，不能
+        被 GC 释放；重复启动只记日志、不连 FSD。"""
+        code = read("webapp.py")
+        self.assertIn("def acquire_single_instance()", code)
+        fn = code[code.index("def acquire_single_instance()"):
+                  code.index("def _validate(", code.index(
+                      "def acquire_single_instance()"))]
+        self.assertIn("CreateMutexW", fn)
+        self.assertIn("_SINGLE_INSTANCE_NAME", fn)
+        self.assertIn("Local\\\\XFlySimClient-SingleInstance-", code)
+        self.assertIn("183", fn, "ERROR_ALREADY_EXISTS 必须识别为已有实例")
+        self.assertIn("_SINGLE_INSTANCE_HANDLE = handle", fn,
+                      "句柄必须全局持有到进程退出")
+        self.assertIn("[single-instance]", fn)
+
+        run = code[code.index("def run_web("):code.index("if __name__ ==")]
+        self.assertLess(run.index("acquire_single_instance()"),
+                        run.index("webview.create_window"),
+                        "必须先判单实例再建窗口")
+        self.assertLess(run.index("acquire_single_instance()"),
+                        run.index("suppress_noise()"))
+
     def test_find_exe_tolerates_parent_dir_passed_by_mistake(self):
         from xfly_client.bridge_launcher import BridgeLauncher
         with tempfile.TemporaryDirectory() as tmp:

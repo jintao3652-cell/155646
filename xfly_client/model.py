@@ -77,6 +77,7 @@ class PlayerTrack:
     nose_gear_deg: float = 0.0   # 前轮转角（对端 `^` 携带，驱动 CSL 前轮）
     model_requested: bool = False
     info_answered: bool = False   # 已收到 PI/FSIPI 应答（不再重复请求机型）
+    has_pos: bool = False         # 是否收到过真实位置（无效→有效要立即推 OPD）
     aircraft: str = ""      # 机型 ICAO；空 = 尚未识别（不猜默认机型，避免全员 A320）
     family: str = ""
     airline: str = ""       # 航司/涂装码（PI AIRLINE 优先）
@@ -543,15 +544,34 @@ class NetworkModel:
             self.on_roster_changed()
         self.push_roster()  # 立即通知插件清空场景
 
+    def _notify_roster_changed(self, immediate: bool = False) -> None:
+        """roster 结构变化：通知界面，并可选立即推一次 OPD。
+
+        位置/姿态的 20~50Hz 更新不在这里推（1Hz `_push_loop` 足够，避免
+        每包序列化整份名单）。只有「新玩家 / 位置首次有效 / 机型首次到达 /
+        玩家离开」这类结构变化才立即推，保证进港机组不必等下一 tick，
+        更不必重连 FSD。桥未连时 push_roster 自己记 dirty，重连补发。
+        """
+        if self.on_roster_changed:
+            self.on_roster_changed()
+        if immediate:
+            try:
+                self.push_roster()
+            except Exception as exc:
+                self._log(f"{self._bridge_tag()} roster 即时推送失败: {exc}")
+
     # ---------- FSD 包处理 ----------
 
     def _on_fsd_packet(self, p: ParsedPacket) -> None:
         changed = False
+        roster_structure_changed = False
 
         if p.kind == "%":
             atc = try_get_atc_position(p)
             if atc is not None and _valid_callsign(atc.callsign):
                 with self._gate:
+                    if atc.callsign not in self._atc:
+                        roster_structure_changed = True
                     self._atc[atc.callsign] = atc
                     self._atc_last_seen[atc.callsign] = time.monotonic()
                 changed = True
@@ -579,11 +599,17 @@ class NetworkModel:
                         self._roster_ghost_logged = False
                         if tr is None:
                             tr = PlayerTrack(callsign=pp.callsign)
+                        had_pos = tr.has_pos
                         # @ 与 #SB VI 携带地速；^/#SL/#ST 只有位置/姿态，保留上次值
                         overwrite_gs = p.kind in ("@", "#SB")
                         _update_from_pbh(tr, pp, overwrite_gs=overwrite_gs)
                         self._players[pp.callsign] = tr
                         self._pl_last_seen[pp.callsign] = time.monotonic()
+                        # 新玩家或"位置从无效→有效"：立即推 OPD。进港机组
+                        # 首包常只有位置没有机型，随后 PI 才到；两次都必须
+                        # 立即让插件建/重建，否则只能等 1Hz tick 甚至重连。
+                        if not had_pos:
+                            roster_structure_changed = True
                         if not tr.model_requested:
                             tr.model_requested = True
                             fsd = self.fsd
@@ -595,16 +621,20 @@ class NetworkModel:
 
         elif p.kind == "#DP":
             with self._gate:
-                self._players.pop(p.from_, None)
+                removed = self._players.pop(p.from_, None) is not None
                 self._pl_last_seen.pop(p.from_, None)
                 self._pl_first_seen.pop(p.from_, None)
             changed = True
+            if removed:
+                roster_structure_changed = True
 
         elif p.kind == "#DA":
             with self._gate:
-                self._atc.pop(p.from_, None)
+                removed = self._atc.pop(p.from_, None) is not None
                 self._atc_last_seen.pop(p.from_, None)
             changed = True
+            if removed:
+                roster_structure_changed = True
 
         elif p.kind == "#AP":
             # #AP<呼号>:SERVER:<cid>:<pw>:<rating>:<rev>:<sim>:<真实姓名>
@@ -619,6 +649,7 @@ class NetworkModel:
                         self._players[p.from_] = tr
                         self._pl_first_seen[p.from_] = time.monotonic()
                         changed = True
+                        roster_structure_changed = True
                     if real:
                         tr.real_name = real
                     self._pl_last_seen[p.from_] = time.monotonic()
@@ -631,8 +662,8 @@ class NetworkModel:
             reason = ":".join(p.flds)
             self._log(f"[fsd] killed by admin: {reason}")
 
-        if changed and self.on_roster_changed:
-            self.on_roster_changed()
+        if changed:
+            self._notify_roster_changed(immediate=roster_structure_changed)
 
     # ---------- 机型信息 ----------
 
@@ -710,9 +741,11 @@ class NetworkModel:
 
         if not equipment and not airline and not registration:
             return
+        identity_changed = False
         with self._gate:
             tr = self._players.get(from_callsign)
             if tr is not None:
+                before = (tr.aircraft, tr.airline, tr.registration, tr.family)
                 if equipment:
                     tr.aircraft = equipment
                 if family:
@@ -725,9 +758,15 @@ class NetworkModel:
                     tr.registration = registration
                 tr.info_answered = True
                 self._pl_last_seen[from_callsign] = time.monotonic()
+                identity_changed = before != (
+                    tr.aircraft, tr.airline, tr.registration, tr.family)
         self._log(f"[fsd] plane info from {from_callsign}: {equipment or '-'} "
                   f"({family or '-'}, {airline or '-'}, livery={livery or '-'}, "
                   f"reg={registration or '-'})")
+        # 机型首次到达 / 航司尾号变化：MConnect 侧可能已按"无机型"失败退避，
+        # 必须立即重推一份带身份的 OPD，清掉它的重试退避。
+        if identity_changed:
+            self._notify_roster_changed(immediate=True)
 
     def _on_aircraft_config_received(self, sender: str, config: dict) -> None:
         """远端机模配置（$CQ:@94836:ACC）：合并部件，供 CSL 渲染灯光/襟翼等。
@@ -790,6 +829,8 @@ class NetworkModel:
             self._pl_last_seen[from_callsign] = time.monotonic()
         self._log(f"[fsd] flight plan from {from_callsign}: "
                   f"{dep or '?'}->{dest or '?'} ({aircraft or '-'})")
+        if aircraft:
+            self._notify_roster_changed(immediate=True)
 
     # ---------- 后台循环 ----------
 
@@ -810,8 +851,9 @@ class NetworkModel:
                         self._pl_last_seen.pop(cs, None)
                         self._pl_first_seen.pop(cs, None)
                         changed = True
-            if changed and self.on_roster_changed:
-                self.on_roster_changed()
+            if changed:
+                # 清理超时玩家属于结构变化：立即推空位，别让模型多挂 1s。
+                self._notify_roster_changed(immediate=True)
 
     # ---------- roster 推送（→ 插件渲染 CSL） ----------
 
@@ -1322,6 +1364,7 @@ def _update_from_pbh(tr: PlayerTrack, pp: PilotPositionData,
                      overwrite_gs: bool = True) -> None:
     tr.lat = pp.lat
     tr.lon = pp.lon
+    tr.has_pos = True
     tr.alt_ft = pp.alt_ft
     if overwrite_gs:
         tr.gs_kt = pp.gs_kt

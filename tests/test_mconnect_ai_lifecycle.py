@@ -293,11 +293,19 @@ class AiObjectLifecycleTest(unittest.TestCase):
         self.assertIn("on_fsd_unexpected_disconnect", body)
 
     def test_frozen_object_rebuild(self):
-        """探针回包位置持续偏离写入值 → 重建（冻结对象残影）。
+        """探针运动判据：渲染点推进而回读原地 → 重建（冻结对象残影）。
 
         旧探针只检测"死对象"（无回包）；被模拟器冻结的 AI（写入 S_OK 但
-        不动）会永远残留在出生点 —— 机组已飞走，模型还卡在原机场。"""
-        self.assertIn("AI_DRIFT_MAX_DEG", self.header)
+        不动）会永远残留在出生点 —— 机组已飞走，模型还卡在原机场。
+        但判据必须是推进量对比而不是固定偏差阈值：渲染点自带网络滞后
+        （RENDER_DELAY 1.5~8s），MSFS AI 对象跟随写入流又有追点滞后，
+        巡航机型常态偏差就有 1~3km —— 固定 1km 阈值把快速机型打成
+        删建循环（2026-11-29 模型加载不连贯的根因）。"""
+        self.assertIn("AI_DRIFT_MAX_M", self.header)
+        self.assertIn("AI_DRIFT_MIN_ADV_M", self.header)
+        self.assertIn("AI_DRIFT_MOTION_RATIO", self.header)
+        self.assertNotIn("AI_DRIFT_MAX_DEG", self.header,
+                         "固定偏差阈值已废弃：对巡航机型全量误报")
         self.assertIn("AI_DRIFT_REBUILD_STRIKES", self.header)
         self.assertIn("drift_strikes", self.players)
         start = self.players.index("void players_on_probe_reply")
@@ -305,6 +313,10 @@ class AiObjectLifecycleTest(unittest.TestCase):
         body = self.players[start:end]
         self.assertIn("AI_DRIFT_REBUILD_STRIKES", body,
                       "漂移诊断必须触发重建而不只是打日志")
+        self.assertIn("AI_DRIFT_MOTION_RATIO", body,
+                      "必须按推进量对比判冻结（固定偏差阈值误报巡航机）")
+        self.assertIn("AI_DRIFT_MIN_ADV_M", body,
+                      "慢速窗必须豁免（滑行/停机不做判据）")
 
     def test_guessed_parts_do_not_drive_ai(self):
         """guessed（没收到 ACC）的玩家不得触发部件写入。
@@ -484,13 +496,21 @@ class AiObjectLifecycleTest(unittest.TestCase):
                          "宽限期不得跳过位置写入")
 
     def test_freeze_detection_within_two_probes(self):
-        """冻结残影：两探针偏离即重建，检测宽限短于部件宽限。"""
+        """冻结残影：两探针没跟上即重建，检测宽限短于部件宽限。
+
+        重建走 ai_drift_rebuild 助手（内含 ai_remove），回复函数体只引用
+        助手 —— 断言助手存在且助手内确实删对象。"""
         self.assertIn("AI_DRIFT_GRACE_SEC", self.header)
         reply = self.players[self.players.index("void players_on_probe_reply"):
                              self.players.index("void players_roster_frame_end")]
         self.assertIn("now - ai_grace_start(p) < AI_DRIFT_GRACE_SEC", reply)
         self.assertIn("AI_DRIFT_REBUILD_STRIKES", reply)
-        self.assertIn("ai_remove(p)", reply)
+        self.assertIn("ai_drift_rebuild(p", reply)
+        helper = self.players[self.players.index(
+            "static void ai_drift_rebuild"):self.players.index(
+            "void players_on_probe_reply")]
+        self.assertIn("ai_remove(p)", helper,
+                      "漂移重建助手必须真的删对象")
 
     def test_mconnect_rejects_ghost_coordinates(self):
         """C 侧 roster 解析必须有幽灵坐标门，且与客户端 0.05° 门分层。"""
@@ -500,6 +520,22 @@ class AiObjectLifecycleTest(unittest.TestCase):
         self.assertIn("players_pos_usable(lat, lon)", body,
                       "0,0/NaN 位置不得进入 push_fix")
         self.assertIn("push_fix(p, lat, lon", body)
+
+    def test_roster_parse_retries_on_position_and_identity_change(self):
+        """进港机组首包无位置/无机型时被挡，后续有效信息必须唤醒创建。"""
+        start = self.mconnect.index("static void handle_player_list")
+        body = self.mconnect[start:self.mconnect.index(
+            "static void handle_client_line", start)]
+        self.assertIn("新玩家进入 roster", body,
+                      "新玩家必须有一条可观测入表日志")
+        self.assertIn("位置首次有效", body,
+                      "位置无效→有效必须清退避")
+        self.assertIn("p->create_blocked = AI_BLOCK_NONE", body,
+                      "位置/身份恢复必须清 block")
+        self.assertIn("p->create_request_id = 0", body,
+                      "身份变化要作废 PENDING 的旧创建请求")
+        self.assertIn("身份更新", body,
+                      "身份变化必须打 icao/airline/reg 日志")
 
     def test_fsd_online_pushes_roster_immediately(self):
         """session 登录完成回调 + 模型层重连推送，两者都必须存在。"""
@@ -598,6 +634,37 @@ class ReconnectRosterBehaviorTest(unittest.TestCase):
             self.m._on_xconnect_connected()
         self.assertEqual(push.call_count, 2,
                          "登录完成 + 桥重连各推一次完整 roster")
+
+    def test_new_player_pushes_roster_immediately(self):
+        """新进港机组首包必须立即推 OPD，不能等 1Hz tick / 重连 FSD。"""
+        with patch.object(self.m, "push_roster") as push:
+            self._feed_position("CCA1378", 31.55151, 123.97554)
+        self.assertIn("CCA1378", self.m._players)
+        self.assertEqual(push.call_count, 1,
+                         "新玩家进入 roster 必须立即推一次")
+
+    def test_first_valid_position_pushes_immediately(self):
+        """位置从无效→有效（此前只有 #AP 身份、没位置）必须立即推。"""
+        from xfly_client.model import PlayerTrack
+        self.m._players["CSC9876"] = PlayerTrack(callsign="CSC9876")
+        self.assertFalse(self.m._players["CSC9876"].has_pos)
+        with patch.object(self.m, "push_roster") as push:
+            self._feed_position("CSC9876", 31.2, 121.5)
+        self.assertTrue(self.m._players["CSC9876"].has_pos)
+        self.assertEqual(push.call_count, 1,
+                         "位置首次有效必须立即推，触发插件创建重试")
+
+    def test_identity_change_pushes_immediately(self):
+        """PI 补齐机型/航司/尾号后必须立即推，清掉 MConnect 的失败退避。"""
+        from xfly_client.model import PlayerTrack
+        self.m._players["CCA1378"] = PlayerTrack(
+            callsign="CCA1378", has_pos=True, lat=31.5, lon=123.9)
+        with patch.object(self.m, "push_roster") as push:
+            self.m._on_plane_info_received(
+                "CCA1378", "PI",
+                ["GEN", "EQUIPMENT=A320", "AIRLINE=CCA", "REG=B-1234"], "")
+        self.assertEqual(push.call_count, 1)
+        self.assertEqual(self.m._players["CCA1378"].aircraft, "A320")
 
 
 if __name__ == "__main__":

@@ -512,6 +512,7 @@ static void ai_remove(Player* p) {
     p->state = AI_STATE_IDLE;
     p->object_id = 0;
     p->create_request_id = 0;
+    p->pending_since = 0.0;
     p->write_fail_logged = 0;
     p->catalog_miss = 0;
     /* 新对象、新灯光、新部件：所有"已同步"状态作废 */
@@ -527,7 +528,14 @@ static void ai_remove(Player* p) {
     p->atcid_rb_drift = 0;
     p->grace_flushed = 0;
     p->probe_pending = 0;
+    /* probe_sent 不能清 0：调度器按 now - probe_sent 判"该发下一针"，
+     * 清 0 会让新对象分配后的首针立刻满足超时窗（差值是 uptime 级），
+     * 探针还没发出去就先撞"无响应 2.5s"重建。 */
+    p->probe_sent = xc_now_sec();
     p->drift_strikes = 0;
+    p->drift_ref_valid = 0;
+    p->drift_ref_lat = p->drift_ref_lon = 0.0;
+    p->drift_rb_lat = p->drift_rb_lon = 0.0;
     p->activated_at = 0.0;
     p->release_sent = 0.0;
     p->released_at = 0.0;
@@ -569,6 +577,58 @@ static void ai_grace_flush(Player* p, double now) {
     p->last_write = 0.0;       /* 位置立刻重写，不等 20ms 节流 */
     xc_logf("ai: %s 控制权移交宽限期结束，位置/部件/灯光/引擎/呼号全量重发",
             p->callsign);
+}
+
+/* 创建被外部条件挡住：记录原因并限流打日志。条件恢复时 ai_unblock
+ * 会清掉退避并立即重试 —— 进港机组常在"本机位置还没好/还在 40nm 外"
+ * 时就进了 roster，旧实现只按新玩家评估一次，条件满足后不再重试。 */
+static void ai_mark_blocked(Player* p, int reason, double now,
+                            const PositionFix* f, int local_ok) {
+    const char* why = "?";
+    double dist_km = -1.0;
+    if (reason == AI_BLOCK_NO_POS) why = "无有效位置";
+    else if (reason == AI_BLOCK_RANGE) why = "在 40nm 绘制门外";
+    else if (reason == AI_BLOCK_LOCAL_POS) why = "本机位置尚不可用";
+    if (f && reason == AI_BLOCK_RANGE && local_ok)
+        dist_km = dist_m_latlon(f->lat, f->lon,
+                                g_flight.lat_deg, g_flight.lon_deg) / 1000.0;
+    if (p->create_blocked != reason ||
+        now - p->last_block_log > 10.0) {
+        p->last_block_log = now;
+        if (dist_km >= 0.0)
+            xc_logf("ai: %s 暂不创建：%s（icao=%s airline=%s reg=%s"
+                    " state=%d dist=%.1fkm local_ok=%d）",
+                    p->callsign, why, p->icao[0] ? p->icao : "-",
+                    p->airline[0] ? p->airline : "-",
+                    p->reg[0] ? p->reg : "-",
+                    (int)p->state, dist_km, local_ok);
+        else
+            xc_logf("ai: %s 暂不创建：%s（icao=%s airline=%s reg=%s"
+                    " state=%d dist=未知 local_ok=%d）",
+                    p->callsign, why, p->icao[0] ? p->icao : "-",
+                    p->airline[0] ? p->airline : "-",
+                    p->reg[0] ? p->reg : "-",
+                    (int)p->state, local_ok);
+    }
+    p->create_blocked = reason;
+}
+
+/* 外部条件恢复：清掉上次"被挡"的退避，立即重新创建。
+ * 只清 FAILED 的 retry_at，不动 create_attempts / catalog_miss_count 的
+ * 统计；匹配失败仍按自己的分级退避走。 */
+static void ai_unblock(Player* p, double now) {
+    int was = p->create_blocked;
+    p->create_blocked = AI_BLOCK_NONE;
+    if (!was) return;
+    if (p->state == AI_STATE_FAILED) {
+        p->state = AI_STATE_IDLE;
+        p->retry_at = 0.0;
+    }
+    xc_logf("ai: %s 创建条件恢复（%s），清除退避立即重试",
+            p->callsign,
+            was == AI_BLOCK_NO_POS ? "位置已有效" :
+            was == AI_BLOCK_RANGE ? "已进入 40nm" : "本机位置已可用");
+    (void)now;
 }
 
 /* 写入失败（对象被模拟器回收/撞地/超距）：删对象 + 短退避重建。
@@ -664,35 +724,48 @@ static void ai_create(Player* p) {
 
     catalog_match_ex(p->icao, p->airline, p->reg, p->family, &m);
     if (!m.found) {
+        /* 最后一道兜底：即使当前目录/内置表都没命中，也必须给一个可创建的
+         * Generic 机型，绝不能"无模型"。优先用内置 ZZZZ（Asobo 通用双发），
+         * 再退到字面量。真正创建失败会在下面 CREATE FAILED 行给出 HRESULT，
+         * 而不是静默卡在"无模型"。 */
         xc_logf("ai: %s no catalog match icao=%s airline=%s reg=%s"
-                " (catalog=%d ready=%d)",
-                p->callsign, p->icao, p->airline, p->reg,
+                " (catalog=%d ready=%d) → 强制 Generic 兜底",
+                p->callsign, p->icao[0] ? p->icao : "-",
+                p->airline[0] ? p->airline : "-",
+                p->reg[0] ? p->reg : "-",
                 catalog_count(), catalog_ready());
-        p->catalog_miss = 1;
-        p->state = AI_STATE_FAILED;
-        /* 分级退避：目录可能还在扫，或对端机型信息稍后才到。
-         * 旧值固定 30s —— 玩家 5s 后补上机型，却要再等 25s 才创建。 */
-        {
-            static const double kBackoff[] = { 1.0, 2.0, 4.0, 8.0, 15.0, 30.0 };
-            int idx = p->catalog_miss_count;
-            if (idx > (int)(sizeof(kBackoff) / sizeof(kBackoff[0])) - 1)
-                idx = (int)(sizeof(kBackoff) / sizeof(kBackoff[0])) - 1;
-            if (idx < 0) idx = 0;
-            p->catalog_miss_count = idx + 1;
-            p->retry_at = xc_now_sec() + kBackoff[idx];
+        catalog_match_ex("ZZZZ", "", "", "", &m);
+        if (!m.found || !m.title[0]) {
+            memset(&m, 0, sizeof(m));
+            snprintf(m.title, sizeof(m.title),
+                     "%s", "Generic Airliner Twin Engines Asobo 00");
+            m.livery[0] = '\0';
+            m.source = CAT_SRC_OTHER;
+            m.level = 4;
+            m.found = 1;
+            m.airline_missing = p->airline[0] ? 1 : 0;
         }
-        return;
+        p->catalog_miss = 1;
+        /* 不再 return：Generic 也要尝试创建。catalog_miss 仅作诊断日志
+         * 标记，退避由创建失败统一管理。 */
     }
     /* 2020 绝不能拿模块化 title 去调 AICreateNonATCAircraft（必失败）。
      * catalog.c 已经在打分前硬跳过这类条目；这里是第二道防线，防止
      * 偏好库切换/枚举回包竞态把 modular 条目塞回匹配结果。 */
     if (m.modular && !g_sc.supports_modular) {
-        xc_logf("ai: %s 拒绝模块化 title=\"%s\" livery=\"%s\"（MSFS 2020 无 _EX1）",
-                p->callsign, m.title, m.livery);
+        xc_logf("ai: %s 模块化 title=\"%s\" 在 MSFS 2020 不可创建，改 Generic 兜底",
+                p->callsign, m.title);
+        catalog_match_ex("ZZZZ", "", "", "", &m);
+        if (!m.found || m.modular || !m.title[0]) {
+            memset(&m, 0, sizeof(m));
+            snprintf(m.title, sizeof(m.title),
+                     "%s", "Generic Airliner Twin Engines Asobo 00");
+            m.livery[0] = '\0';
+            m.source = CAT_SRC_OTHER;
+            m.level = 4;
+            m.found = 1;
+        }
         p->catalog_miss = 1;
-        p->state = AI_STATE_FAILED;
-        p->retry_at = xc_now_sec() + 1.0;
-        return;
     }
     p->catalog_miss_count = 0;
     if (!catalog_ready()) p->model_provisional = 1;   /* 目录未扫完：先建，稍后升级 */
@@ -754,6 +827,8 @@ static void ai_create(Player* p) {
     req = players_next_request_id();
     p->create_request_id = req;
     p->state = AI_STATE_PENDING;
+    p->pending_since = xc_now_sec();
+    p->create_blocked = AI_BLOCK_NONE;
     /* create_attempts 不在这里 +1：三次 HR 调用算同一次创建尝试，
      * 只有整条链都失败才是"创建失败"，否则对象回收重建会吃满退避。 */
 
@@ -832,6 +907,8 @@ void players_on_assigned_object(DWORD request_id, DWORD object_id) {
         if (p->create_request_id != request_id) continue;
         p->object_id = object_id;
         p->state = AI_STATE_ACTIVE;
+        p->pending_since = 0.0;
+        p->create_blocked = AI_BLOCK_NONE;
         p->write_fail_logged = 0;
         /* 新对象：灯/部件/探针全部重新对齐。
          * lights_sent = UNSYNCED 是关键 —— 否则"对端灯全灭"时 0==0，
@@ -842,14 +919,19 @@ void players_on_assigned_object(DWORD request_id, DWORD object_id) {
         p->last_parts_write = 0.0;
         p->activated_at = now;          /* 出生沉降：先让模型/LOD 流式加载 */
         p->probe_pending = 0;
-        p->probe_sent = 0.0;
+        p->probe_sent = now;            /* 同 ai_remove：清 0 会撞假超时 */
         p->drift_strikes = 0;
+        p->drift_ref_valid = 0;
+        p->drift_ref_lat = p->drift_ref_lon = 0.0;
+        p->drift_rb_lat = p->drift_rb_lon = 0.0;
         /* 对象异步分配期间可能又到了新位置包；以分配时刻的最新包为准，
          * 保证首帧写入 = 出生位置 = 当前网络位置（不是旧缓冲）。 */
         players_reset_position(p, 1);
         /* 对象真的建出来了：清零连续创建失败退避。之后写入失败/探针
          * 重建不得再消耗它（那是另一类故障）。 */
         p->create_attempts = 0;
+        p->catalog_miss = 0;
+        p->catalog_miss_count = 0;
         p->release_sent = 0.0;
         p->released_at = 0.0;
         p->release_hr = E_FAIL;
@@ -880,6 +962,19 @@ void players_on_assigned_object(DWORD request_id, DWORD object_id) {
 
 /* ---------------- 存活探针 ---------------- */
 
+/* 漂移命中达到阈值：删掉冻结对象，退避 2s 后在新位置重造。 */
+static void ai_drift_rebuild(Player* p, double rlat, double rlon, double now) {
+    p->obj_deaths++;
+    xc_logf("ai: %s 写入连续 %d 次未生效，重建对象 id=%lu"
+            "（对象卡在 %.3f/%.3f）",
+            p->callsign, p->drift_strikes,
+            (unsigned long)p->object_id, rlat, rlon);
+    ai_remove(p);
+    p->state = AI_STATE_FAILED;
+    p->retry_at = now + 2.0;
+    p->last_rebuild = now;
+}
+
 void players_on_probe_reply(DWORD request_id, const void* data, DWORD cbData) {
     int slot;
     if (request_id < AI_PROBE_REQ_BASE) return;
@@ -891,12 +986,15 @@ void players_on_probe_reply(DWORD request_id, const void* data, DWORD cbData) {
         if (p->active && p->object_id) {
             p->probe_pending = 0;
             p->probe_alive_seen++;
-            /* 回读位置 vs 我们正在写入的位置：写入生效时两者只差毫秒级
-             * 传输延迟（几十米）。持续大偏差 = 对象被模拟器冻结（写入
-             * S_OK 但不动）——旧探针只检测"死对象"（无回包），冻结对象
-             * 会永远残留在出生点（实测 CSN7556 卡在 ZBAA，机组已飞走，
-             * 模型与呼号自然也"不在该在的位置"）。连续 2 次超阈值即
-             * 重建：ai_remove 先删不留残影，退避 2s 后在新位置重造。 */
+            /* 冻结判据（运动感知）：比"推进量"，不比绝对位置。渲染点自带
+             * RENDER_DELAY（1.5~8s）网络滞后，MSFS AI 对象跟随写入流又有
+             * 数秒追点滞后 —— 巡航机型回读常态偏差就有 1~3km。旧实现拿
+             * 回读绝对位置比固定 1km 阈值，任何巡航机都被误判"写入未
+             * 生效"，10s 一轮删建循环（模型 LOD 反复重载、引擎声从头
+             * 起播）。追踪中的对象每窗自推进 ≈ 渲染点推进（与滞后大小
+             * 无关）；被冻结的对象推进 ≈ 0 而渲染点照跑，偏差每窗扩大
+             * 一格。慢速窗（滑行/停机）不做判据也不清零，等快速窗判定。
+             * 连续 2 次命中 ≈4s 仍能发现冻结对象。 */
             /* 位置字段在 AiPoseRaw 与 AiProbeRaw 中都在偏移 0。门控只要求
              * 两个 double（16B），不能用 sizeof(AiPoseRaw)=104B —— 富探针
              * AiProbeRaw 只有 84B，旧门让正常路径（DEF_AI_PROBE）的每一帧
@@ -907,38 +1005,69 @@ void players_on_probe_reply(DWORD request_id, const void* data, DWORD cbData) {
                 double rlat = probe_ll[0];
                 double rlon = probe_ll[1];
                 double now = xc_now_sec();
-                double dlat = fabs(rlat - p->cur_lat);
-                double dlon = fabs(rlon - p->cur_lon);
-                if (!isfinite(rlat) || !isfinite(rlon)) {
-                    /* 回包本身就是 NaN：不能因为比较为假而把冻结对象
-                     * 当成"位置吻合"，按一次漂移计数。 */
-                    dlat = AI_DRIFT_MAX_DEG + 1.0;
-                    dlon = AI_DRIFT_MAX_DEG + 1.0;
+                int is_nan = !isfinite(rlat) || !isfinite(rlon);
+                /* 期望推进 = 上窗回包→现在的渲染点位移；实际推进 = 上窗
+                 * 回读→本次回读的位移；嫌疑 = 本次回读离渲染点多远。 */
+                double exp_m = 0.0, got_m = 0.0, off_m = 0.0;
+                PositionFix a, b;
+
+                memset(&a, 0, sizeof(a));
+                memset(&b, 0, sizeof(b));
+                if (!is_nan) {
+                    if (p->drift_ref_valid) {
+                        a.lat = p->drift_ref_lat;
+                        a.lon = p->drift_ref_lon;
+                        b.lat = p->cur_lat;
+                        b.lon = p->cur_lon;
+                        exp_m = great_circle_m(&a, &b);
+                        a.lat = p->drift_rb_lat;
+                        a.lon = p->drift_rb_lon;
+                        b.lat = rlat;
+                        b.lon = rlon;
+                        got_m = great_circle_m(&a, &b);
+                    }
+                    a.lat = rlat;
+                    a.lon = rlon;
+                    b.lat = p->cur_lat;
+                    b.lon = p->cur_lon;
+                    off_m = great_circle_m(&a, &b);
                 }
-                /* 位置写入的观察窗比部件短：连续 2 次探针（≈4s）偏离就
-                 * 重建，避免冻结残影挂满 8s 宽限期。第一帧偶发丢写不会
-                 * 触发重建（要连续 2 次），正常移交仍来得及生效。
-                 * 部件/灯光/呼号沿用 AI_RELEASE_GRACE_SEC 的完整宽限。 */
+                /* 存本窗基线（NaN 不覆盖回读基线，保留上一窗位置）。
+                 * 先存再判：判定路径的 ai_remove 会把基线作废。 */
+                p->drift_ref_valid = 1;
+                p->drift_ref_lat = p->cur_lat;
+                p->drift_ref_lon = p->cur_lon;
+                if (!is_nan) {
+                    p->drift_rb_lat = rlat;
+                    p->drift_rb_lon = rlon;
+                }
+                /* 位置判据的宽限比部件短：连续 2 次（≈4s）命中即重建，
+                 * 避免冻结残影挂满 8s 宽限期。第一帧偶发丢写不会触发
+                 * （要连续 2 次），正常移交仍来得及生效。部件/灯光/呼号
+                 * 沿用 AI_RELEASE_GRACE_SEC 的完整宽限。 */
                 if (now - ai_grace_start(p) < AI_DRIFT_GRACE_SEC) {
-                    /* 刚建对象：等一次探针，不计数 */
-                } else if (dlat > AI_DRIFT_MAX_DEG || dlon > AI_DRIFT_MAX_DEG) {
+                    /* 刚建对象：只建基线，不计数 */
+                } else if (is_nan) {
+                    /* 回包本身就是 NaN：不能当成"位置吻合"，按一次漂移
+                     * 计数，连续 2 次同样重建。 */
                     p->drift_strikes++;
                     if (p->drift_strikes == 1 || p->drift_strikes % 15 == 0)
-                        xc_logf("ai: %s 位置漂移 %.4f/%.4f°（写入未生效，"
-                                "连续 %d 次）", p->callsign, dlat, dlon,
+                        xc_logf("ai: %s 位置回读 NaN（连续 %d 次）",
+                                p->callsign, p->drift_strikes);
+                    if (p->drift_strikes >= AI_DRIFT_REBUILD_STRIKES)
+                        ai_drift_rebuild(p, rlat, rlon, now);
+                } else if (exp_m < AI_DRIFT_MIN_ADV_M) {
+                    /* 慢速窗：冻结无从谈起，也不当"健康"清零 strikes */
+                } else if (off_m > AI_DRIFT_MAX_M &&
+                           got_m < AI_DRIFT_MOTION_RATIO * exp_m) {
+                    p->drift_strikes++;
+                    if (p->drift_strikes == 1 || p->drift_strikes % 15 == 0)
+                        xc_logf("ai: %s 对象没跟上：窗内推进 %.0fm/%.0fm，"
+                                "偏差 %.0fm（连续 %d 次）",
+                                p->callsign, got_m, exp_m, off_m,
                                 p->drift_strikes);
-                    if (p->drift_strikes >= AI_DRIFT_REBUILD_STRIKES) {
-                        p->obj_deaths++;
-                        xc_logf("ai: %s 写入连续 %d 次未生效，重建对象 id=%lu"
-                                "（对象卡在 %.3f/%.3f）",
-                                p->callsign, p->drift_strikes,
-                                (unsigned long)p->object_id,
-                                rlat, rlon);
-                        ai_remove(p);
-                        p->state = AI_STATE_FAILED;
-                        p->retry_at = now + 2.0;
-                        p->last_rebuild = now;
-                    }
+                    if (p->drift_strikes >= AI_DRIFT_REBUILD_STRIKES)
+                        ai_drift_rebuild(p, rlat, rlon, now);
                 } else {
                     p->drift_strikes = 0;
                 }
@@ -1545,28 +1674,43 @@ void update_players(double now) {
             continue;
         }
 
+        /* 创建请求发出后迟迟没有 ASSIGNED_OBJECT_ID：模拟器把请求吞了
+         * （title 无效/管道半断/对象上限）。旧实现永远停在 PENDING，
+         * 既不重试也不清对象，机组就一直"没有模型"直到 FSD 重连。 */
+        if (p->state == AI_STATE_PENDING && !p->object_id &&
+            p->pending_since > 0.0 &&
+            now - p->pending_since > AI_PENDING_TIMEOUT_SEC) {
+            xc_logf("ai: %s 创建超时 %.1fs 未分配对象（req=%lu），重建"
+                    "（icao=%s title=\"%s\"）",
+                    p->callsign, now - p->pending_since,
+                    (unsigned long)p->create_request_id,
+                    p->icao[0] ? p->icao : "-", p->model_title);
+            p->create_attempts++;
+            ai_remove(p);
+            p->state = AI_STATE_FAILED;
+            p->retry_at = now + 1.0;
+            p->last_rebuild = now;
+            continue;
+        }
+
         /* 显示范围门（借鉴 vPilot 默认 40nm 绘制距离，见 AI_DRAW_DIST_M）：
          * 本机位置可用时，已建/待建对象超出移除阈值（42nm，含滞回）→
          * 移除（回范围内自动重建，机型匹配缓存保留）；范围外玩家照常
          * 跟踪 roster，只是不建/不画。本机数据无效时不设门（桥刚连上
          * 还没有本机位置时照常渲染，与旧行为一致）。 */
         f = fix_at(p, 0);
-        if (local_ok && f && players_pos_usable(f->lat, f->lon)) {
-            double dist = dist_m_latlon(f->lat, f->lon,
-                                        g_flight.lat_deg, g_flight.lon_deg);
-            if ((p->state == AI_STATE_ACTIVE || p->state == AI_STATE_PENDING) &&
+        {
+            int pos_ok = (f && players_pos_usable(f->lat, f->lon));
+            double dist = -1.0;
+            if (pos_ok && local_ok)
+                dist = dist_m_latlon(f->lat, f->lon,
+                                     g_flight.lat_deg, g_flight.lon_deg);
+            if (local_ok && pos_ok &&
+                (p->state == AI_STATE_ACTIVE || p->state == AI_STATE_PENDING) &&
                 dist > AI_DRAW_REMOVE_M) {
                 xc_logf("ai: %s 超出绘制距离 %.0fkm（>42nm），移除 AI"
                         "（回范围内自动重建）", p->callsign, dist / 1000.0);
                 ai_remove(p);
-            } else if (p->state != AI_STATE_ACTIVE &&
-                       p->state != AI_STATE_PENDING &&
-                       dist > AI_DRAW_DIST_M &&
-                       now - p->last_range_log > 60.0) {
-                p->last_range_log = now;
-                if (g_verbose_flag)
-                    xc_logf("ai: %s 在绘制距离外 %.0fkm，不建 AI",
-                            p->callsign, dist / 1000.0);
             }
         }
 
@@ -1616,22 +1760,31 @@ void update_players(double now) {
             }
         }
 
-        /* 需要建对象 */
+        /* 需要建对象：先判断"外部条件"是否放行。
+         * 旧实现只是静默等到条件满足；如果之前在门外/无位置时已经因为
+         * 其它原因进入 FAILED 长退避，条件恢复也不会清退避 —— 进港机组
+         * 要等完 30s 才可能出模型。现在 block reason 变化时立即清退避。 */
         if (p->state == AI_STATE_IDLE || p->state == AI_STATE_FAILED) {
-            if (p->state == AI_STATE_FAILED && now < p->retry_at) {
-                /* 退避期内不重试 */
-            } else if (!f || !players_pos_usable(f->lat, f->lon)) {
-                /* 还没有真实位置（缺字段/0,0/NaN），等下一帧。
-                 * 旧实现只看 f!=NULL，会把对端直接摆到几内亚湾。 */
-            } else if (local_ok &&
-                       dist_m_latlon(f->lat, f->lon,
-                                     g_flight.lat_deg, g_flight.lon_deg)
-                       > AI_DRAW_DIST_M) {
-                /* 绘制距离外不建 AI（vPilot 40nm 门）——不消耗创建退避
-                 * 计数；本机位置无效时 local_ok=0，完全不设这道门。 */
-            } else {
-                ai_create(p);
+            int block = AI_BLOCK_NONE;
+            double dist = -1.0;
+            if (!f || !players_pos_usable(f->lat, f->lon)) {
+                block = AI_BLOCK_NO_POS;
+            } else if (local_ok) {
+                dist = dist_m_latlon(f->lat, f->lon,
+                                     g_flight.lat_deg, g_flight.lon_deg);
+                if (dist > AI_DRAW_DIST_M) block = AI_BLOCK_RANGE;
             }
+            if (block != AI_BLOCK_NONE) {
+                ai_mark_blocked(p, block, now, f, local_ok);
+            } else {
+                ai_unblock(p, now);
+                if (p->state == AI_STATE_FAILED && now < p->retry_at) {
+                    /* 机型匹配等自身退避：等它到期；外部条件恢复不清它 */
+                } else {
+                    ai_create(p);
+                }
+            }
+            (void)dist;
         }
 
         if (p->state != AI_STATE_ACTIVE) continue;
@@ -1659,11 +1812,19 @@ void update_players(double now) {
 
         /* 存活探针：每 AI_PROBE_INTERVAL 秒一次单次数据请求。
          * 有回包 = 对象还在（players_on_probe_reply 清 pending）；
-         * 超时无回包 = 对象已被模拟器回收 → 只重建这一个玩家。 */
+         * 超时无回包 = 对象已被模拟器回收 → 只重建这一个玩家。
+         * 例外：飞行数据帧整体停滞（模拟器卡顿/加载/暂停/管道将断）时
+         * 探针发出去也回不来 —— 这是全局问题不是对象死了，静默挂起，
+         * 等帧恢复后重发。否则每次数据停滞都会把整个 roster 的 AI
+         * 逐个"超时重建"一遍，随后重连又清场再来一轮（双重全量churn）。 */
         if (p->activated_at > 0.0 &&
             now - p->activated_at > AI_SPAWN_SETTLE) {
-            if (p->probe_pending &&
-                now - p->probe_sent > AI_PROBE_TIMEOUT) {
+            double fage = datadefs_frame_age();
+            if (fage >= 0.0 && fage > AI_PROBE_TIMEOUT) {
+                p->probe_pending = 0;
+                p->probe_sent = now;
+            } else if (p->probe_pending &&
+                       now - p->probe_sent > AI_PROBE_TIMEOUT) {
                 xc_logf("ai: %s 对象 id=%lu 无响应 %.1fs（探针超时），重建",
                         p->callsign, (unsigned long)p->object_id,
                         now - p->probe_sent);
@@ -1673,9 +1834,8 @@ void update_players(double now) {
                 p->retry_at = now + (p->obj_deaths > 5 ? 15.0 : 2.0);
                 p->last_rebuild = now;
                 continue;
-            }
-            if (!p->probe_pending && g_sc.RequestDataOnSimObject &&
-                now - p->probe_sent > AI_PROBE_INTERVAL) {
+            } else if (!p->probe_pending && g_sc.RequestDataOnSimObject &&
+                       now - p->probe_sent > AI_PROBE_INTERVAL) {
                 DWORD req = AI_PROBE_REQ_BASE + (DWORD)(p - g_players);
                 HRESULT phr = g_sc.RequestDataOnSimObject(
                     g_sc_handle, req, ai_probe_def_id(), p->object_id,

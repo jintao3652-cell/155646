@@ -341,52 +341,140 @@ static void check_lifecycle(void) {
           "写入失败用短退避（2s），不是 60s", NULL);
     g_setdata_hr = S_OK;
 
-    /* 探针回读连续 2 次漂移 >0.01° → 删对象重建 */
+    /* 探针冻结判据（运动感知）：渲染点在推进而回读原地 = 没跟上，
+     * 连续 2 次命中删对象重建；首个回包只建立基线，不判定。 */
     p = make_ai_player(10);
     update_players(now + 0.7);
     players_on_assigned_object(p->create_request_id, 4244);
     p->activated_at = now - 9.0;
     p->released_at = now - 9.0;
-    p->cur_lat = 31.2;
-    p->cur_lon = 121.5;
+    p->cur_lat = 31.2000;
+    p->cur_lon = 121.5000;
     {
         AiPoseRaw pose;
         DWORD req = AI_PROBE_REQ_BASE + 10;
         DWORD cb = (DWORD)(sizeof(SC_RECV_SIMOBJECT_DATA) - sizeof(DWORD) +
                            sizeof(AiPoseRaw));
         memset(&pose, 0, sizeof(pose));
-        pose.latitude = 32.5;          /* 偏离 1.3° */
-        pose.longitude = 121.5;
+        pose.latitude = 31.1900;       /* 偏差 ≈1.1km，且原地不动 */
+        pose.longitude = 121.5000;
+        players_on_probe_reply(req, &pose, cb);
+        check(p->state == AI_STATE_ACTIVE && p->drift_strikes == 0,
+              "首个回包只建立基线不判定", NULL);
+        p->cur_lat += 0.002;           /* 渲染点推进 ≈220m > 80m 窗口门 */
         players_on_probe_reply(req, &pose, cb);
         check(p->state == AI_STATE_ACTIVE && p->drift_strikes == 1,
-              "第一次漂移只计数不重建", NULL);
+              "渲染点推进而回读原地：第一次命中只计数", NULL);
+        p->cur_lat += 0.002;
         players_on_probe_reply(req, &pose, cb);
         check(p->state == AI_STATE_FAILED && p->object_id == 0 &&
               p->obj_deaths == 1,
-              "连续 2 次漂移删对象重建", NULL);
+              "连续 2 次没跟上删对象重建", NULL);
     }
 
-    /* 富探针只有 84B（AiProbeRaw），旧门按 sizeof(AiPoseRaw)=104B 判，
-     * 正常路径 DEF_AI_PROBE 的每一帧回包都被跳过 → 冻结对象永不重建。 */
+    /* 回归（2026-11-29 模型加载不连贯）：快速机型追踪滞后 —— 回读落后
+     * 渲染点 ≈2.2km 但与渲染点同步推进 —— 绝不能命中重建。旧固定 1km
+     * 偏差阈值把巡航战斗机打成 10s 一轮删建循环（LOD 反复重载）。
+     * 顺带覆盖富探针 84B（AiProbeRaw）回包进门控：旧门按
+     * sizeof(AiPoseRaw)=104B 判，富探针每帧回包都进不了检测。 */
     p = make_ai_player(11);
     update_players(now + 0.8);
     players_on_assigned_object(p->create_request_id, 4245);
     p->activated_at = now - 9.0;
     p->released_at = now - 9.0;
-    p->cur_lat = 31.2;
-    p->cur_lon = 121.5;
+    p->cur_lat = 22.0000;
+    p->cur_lon = 113.4000;
     {
         AiProbeRaw probe;
         DWORD req = AI_PROBE_REQ_BASE + 11;
         DWORD cb = (DWORD)(sizeof(SC_RECV_SIMOBJECT_DATA) - sizeof(DWORD) +
                            sizeof(AiProbeRaw));
+        int i;
         memset(&probe, 0, sizeof(probe));
-        probe.latitude = 32.5;          /* 偏离 1.3° */
-        probe.longitude = 121.5;
-        players_on_probe_reply(req, &probe, cb);
-        check(p->drift_strikes == 1,
-              "富探针 84B 回包仍触发漂移检测", NULL);
+        probe.latitude = 21.9800;      /* 恒定落后渲染点 0.02°（≈2.2km） */
+        probe.longitude = 113.3800;
+        players_on_probe_reply(req, &probe, cb);   /* 建基线 */
+        for (i = 0; i < 4; i++) {
+            p->cur_lat += 0.004;
+            p->cur_lon += 0.004;
+            probe.latitude += 0.004;
+            probe.longitude += 0.004;
+            players_on_probe_reply(req, &probe, cb);
+        }
+        check(p->state == AI_STATE_ACTIVE && p->object_id == 4245 &&
+              p->drift_strikes == 0 && p->obj_deaths == 0,
+              "追踪滞后（回读同步推进）不误报重建", NULL);
     }
+}
+
+/* [14] 进港机组重试：门外→门内 / 无位置→有位置 / PENDING 超时。
+ *
+ * 旧实现只在 roster 解析时按新玩家评估一次；被距离门/无位置挡下后，
+ * 条件满足也不会清退避。进港机组于是"重连才出现"或不出现。 */
+static void check_create_retry_on_condition_change(void) {
+    Player* p;
+    double now = xc_now_sec();
+    int before;
+
+    install_ai_stubs();
+    make_ai_catalog();
+
+    /* 1) 本机在远处：机组被 40nm 门挡住，不创建但必须记录原因 */
+    datadefs_session_reset();
+    g_flight.valid = 1;
+    g_flight.lat_deg = 0.1;
+    g_flight.lon_deg = 100.0;
+    g_flight.alt_msl_ft = 1000.0;
+    p = make_ai_player(13);
+    p->state = AI_STATE_IDLE;
+    p->retry_at = 0.0;
+    p->create_blocked = AI_BLOCK_NONE;
+    before = g_base_calls;
+    update_players(now + 0.01);
+    check(g_base_calls == before && p->state == AI_STATE_IDLE,
+          "40nm 门外不创建", NULL);
+    check(p->create_blocked == AI_BLOCK_RANGE,
+          "门外原因记录为 AI_BLOCK_RANGE", NULL);
+
+    /* 2) 本机移动到机组附近：必须立即清退避并创建 */
+    g_flight.lat_deg = 31.2;
+    g_flight.lon_deg = 121.5;
+    update_players(now + 0.02);
+    check(g_base_calls > before,
+          "进入 40nm 后立即清退避并创建", NULL);
+    check(p->create_blocked == AI_BLOCK_NONE,
+          "创建后清除 block 原因", NULL);
+
+    /* 3) PENDING 超时：模拟器吞掉创建请求，不能永远卡住 */
+    p->pending_since = now - AI_PENDING_TIMEOUT_SEC - 1.0;
+    update_players(now + 0.03);
+    check(p->state == AI_STATE_FAILED && p->object_id == 0,
+          "PENDING 超时转为 FAILED 并重试", NULL);
+
+    /* 4) 玩家一开始没有位置：先挡住，位置到达后立即创建 */
+    datadefs_session_reset();
+    g_flight.valid = 1;
+    g_flight.lat_deg = 31.2;
+    g_flight.lon_deg = 121.5;
+    p = &g_players[14];
+    memset(p, 0, sizeof(*p));
+    p->active = 1;
+    p->state = AI_STATE_IDLE;
+    p->last_seen = now;
+    snprintf(p->callsign, sizeof(p->callsign), "CCA1378");
+    snprintf(p->icao, sizeof(p->icao), "A320");
+    snprintf(p->airline, sizeof(p->airline), "CCA");
+    update_players(now + 0.04);
+    check(p->state == AI_STATE_IDLE && p->create_blocked == AI_BLOCK_NO_POS,
+          "无位置时记录 AI_BLOCK_NO_POS", NULL);
+    before = g_base_calls;
+    push_fix(p, 31.201, 121.501, 1000.0, 90.0, 0.0, 0.0, 200.0, -1.0, 0,
+             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, now + 0.05);
+    p->create_blocked = AI_BLOCK_NONE;   /* mconnect.c 位置门会清 */
+    update_players(now + 0.05);
+    check(g_base_calls > before,
+          "位置首次有效后立即创建", NULL);
+    g_flight.valid = 0;
 }
 
 /* [12] 断线重连：位置流大间隙必须清缓冲、复位收敛并吸附到新包。
@@ -456,12 +544,15 @@ static void check_reconnect_rebuild(void) {
         memset(&pose, 0, sizeof(pose));
         pose.latitude = 30.0;        /* 对象冻结在旧残影点 */
         pose.longitude = 120.0;
-        players_on_probe_reply(req, &pose, cb);
-        players_on_probe_reply(req, &pose, cb);
+        players_on_probe_reply(req, &pose, cb);   /* 基线 */
+        p->cur_lat += 0.002;         /* 滑行推进 >80m 窗口门 */
+        players_on_probe_reply(req, &pose, cb);   /* 命中 1 */
+        p->cur_lat += 0.002;
+        players_on_probe_reply(req, &pose, cb);   /* 命中 2 → 重建 */
     }
     check(p->state == AI_STATE_FAILED && p->object_id == 0 &&
           p->drift_strikes == 0,
-          "连续 2 次漂移删对象（宽限期缩短后仍可重建）", NULL);
+          "连续 2 次没跟上删对象（宽限期缩短后仍可重建）", NULL);
     check(fabs(p->cur_lat - 31.2010) < 1e-9 &&
           fabs(p->cur_lon - 121.5010) < 1e-9 && p->fix_count == 1,
           "重建后渲染点=最新网络包，旧缓冲已清空", NULL);
@@ -737,6 +828,9 @@ int main(void) {
 
     printf("\n[13] 冻结重建使用最新网络位置 / 沉降期写位置\n");
     check_reconnect_rebuild();
+
+    printf("\n[14] 进港机组条件恢复重试 / PENDING 超时\n");
+    check_create_retry_on_condition_change();
 
     restore_ai_stubs();
     catalog_stop(2000);

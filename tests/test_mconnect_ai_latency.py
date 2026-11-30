@@ -42,19 +42,27 @@ class AiCreateLatencyTest(unittest.TestCase):
         # 现在只允许"标记暂定模型"这一处判断（不阻塞创建）
         self.assertIn("model_provisional", body)
 
-    def test_miss_backoff_is_graded_and_short_at_first(self):
-        self.assertIn("kBackoff", self.players)
-        m = re.search(r"kBackoff\[\]\s*=\s*\{([^}]*)\}", self.players)
-        self.assertIsNotNone(m, "缺少分级退避数组")
-        vals = [float(x.strip()) for x in m.group(1).split(",") if x.strip()]
-        self.assertGreaterEqual(len(vals), 3)
-        self.assertLessEqual(vals[0], 2.0, "首档必须小（机型信息可能马上到）")
-        self.assertLessEqual(max(vals), 30.0)
-        # 旧实现是裸的 30s
-        self.assertIsNone(
-            re.search(r"retry_at = xc_now_sec\(\) \+ 30\.0;\s*/\* 机型目录",
-                      self.players),
-            "仍存在固定 30s 退避")
+    def test_catalog_miss_forces_generic_instead_of_long_backoff(self):
+        """目录/内置表都没命中时也必须 Generic 兜底，不能只退避不创建。
+
+        旧实现 `if (!m.found) { … retry_at = now + 30s; return; }`：
+        冷门机型/目录未扫完时会静默无模型，只能等退避或 FSD 重连。
+        现在 miss 只作诊断标记，随后强制找 ZZZZ 或字面 Generic 并继续
+        走创建链；真正的创建失败由 create_attempts 分级退避。
+        """
+        start = self.players.index("static void ai_create")
+        end = self.players.index("void players_on_assigned_object", start)
+        body = self.players[start:end]
+        miss = body[body.index("if (!m.found)"):
+                    body.index("/* 2020 绝不能拿模块化", body.index("if (!m.found)"))]
+        self.assertIn("Generic Airliner Twin Engines Asobo 00", miss,
+                      "匹配失败必须强制 Generic 兜底")
+        self.assertIn('catalog_match_ex("ZZZZ"', miss,
+                      "先尝试内置 ZZZZ 通用机型")
+        self.assertNotIn("p->state = AI_STATE_FAILED;", miss,
+                         "匹配失败不能直接放弃创建")
+        self.assertNotIn("return;", miss,
+                         "匹配失败后必须继续走创建链")
 
     def test_identity_change_resets_retry(self):
         """机型/航司/尾号变化 → 清零退避并回到 IDLE。"""
