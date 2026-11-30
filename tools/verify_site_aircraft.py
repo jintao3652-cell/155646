@@ -17,28 +17,31 @@
     # 1) 只看本机最近一次上报（离线，读 logs/ 日志）
     python tools/verify_site_aircraft.py
 
-    # 2) 和站点对照（需要站点登录态）
-    python tools/verify_site_aircraft.py --online --token <Bearer token>
-    python tools/verify_site_aircraft.py --online --cookie "SESSION=..."
+    # 2) 和站点对照（站点接口匿名可读，不需要 token）
+    python tools/verify_site_aircraft.py --online --callsign SJX110
 
-    # 3) 指定呼号/日志文件
+    # 3) 指定日志文件（默认按修改时间取最新一份，见 _log_dirs）
     python tools/verify_site_aircraft.py --callsign SJX110 --log logs/xflysim-2026-11-27.log
 
-站点接口：`/pilot/api/fsd/list/allOnlineUser`（需登录；匿名 403）。
-token/cookie 用浏览器开发者工具 → Network 里任意 `/pilot/api/` 请求的头部，
-或环境变量 `XFLYSIM_SITE_TOKEN` / `XFLYSIM_SITE_COOKIE`。
+站点接口：`/pilot/api/fsd/list/allOnlineUser`（2026-11-30 实测**匿名可读**；
+`--token` / `--cookie` / `XFLYSIM_SITE_TOKEN` / `XFLYSIM_SITE_COOKIE` 仍保留，
+登录态下走同一路径）。
 
 ## 判读
 
 | 本地 | 站点 | 结论 |
 |---|---|---|
 | 有 | 有 | 正常 |
-| 有 | null | 服务器侧未采纳 → 看下一节"通道" |
+| 有 | null | 服务器整条丢弃 ACC → 看上面 `[ACC ]` 那行是否报白名单外的键 |
 | null | null | 本机没算出来 → 日志里那行会带 `missing=` |
 
 通道：`equipment/airline/livery` 走 PI（`#SB…:PI:GEN`），
-`engines` 只能走 ACC（`$CQ…:ACC`）。所以"前三个有值、engines 为 null"
-= PI 通了、ACC 没被采纳，与 2026-11-27 的症状完全一致。
+`engines` 只能走 ACC（`$CQ…:ACC`）。
+
+⚠️ 服务器**会**入库 ACC，但对 `config` 按白名单严格解析（七个键），多一个
+未知键就整条丢弃且不回 `$ER` —— 症状是「PI 三个字段正常、engines/lights/
+flaps/onGround 全停在旧值」。2026-11-29 加的 `config.aircraft.engines` 副本
+正是踩了这个坑（详见 docs/上报四字段-根因与修复.md §13）。
 """
 from __future__ import annotations
 
@@ -48,6 +51,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -55,10 +59,38 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_API = "https://api.xflysim.com/pilot/api/fsd/list/allOnlineUser"
 
 RE_REPORT = re.compile(r"\[report\] (?P<cs>\S+) PI (?P<rest>.+)$")
+# 客户端默认只把 FSD 原始报文进日志（`> #SB<cs>:<to>:PI:GEN:EQUIPMENT=…`），
+# 没有 `[report]` 摘要行。只认摘要行会把「本机发了」误判成「本机没发」。
+RE_PI_RAW = re.compile(
+    r">\s*#SB(?P<cs>[A-Za-z0-9_]+):[^:]*:PI:GEN:(?P<rest>.+)$")
 # engines 的唯一来源是发往 SERVER 的全量 ACC，不是 PI 的 ENGINES= 占位。
 RE_ACC_RAW = re.compile(r":SERVER:ACC:(\{.*\})\s*$")
 RE_ACC_SENT = re.compile(r"\[parts\] full ACC -> SERVER（engines=(\d+)")
 FIELDS = ("equipment", "airline", "livery", "engines")
+
+# 服务器对 ACC 的 config 按白名单严格解析：多一个未知键整条丢弃、且不回 $ER
+# （2026-11-30 用站点上 swift 客户端的样本逐键比对确认）。
+ACFG_CONFIG_KEYS = ("is_full_data", "lights", "engines", "gear_down",
+                    "flaps_pct", "spoilers_out", "on_ground")
+# XFlySim FSD 只接受 6 个灯（与 xfly_client.aircraft_profile.SERVER_LIGHT_KEYS 一致）。
+SERVER_LIGHT_KEYS = ("strobe_on", "landing_on", "taxi_on",
+                     "beacon_on", "nav_on", "logo_on")
+
+
+def acc_cfg_audit(text: str) -> dict:
+    """审计一条 ACC 的 config 是否超出白名单（这是 engines 恒 null 的主因）。"""
+    try:
+        obj = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    cfg = obj.get("config") if isinstance(obj, dict) else None
+    if not isinstance(cfg, dict):
+        cfg = obj if isinstance(obj, dict) else {}
+    extra = [k for k in cfg if k not in ACFG_CONFIG_KEYS]
+    lights = cfg.get("lights")
+    extra_lights = ([k for k in lights if k not in SERVER_LIGHT_KEYS]
+                    if isinstance(lights, dict) else [])
+    return {"extra": extra, "extra_lights": extra_lights}
 
 
 def engines_from_acc_json(text: str) -> int:
@@ -95,11 +127,40 @@ def _force_utf8_stdout() -> None:
             pass
 
 
+def _log_dirs() -> list[str]:
+    """客户端的日志目录候选。
+
+    仓库 `logs/` 只记录在仓库里跑的那次；用户实际运行的是发布包
+    （`打包\\client-<ver>\\XFlySimClient.exe`），日志落在它自己目录下。
+    只认仓库 logs/ 会把几天前的旧报文当成今天的证据 —— 这是实打实踩过的坑
+    （读到 11-29 的 ACC，还以为现场没修复）。
+    """
+    dirs: list[str] = []
+    env = os.environ.get("XFLYSIM_LOG_DIR")
+    if env:
+        dirs.append(env)
+    dirs.append(os.path.join(ROOT, "logs"))
+    # 脚本可能在仓库里跑（<repo>/tools/…），也可能被随包发到
+    # <包根>/tools/…，所以兄弟目录都扫一遍，最后按 mtime 取最新。
+    for pat in (os.path.join(ROOT, "*", "logs"),
+                os.path.join(os.path.dirname(ROOT), "*", "logs")):
+        dirs.extend(sorted(glob.glob(pat)))
+    return dirs
+
+
 def latest_log() -> str:
-    base = os.environ.get("XFLYSIM_LOG_DIR") or os.path.join(ROOT, "logs")
-    files = sorted(glob.glob(os.path.join(base, "xflysim-*.log")))
-    if files:
-        return files[-1]
+    """按修改时间取最新的一份客户端日志（不是按文件名排序）。"""
+    cands: list[tuple[float, str]] = []
+    for d in _log_dirs():
+        if not os.path.isdir(d):
+            continue
+        for p in glob.glob(os.path.join(d, "xflysim-*.log")):
+            try:
+                cands.append((os.path.getmtime(p), p))
+            except OSError:
+                pass
+    if cands:
+        return max(cands)[1]
     old = os.path.join(ROOT, "fsd.log")
     return old if os.path.exists(old) else ""
 
@@ -119,6 +180,7 @@ def read_local(path: str, callsign: str = "") -> dict:
                 if n > 0 or "acc_engines" not in out:
                     out["acc_engines"] = n
                     out["acc_raw"] = stripped
+                    out["acc_cfg_keys"] = acc_cfg_audit(rm.group(1))
             sm = RE_ACC_SENT.search(stripped)
             if sm:
                 out["acc_sent_server"] = True
@@ -126,27 +188,37 @@ def read_local(path: str, callsign: str = "") -> dict:
                 out["acc_audit_raw"] = stripped
 
             m = RE_REPORT.search(stripped)
-            if not m:
-                continue
-            cs = m.group("cs")
+            if m:
+                cs, rest = m.group("cs"), m.group("rest")
+                miss: list[str] = []
+                if "missing=" in rest:
+                    rest, _, tail = rest.partition("missing=")
+                    miss = [t for t in tail.strip().split(",") if t]
+                pairs = {}
+                for kv in rest.split():
+                    if "=" in kv:
+                        k, _, v = kv.partition("=")
+                        pairs[k] = v
+            else:
+                m = RE_PI_RAW.search(stripped)
+                if not m:
+                    continue
+                cs, rest = m.group("cs"), m.group("rest")
+                miss = []
+                pairs = {}
+                for kv in rest.split(":"):      # 原始报文用冒号分隔
+                    if "=" in kv:
+                        k, _, v = kv.partition("=")
+                        pairs[k] = v
             if callsign and callsign.upper() != cs.upper():
                 continue
-            rest = m.group("rest")
-            miss: list[str] = []
-            if "missing=" in rest:
-                rest, _, tail = rest.partition("missing=")
-                miss = [t for t in tail.strip().split(",") if t]
             out["callsign"] = cs
-            pairs = {}
-            for kv in rest.split():
-                if "=" in kv:
-                    k, _, v = kv.partition("=")
-                    pairs[k] = v
             out["pairs"] = pairs
             out["missing_sent"] = miss
             out["raw"] = stripped
     if "pairs" not in out:
-        out["error"] = "日志里没有 [report] PI 行（客户端需运行到连线状态）"
+        out["error"] = ("日志里没有 PI 报文（`[report]` 摘要行或 "
+                        "`> #SB…:PI:GEN:` 原始行都没有；客户端需运行到连线状态）")
     return out
 
 
@@ -215,6 +287,9 @@ def pick_player(data, callsign: str) -> dict:
 def print_table(local: dict, site: dict | None, callsign: str) -> int:
     print("=" * 74)
     print(f"站点 aircraft 四字段核对  呼号={callsign or '(未知)'}")
+    if local.get("path"):
+        # 一定要打出来：读错日志（比如几天前那份）会让整张表都是过期结论。
+        print(f"日志: {local['path']}")
     print("=" * 74)
     lp = local.get("pairs") or {}
     sa = (site or {}).get("aircraft") or {}
@@ -229,6 +304,7 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
     except (TypeError, ValueError):
         pass
     acc_n = int(local.get("acc_engines") or 0) or int(local.get("acc_log_engines") or 0)
+    site_missing = bool((site or {}).get("error"))
     for f in FIELDS:
         sv = sa.get(f)
         sv_txt = "" if sv in (None, "", {}, 0) else str(sv)
@@ -239,7 +315,14 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
             lv = lp.get(f.upper(), "")
             sent = bool(lv)
         ok = sent and bool(sv_txt)
-        verdict = "[OK]" if ok else ("[X] 本机没发" if not sent else "[X] 服务器未采纳")
+        if ok:
+            verdict = "[OK]"
+        elif not sent:
+            verdict = "[X] 本机没发"
+        elif site_missing:
+            verdict = "[X] 站点无记录"
+        else:
+            verdict = "[X] 服务器未采纳"
         if not ok:
             bad += 1
         print(f"{f:10s} {lv or '-':28s} {sv_txt or '-':28s} {verdict}")
@@ -248,6 +331,11 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
         print(f"[本机] {local['error']}")
     if site and site.get("error"):
         print(f"[站点] {site['error']}")
+    if site_missing and local.get("path") and os.path.exists(local["path"]):
+        age = (time.time() - os.path.getmtime(local["path"])) / 60.0
+        if age > 10:
+            print(f"[提示] 日志已 {age:.0f} 分钟没写入 —— 客户端大概已退出，"
+                  "站点自然查不到人。先让客户端在线，再跑本工具。")
     if local.get("missing_sent"):
         print(f"[本机] 该条 PI 缺键：{local['missing_sent']}")
     if local.get("raw"):
@@ -258,6 +346,14 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
         print(f"[ACC ] {local['acc_audit_raw']}")
     elif acc_n <= 0:
         print("[ACC ] 日志里没有 `> $CQ…:SERVER:ACC:{…}` —— engines 的唯一通道未发出")
+    audit = local.get("acc_cfg_keys") or {}
+    extra = list(audit.get("extra") or [])
+    extra += [f"lights.{k}" for k in (audit.get("extra_lights") or [])]
+    if extra:
+        print(f"[ACC ] ✗ config 里有白名单外的键：{', '.join(extra)}"
+              "（多一个就整条丢弃）")
+    elif audit:
+        print("[ACC ] ✓ config 只有白名单七个键")
     print()
     if bad == 0:
         print("结论：四个字段两侧一致，无需处理。")
@@ -272,12 +368,14 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
                   "缺席。检查 `[parts] full ACC -> SERVER` 与 "
                   "`服务器不接受直发 SERVER 的 ACC`；PI 的 ENGINES= 只是占位，"
                   "服务器忽略它。")
+        elif extra:
+            print(f"结论：ACC 的 config 里有白名单外的键（{', '.join(extra)}）——"
+                  "服务器严格解析、整条丢弃，所以 engines 恒 null，"
+                  "lights/flaps/onGround 也一起停在旧值。删掉这些键再复验"
+                  "（见 docs/上报四字段-根因与修复.md §13）。")
         else:
-            print(f"结论：本机已向 SERVER 发全量 ACC（engines={acc_n} 台），"
-                  "但站点仍为 null —— 服务器未采纳。pyfsd 本体只把 "
-                  "$CQ…:SERVER:ACC 当未知查询静默丢弃、无站点 API；"
-                  "需在服务器/插件侧解析 config.aircraft.engines 并合并进玩家记录"
-                  "（见 docs/上报四字段-根因与修复.md §12）。")
+            print(f"结论：本机 ACC 形状正确（单层 config、七个键、{acc_n} 台），"
+                  "站点仍 null —— 客户端侧已无可改，需服务端日志确认入库。")
     else:
         print("结论：见上表逐字段判定。")
     return 1 if bad else 0

@@ -140,6 +140,15 @@ LVar 支持（应答机/COM/音频面板等深度机模）
   注意：MConnectConsole.exe 在 MConnect 包根目录，不在 Community。
   tools\\probe.exe 是旧版 2024-only CommBus 探针，不能用来验证本桥。
 
+站点机型字段（equipment/airline/livery/engines）核对
+--------------------------------------------------
+  客户端在线时，在本目录执行（站点接口匿名可读，不用登录）：
+      python tools\\verify_site_aircraft.py --online --callsign <你的呼号>
+  "本地发出"与"站点存储"两列都有值即通。站点 engines 为 null 时，看
+  [ACC ] 那行是否报「白名单外的键」—— 服务器对 ACC 的 config 严格解析，
+  多一个未知键就整条丢弃（症状：机型三个字段正常、engines/lights/flaps
+  全停在旧值）。
+
 版本：{v}
 """
 
@@ -211,6 +220,10 @@ def main() -> int:
         _copy(probe / "probe.cpp", d / "tools/probe.cpp")
         _copy(probe / "build/probe.exe", d / "tools/probe.exe")
         _copy(probe / "build/SimConnect.dll", d / "tools/SimConnect.dll")
+        # 站点四字段核对脚本随包发：用户手里的只有这个包，源码仓库里那份
+        # 他调不到（实测 `python tools\verify_site_aircraft.py` 直接 No such file）。
+        _copy(ROOT / "tools/verify_site_aircraft.py",
+              d / "tools/verify_site_aircraft.py")
         _finish(d, v, mconnect_readme(v))
         built.append(f"mconnect-{v}")
 

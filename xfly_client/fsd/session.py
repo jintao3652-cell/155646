@@ -988,8 +988,11 @@ class FsdSession:
         n_eng = len(full.get("engines") or {})
         if sent_server:
             self._last_acc_server_sent = time.monotonic()
+            # 打出 config 的键：服务器对白名单外的键是**整条丢弃且不回 $ER**，
+            # 一旦哪天真多了键，这一行是唯一能一眼看出来的地方。
             self._log(f"[parts] full ACC -> SERVER（engines="
-                      f"{n_eng if n_eng else '未知(0)'} 台）"
+                      f"{n_eng if n_eng else '未知(0)'} 台, "
+                      f"keys={','.join(full.keys())}）"
                       " —— 本机已发；站点是否采纳请用 "
                       "tools/verify_site_aircraft.py 对照")
         elif n_eng:

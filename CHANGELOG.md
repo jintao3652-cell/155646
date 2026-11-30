@@ -23,6 +23,28 @@
 
 ### Fixed
 
+- **`tools/verify_site_aircraft.py` 打出过期结论，把已修的 bug 当现场问题
+  （2026-11-30，第十六轮）**。真机第一次跑这个脚本时，表格里三个字段全是
+  「本机没发」、engines 判「服务器未采纳」、结论还在说「需 pyfsd 解析
+  config.aircraft.engines」——全是假的：
+  - 日志定位按**文件名排序**取 `仓库/logs` 最新，而仓库里只有 11-29 及之前
+    的日志；用户实际跑的是发布包，日志在 `打包\client-0.0.2\logs`。改为扫
+    仓库/发布包/`dist` 全部候选、**按 mtime** 取最新，并把选中路径打在第一行。
+  - PI 只认 `[report] … PI …` 摘要行，默认日志里只有 FSD 原始报文
+    `> #SB…:PI:GEN:EQUIPMENT=…`，导致 equipment/airline/livery 被误判
+    「本机没发」。增加原始行解析。
+  - 结论文案停留在 §12 被推翻的假设上。改为**白名单审计**：
+    `[ACC ] ✓ config 只有白名单七个键` 或
+    `[ACC ] ✗ config 里有白名单外的键：aircraft, throttle_ratio`。
+  - 人不在线（站点查不到该呼号）时不再判「服务器未采纳」，改判「站点无记录」；
+    日志超过 10 分钟没写入时提示客户端大概已退出。
+  - 脚本随 MConnect 包发布（`tools\verify_site_aircraft.py`）—— 用户手里
+    只有发布包，仓库里那份调不到（`python tools\verify_site_aircraft.py`
+    直接 `No such file`）。
+- **`[parts] full ACC -> SERVER` 日志不带 config 键**。服务器对白名单外的键
+  是整条丢弃且不回 `$ER`，出问题时唯一的线索是这行日志，现在补上
+  `keys=is_full_data,lights,engines,…`。
+
 - **站点 `aircraft.engines` 恒 null：ACC 里多两个键，被服务器整条丢弃
   （2026-11-30，第十五轮）**。XFlySim 服务器对 `$CQ…:ACC` 的 `config` 按
   **白名单**解析（`is_full_data` / `lights` / `engines` / `gear_down` /
