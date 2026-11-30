@@ -425,6 +425,7 @@ int sc_load(char* err, int errcap) {
     RESOLVE_OPT(MapClientDataNameToID,     "SimConnect_MapClientDataNameToID");
     RESOLVE_OPT(CreateClientData,          "SimConnect_CreateClientData");
     RESOLVE_OPT(AddToClientDataDefinition, "SimConnect_AddToClientDataDefinition");
+    RESOLVE_OPT(ClearClientDataDefinition, "SimConnect_ClearClientDataDefinition");
     RESOLVE_OPT(SetClientData,             "SimConnect_SetClientData");
     RESOLVE_OPT(RequestClientData,         "SimConnect_RequestClientData");
 

@@ -76,6 +76,18 @@ static int g_sent_n = 0;
 static char g_sent_last[256];
 static DWORD g_last_cd_id = 0;
 
+/* ---- 捕获通道建立调用（校验 ID 不变量用） ---- */
+#define CALLS_MAX 48
+static DWORD g_defs[CALLS_MAX];       static int g_def_n = 0;
+static DWORD g_clears[CALLS_MAX];     static int g_clear_n = 0;
+static DWORD g_reqs[CALLS_MAX][4];    static int g_req_n = 0;   /*cd,req,def,period*/
+static DWORD g_maps[CALLS_MAX];       static int g_map_n = 0;
+static char  g_map_names[CALLS_MAX][64];
+
+static void reset_calls(void) {
+    g_def_n = g_clear_n = g_req_n = g_map_n = 0;
+}
+
 static HRESULT WINAPI stub_set_client_data(HANDLE h, DWORD cd_id, DWORD define,
                                            DWORD flags, DWORD reserved,
                                            DWORD cb, PVOID data) {
@@ -95,24 +107,57 @@ static HRESULT WINAPI stub_set_client_data(HANDLE h, DWORD cd_id, DWORD define,
 
 /* 通道建立一律成功（桩） */
 static HRESULT WINAPI stub_map(HANDLE h, const char* name, DWORD id) {
-    (void)h; (void)name; (void)id; return S_OK;
+    if (g_map_n < CALLS_MAX) {
+        g_maps[g_map_n] = id;
+        snprintf(g_map_names[g_map_n], sizeof(g_map_names[0]), "%s", name);
+        g_map_n++;
+    }
+    (void)h;
+    return S_OK;
 }
 static HRESULT WINAPI stub_create(HANDLE h, DWORD id, DWORD size, DWORD flags) {
     (void)h; (void)id; (void)size; (void)flags; return S_OK;
 }
+/* 区域已由 WASM 模块建好时，CreateClientData 必然失败（同名只有首个创建者
+ * 能成功）。客户端必须把它当"正常"继续跑。 */
+static HRESULT WINAPI stub_create_fails(HANDLE h, DWORD id, DWORD size,
+                                        DWORD flags) {
+    (void)h; (void)id; (void)size; (void)flags; return E_FAIL;
+}
 static HRESULT WINAPI stub_adddef(HANDLE h, DWORD d, DWORD off, DWORD sz,
                                   float eps, DWORD dat) {
-    (void)h; (void)d; (void)off; (void)sz; (void)eps; (void)dat; return S_OK;
+    (void)h; (void)off; (void)sz; (void)eps; (void)dat;
+    if (g_def_n < CALLS_MAX) g_defs[g_def_n++] = d;
+    return S_OK;
+}
+static HRESULT WINAPI stub_cleardef(HANDLE h, DWORD d) {
+    (void)h;
+    if (g_clear_n < CALLS_MAX) g_clears[g_clear_n++] = d;
+    return S_OK;
 }
 static HRESULT WINAPI stub_request(HANDLE h, DWORD cd, DWORD req, DWORD def,
-                                   DWORD per, DWORD fl, DWORD res, DWORD cb) {
-    (void)h; (void)cd; (void)req; (void)def; (void)per; (void)fl; (void)res;
-    (void)cb; return S_OK;
+                                   DWORD per, DWORD fl, DWORD org, DWORD iv,
+                                   DWORD lim) {
+    (void)h; (void)fl; (void)org; (void)iv; (void)lim;
+    if (g_req_n < CALLS_MAX) {
+        g_reqs[g_req_n][0] = cd;
+        g_reqs[g_req_n][1] = req;
+        g_reqs[g_req_n][2] = def;
+        g_reqs[g_req_n][3] = per;
+        g_req_n++;
+    }
+    return S_OK;
 }
 
-/* 构造一个 CLIENT_DATA 报文 */
+/* 构造一个 CLIENT_DATA 报文。字段顺序必须与 SimConnect.h 完全一致：
+ *   dwSize, dwVersion, dwID,
+ *   dwRequestID, dwObjectID, dwDefineID, dwFlags,
+ *   dwEntryNumber, dwOutOf, dwDefineCount, 然后才是载荷
+ * 漏掉 dwObjectID 会让 dwDefineID 之后的字段整体前移 4 字节 —— 测试若按
+ * 错误布局构造，就会"证明"错位实现是对的（这正是当初没能发现的原因）。 */
 typedef struct {
     DWORD dwSize, dwVersion, dwID, dwRequestID;
+    DWORD dwObjectID;
     DWORD dwDefineID, dwFlags;
     DWORD dwEntryNumber, dwOutOf, dwDefineCount;
     BYTE  data[1];
@@ -121,7 +166,7 @@ typedef struct {
 static void feed_resp(DWORD def_id, DWORD req_id, const char* str) {
     static BYTE buf[1024];
     TestData* d = (TestData*)buf;
-    DWORD hdr = (DWORD)(sizeof(TestData) - 1);
+    DWORD hdr = (DWORD)offsetof(TestData, data);   /* 不能写 sizeof-1（有对齐补齐） */
     memset(buf, 0, sizeof(buf));
     d->dwSize = hdr + 256;
     d->dwID = SC_RECV_ID_CLIENT_DATA;
@@ -135,7 +180,7 @@ static void feed_resp(DWORD def_id, DWORD req_id, const char* str) {
 static void feed_floats(DWORD def_id, DWORD req_id, const float* v, int n) {
     static BYTE buf[1024];
     TestData* d = (TestData*)buf;
-    DWORD hdr = (DWORD)(sizeof(TestData) - 1);
+    DWORD hdr = (DWORD)offsetof(TestData, data);
     memset(buf, 0, sizeof(buf));
     d->dwSize = hdr + (DWORD)n * 4;
     d->dwID = SC_RECV_ID_CLIENT_DATA;
@@ -159,14 +204,14 @@ int main(void) {
 
     /* --- 1. ClientData 结构体布局 --- */
     printf("[1] 结构体布局\n");
-    /* 头是 9 个 DWORD；结构体末尾有 1 字节柔性数组，MSVC 会按 4 字节对齐
-     * 补齐，所以 (sizeof - 1) 不等于 36。用 offsetof 检查真实布局。 */
-    check(offsetof(TestData, data) == 9 * 4,
-          "载荷起始偏移 = 9*4 = 36 字节", NULL);
-    check(offsetof(TestData, dwDefineID) == 4 * 4,
-          "dwDefineID 偏移 16", NULL);
-    check(offsetof(TestData, dwDefineCount) == 8 * 4,
-          "dwDefineCount 偏移 32", NULL);
+    /* 头是 10 个 DWORD（含 dwObjectID）；结构体末尾有 1 字节柔性数组，MSVC
+     * 会按 4 字节对齐补齐，所以 (sizeof - 1) 不等于 40。用 offsetof 检查。 */
+    check(offsetof(TestData, data) == 10 * 4,
+          "载荷起始偏移 = 10*4 = 40 字节", NULL);
+    check(offsetof(TestData, dwDefineID) == 5 * 4,
+          "dwDefineID 偏移 20（前面有 dwObjectID）", NULL);
+    check(offsetof(TestData, dwDefineCount) == 9 * 4,
+          "dwDefineCount 偏移 36", NULL);
 
     /* --- 2. 未初始化的行为 --- */
     printf("\n[2] 未初始化\n");
@@ -186,6 +231,7 @@ int main(void) {
     g_sc.MapClientDataNameToID = stub_map;
     g_sc.AddToClientDataDefinition = stub_adddef;
     g_sc.RequestClientData = stub_request;
+    g_sc.ClearClientDataDefinition = stub_cleardef;
     g_sc_handle = (HANDLE)0x1;
 
     reset_sent();
@@ -217,11 +263,12 @@ int main(void) {
 
     /* --- 5. 响应解析：注册完成 --- */
     printf("\n[5] 响应解析\n");
-    feed_resp(1000 /*CD_DEF_STR*/, 1000 /*CD_REQ_RESP*/, "MF.Version.0.6.0");
+    feed_resp(2001 /*CD_DEF_RESP*/, 3000 /*CD_REQ_RESP*/, "MF.Version.0.6.0");
     check_int(wasmbridge_version(ver, sizeof(ver)), 1, "版本已记录");
     check(strcmp(ver, "0.6.0") == 0, "版本 = 0.6.0", ver);
 
-    feed_resp(1000, 1000, "MF.Clients.Add.mconnect.Finished");
+    feed_resp(2001 /*CD_DEF_RESP*/, 3000 /*CD_REQ_RESP*/,
+              "MF.Clients.Add.mconnect.Finished");
     check_int((int)wasmbridge_state(), (int)WASM_STATE_READY,
               "收到 .Finished → READY");
 
@@ -259,10 +306,13 @@ int main(void) {
             snprintf(rpn, sizeof(rpn), "%d (>L:X)", i);
             wasmbridge_exec_rpn(rpn);
         }
-        wasmbridge_poll(xc_now_sec());   /* 每帧最多发 8 条 */
-        check_int(g_sent_n, 8, "单帧最多发 8 条（限流）");
-        wasmbridge_poll(xc_now_sec());
-        check_int(g_sent_n, 10, "剩余 2 条下一帧发完");
+        wasmbridge_poll(xc_now_sec());   /* 命令区一格：每次 poll 只发 1 条 */
+        check_int(g_sent_n, 1, "单次 poll 只发 1 条（命令区只有一格）");
+        {
+            int k;
+            for (k = 0; k < 9; k++) wasmbridge_poll(xc_now_sec());
+        }
+        check_int(g_sent_n, 10, "后续 poll 依次发完 10 条");
         check(strstr(g_sent[9], "9 (>L:X)") != NULL, "顺序保持（最后是 9）",
               g_sent[9]);
     }
@@ -276,8 +326,8 @@ int main(void) {
             snprintf(rpn, sizeof(rpn), "%d (>L:X)", i);
             wasmbridge_exec_rpn(rpn);
         }
-        /* 全部发完（多轮 poll，每轮限流 8 条） */
-        for (i = 0; i < 30; i++) wasmbridge_poll(xc_now_sec());
+        /* 全部发完（每轮 poll 发 1 条，64 条命令需要 ≥64 轮） */
+        for (i = 0; i < 90; i++) wasmbridge_poll(xc_now_sec());
         /* 队列容量 64 → 实际只保留最后 64 条（36..99），最早 36 条被丢弃。
          * 断言：最后一条是最新命令，且第 0 条不是最早的 0。 */
         check(strstr(g_sent_last, "99 (>L:X)") != NULL,
@@ -294,12 +344,16 @@ int main(void) {
     check_int(wasmbridge_watch("(A:LIGHT LANDING,Bool)", 0), 0, "注册 slot 0");
     check_int(wasmbridge_watch("(A:GEAR HANDLE POSITION,Percent)", 1), 0,
               "注册 slot 1");
+    wasmbridge_poll(xc_now_sec());   /* 第 1 轮只发 MF.SimVars.Clear */
+    wasmbridge_poll(xc_now_sec());
     wasmbridge_poll(xc_now_sec());
     {
         int i, found = 0;
         for (i = 0; i < g_sent_n; i++)
             if (strstr(g_sent[i], "MF.SimVars.Add.(A:LIGHT LANDING,Bool)")) found = 1;
         check(found, "命令格式 = MF.SimVars.Add.<expr>", NULL);
+        check(strstr(g_sent[0], "MF.SimVars.Clear") != NULL,
+              "先 Clear 再 Add（每轮 1 条，不覆盖）", g_sent[0]);
     }
 
     printf("\n[8b] 值回填\n");
@@ -308,7 +362,7 @@ int main(void) {
         check_int(wasmbridge_get_value(0, &v), 0, "回填前无值");
         {
             float vals[2] = { 1.0f, 0.5f };
-            feed_floats(1001 /*CD_DEF_FLOAT*/, 1001 /*CD_REQ_LVARS*/, vals, 2);
+            feed_floats(2012 /*CD_DEF_MY_LVARS*/, 3002 /*CD_REQ_LVARS*/, vals, 2);
         }
         check_int(wasmbridge_get_value(0, &v), 1, "回填后有值");
         check(v == 1.0, "slot0 = 1.0", NULL);
@@ -322,21 +376,135 @@ int main(void) {
     {
         float vals[1] = { 9.9f };
         double v = 0.0;
-        feed_floats(999 /* 非本客户端定义 */, 1001, vals, 1);
+        feed_floats(2999 /* 非本客户端定义 */, 3002, vals, 1);
         check_int(wasmbridge_get_value(0, &v), 1, "旧值保持不变");
         check(v == 1.0, "未被错误报文覆盖", NULL);
     }
 
-    /* --- 10. 注册超时 → FAILED --- */
-    printf("\n[10] 注册超时\n");
+    /* --- 10. 注册超时：先回退前缀，两次都超时才 FAILED --- */
+    printf("\n[10] 注册超时与回退\n");
     wasmbridge_shutdown();
     reset_sent();
-    wasmbridge_init();          /* 重新进入 REGISTERING */
+    wasmbridge_init();          /* 重新进入 REGISTERING（主前缀 XFlySimBridge） */
     check_int((int)wasmbridge_state(), (int)WASM_STATE_REGISTERING, "回到 REGISTERING");
-    wasmbridge_poll(xc_now_sec() + 10.0);   /* 模拟 10 秒后 */
+    check(strcmp(wasmbridge_prefix(), "XFlySimBridge") == 0,
+          "主前缀 = XFlySimBridge（不与 MobiFlight 抢区）", wasmbridge_prefix());
+    wasmbridge_poll(xc_now_sec() + 6.0);    /* 第一轮超时 → 换前缀重试 */
+    check_int((int)wasmbridge_state(), (int)WASM_STATE_REGISTERING,
+              "首个 5s 超时后回退重试，而不是直接判失败");
+    check(strcmp(wasmbridge_prefix(), "MobiFlight") == 0,
+          "已回退到 MobiFlight.*", wasmbridge_prefix());
+    wasmbridge_poll(xc_now_sec() + 12.0);   /* 第二轮也超时 */
     check_int((int)wasmbridge_state(), (int)WASM_STATE_FAILED,
-              "超时 5s → FAILED（WASM 模块未装）");
+              "两个前缀都超时 → FAILED（WASM 模块未装）");
     check_int(wasmbridge_exec_rpn("1 (>L:X)"), -1, "FAILED 后拒绝 RPN");
+
+    /* --- 12. 通道 ID 不变量 ---
+     * 这几条错误的共同点是：SimConnect **不返回失败码**，只在 dispatch 里
+     * 丢一条 EXCEPTION，现象统一是"桥 failed、日志里一句有用的都没有"。
+     * 本轮实测就是栽在 (a)：两条通道共用 DefineID → 定义被追加成 2048 字节
+     * → 写入 INVALID_DATA_SIZE 被整个丢弃 → 模块收到的永远是空串。 */
+    printf("\n[12] 通道 ID 不变量\n");
+    {
+        int i, j, bad;
+
+        /* (a) 一个本地 ClientDataID 只能绑一个名字。
+         * 回退前缀如果复用主前缀的 ID，MapClientDataNameToID 会抛
+         * DUPLICATE_ID / ILLEGAL_OPERATION，回退分支 100% 失败。 */
+        bad = 0;
+        for (i = 0; i < g_map_n; i++)
+            for (j = i + 1; j < g_map_n; j++)
+                if (g_maps[i] == g_maps[j] &&
+                    strcmp(g_map_names[i], g_map_names[j]) != 0) bad = 1;
+        check(!bad, "回退前缀用独立 ClientDataID（同一 ID 不能改映射）", NULL);
+    }
+    /* 下面三条要求"同一次 init 内"成立，先清掉累计捕获再跑一次干净初始化 */
+    wasmbridge_shutdown();
+    reset_calls();
+    reset_sent();
+    wasmbridge_init();
+    {
+        int i, j, dup = 0, missing = 0, visframe = 0;
+
+        /* (b) 每条通道独占一个 DefineID。AddToClientDataDefinition 是**追加**
+         * 语义，共用就会变成"2 项 × 1024 字节 = 2048 字节"的定义去配 1024
+         * 字节的区域 —— SetClientData / RequestClientData 全部 INVALID_DATA_SIZE，
+         * 写入被静默丢弃、区域永远全 0。 */
+        for (i = 0; i < g_def_n; i++)
+            for (j = i + 1; j < g_def_n; j++)
+                if (g_defs[i] == g_defs[j]) dup = 1;
+        check(!dup, "每条通道的 DefineID 互不相同", NULL);
+
+        /* (c) 重复初始化会把定义越堆越大，所以 AddTo 之前必须先 Clear */
+        for (i = 0; i < g_def_n; i++) {
+            int seen = 0;
+            for (j = 0; j < g_clear_n; j++)
+                if (g_clears[j] == g_defs[i]) seen = 1;
+            if (!seen) missing = 1;
+        }
+        check(!missing, "AddTo 之前都 ClearClientDataDefinition 过", NULL);
+
+        /* (d) period 只能是 0/1/3。2 是 VISUAL_FRAME —— 实测就是它把
+         * "写入其实失败了"掩盖成"每一帧都在收空串"。 */
+        for (i = 0; i < g_req_n; i++)
+            if (g_reqs[i][3] == 2) visframe = 1;
+        check(!visframe, "RequestClientData 不用 VISUAL_FRAME(2)", NULL);
+    }
+
+    /* --- 11. 区域已存在（Create 失败）不得阻断注册 ---
+     * 这是实测踩到的死锁：WASM 模块先建好区域时，客户端 CreateClientData
+     * 必然失败；旧实现把它当致命错误直接 return，于是"名字映射成功但放弃
+     * 订阅"，桥永远 failed。 */
+    printf("\n[11] Create 失败（区域已由 WASM 建好）\n");
+    wasmbridge_shutdown();
+    reset_sent();
+    g_sc.CreateClientData = stub_create_fails;
+    check_int(wasmbridge_init(), 0, "init 仍返回 0（不因 Create 失败放弃）");
+    check_int((int)wasmbridge_state(), (int)WASM_STATE_REGISTERING,
+              "仍进入 REGISTERING（继续注册）");
+    {
+        int i, found = 0;
+        for (i = 0; i < g_sent_n; i++)
+            if (strstr(g_sent[i], "MF.Clients.Add.mconnect")) found = 1;
+        check(found, "仍然发出了 MF.Clients.Add.mconnect", NULL);
+    }
+    check(strcmp(wasmbridge_last_error(), "") == 0 ||
+              strstr(wasmbridge_last_error(), "CreateClientData") == NULL,
+          "Create 失败不写入最后错误（它是预期情况）", wasmbridge_last_error());
+    g_sc.CreateClientData = stub_create;
+
+    /* --- 13. 就绪后补问版本 ---
+     * start_registration 的 Ping / Version.Get / Clients.Add 是同一帧连续三次
+     * SetClientData，而命令区只有一格：WASM 每帧只读到最后一个值。实测就是
+     * 桥 ready 了、版本却永远是空串。所以就绪后要单独补问（队列空时才发）。 */
+    printf("\n[13] 就绪后补问版本\n");
+    wasmbridge_shutdown();      /* 同时清掉缓存的版本 */
+    reset_sent();
+    wasmbridge_init();
+    {
+        char v[32];
+        check_int(wasmbridge_version(v, sizeof(v)), 0, "重启后版本缓存已清空");
+    }
+    reset_sent();               /* 只统计就绪之后的补问 */
+    feed_resp(2001 /*CD_DEF_RESP*/, 3000 /*CD_REQ_RESP*/,
+              "MF.Clients.Add.mconnect.Finished");
+    check_int((int)wasmbridge_state(), (int)WASM_STATE_READY, "重新就绪");
+    {
+        int i, n = 0;
+        double t = xc_now_sec();
+        wasmbridge_poll(t);
+        for (i = 1; i <= 6; i++) wasmbridge_poll(t + (double)i);
+        for (i = 0; i < g_sent_n; i++)
+            if (strstr(g_sent[i], "MF.Version.Get")) n++;
+        check(n >= 1, "就绪后补问了 MF.Version.Get", NULL);
+        check(n <= 3, "最多补问 3 次，不刷屏", NULL);
+    }
+    feed_resp(2001 /*CD_DEF_RESP*/, 3000 /*CD_REQ_RESP*/, "MF.Version.0.0.2");
+    {
+        char v[32];
+        check_int(wasmbridge_version(v, sizeof(v)), 1, "补问后版本已记录");
+        check(strcmp(v, "0.0.2") == 0, "版本 = 0.0.2（自研桥）", v);
+    }
 
     printf("\n== 结果: %d 通过, %d 失败 ==\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

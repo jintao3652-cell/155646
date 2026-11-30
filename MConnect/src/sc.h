@@ -416,14 +416,25 @@ typedef HRESULT (WINAPI* PFN_SC_SetClientData)(HANDLE hSimConnect,
                                                DWORD dwReserved,
                                                DWORD cbUnitSize,
                                                PVOID pData);
+/* 清空一个 ClientData 定义（不是"删除区域"，只清字段布局）。
+ * AddToClientDataDefinition 是**追加**语义：不清就重复添加会把这个定义
+ * 越堆越大，最终与区域尺寸不符 → INVALID_DATA_SIZE，写入被静默丢弃。 */
+typedef HRESULT (WINAPI* PFN_SC_ClearClientDataDefinition)(HANDLE hSimConnect,
+                                                           DWORD DefineID);
+/* SimConnect_RequestClientData 是 **9 个参数**（SDK SimConnect.h:1083）：
+ *   (handle, ClientDataID, RequestID, DefineID, Period, Flags,
+ *    origin, interval, limit)
+ * 注意**没有** cbUnitSize —— 那是 SetClientData 的参数（SimConnect.h:1084，
+ * 7 个参数）。两者别混。 */
 typedef HRESULT (WINAPI* PFN_SC_RequestClientData)(HANDLE hSimConnect,
                                                    DWORD ClientDataID,
                                                    DWORD RequestID,
                                                    DWORD DefineID,
                                                    DWORD Period,
                                                    DWORD Flags,
-                                                   DWORD dwReserved,
-                                                   DWORD cbUnitSize);
+                                                   DWORD origin,
+                                                   DWORD interval,
+                                                   DWORD limit);
 
 /* ---------------- API 表 ---------------- */
 
@@ -459,6 +470,7 @@ typedef struct {
     PFN_SC_MapClientDataNameToID        MapClientDataNameToID;
     PFN_SC_CreateClientData             CreateClientData;
     PFN_SC_AddToClientDataDefinition    AddToClientDataDefinition;
+    PFN_SC_ClearClientDataDefinition    ClearClientDataDefinition;
     PFN_SC_SetClientData                SetClientData;
     PFN_SC_RequestClientData            RequestClientData;
 

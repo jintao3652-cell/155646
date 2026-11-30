@@ -92,7 +92,14 @@ int  wasmbridge_get_value(int slot, double* out);
 WasmState wasmbridge_state(void);
 const char* wasmbridge_state_name(WasmState s);
 int  wasmbridge_version(char* out, int cap);
+/* 当前使用的默认通道前缀（"XFlySimBridge"，回退时为 "MobiFlight"）。 */
+const char* wasmbridge_prefix(void);
+/* 最近一次失败原因（通道建立/注册超时）；无失败时返回空串。 */
+const char* wasmbridge_last_error(void);
 void wasmbridge_dump(void);
+/* 把 WASM 模块自己写的日志尾部打到控制台（找不到文件就什么都不做）。
+ * 模块用 WASI 写文件，落点随模拟器版本不同，这里把几个可能位置都试一遍。 */
+void wasmbridge_dump_module_log(void);
 
 /* 处理 SIMCONNECT_RECV_CLIENT_DATA（派发回调转交）。 */
 void wasmbridge_on_client_data(const void* pkt, DWORD cbData);

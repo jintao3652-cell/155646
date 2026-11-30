@@ -6,6 +6,228 @@
 
 ### Added
 
+- **`MConnectConsole.exe --wasm-selftest`：WASM 桥端到端自检**。
+  `ready` 只证明 `MF.Clients.Add` 的 `Finished` 回包到了（注册握手成功），
+  并不证明命令区可写、RPN 会被执行、LVars 数组能读回。自检用自造 LVar
+  做闭环：`4242 (>L:XFYSIM_SELFTEST)` → `MF.SimVars.Add.(L:XFYSIM_SELFTEST)`
+  → 读回比对，返回码 0/1，可直接用在装机验收与 CI 里。不依赖机模。
+  2026-11-30 真机（MSFS 2020 + Fenix A319）：`[√] 自检通过：写 4242 → 读回 4242`。
+
+### Fixed
+
+- **命令区只有一格，同一帧发多条命令会静默丢命令（2026-11-30，第十三轮）**。
+  `wasmbridge_poll` 原来每轮最多发 8 条，而 WASM 侧 Command 区是一格
+  1024 字节字符串，ON_SET 通知会合并 —— 每帧只有最后一个值被读到。现象：
+  桥 `ready` 但 `version=""`；"写 RPN 后紧接着注册监视变量"必然丢一半。
+  改为**每次 poll 只发一条**（主循环 10~25ms 一次，仍有 40~100 条/秒），
+  版本在就绪后单独补问（队列空时才发，最多 3 次）。
+
+- **退出时把模块全局的 `MAX_VARS_PER_FRAME` 设成 0 → 后续所有运行都读不到值
+  （2026-11-30，第十三轮）**。`wasmbridge_shutdown()` 原以
+  `MF.Config.MAX_VARS_PER_FRAME.Set.0` 收工，但这是**模块全局**设置、跨进程
+  存活：此后模块每帧 `read_vars()` 直接 `n=0`，LVars 区一直停在上一次内容。
+  实测表现极具误导性 —— 命令全部收到（模块日志有 `MF.SimVars.Add.…`）、
+  就是读不到值，而且跑一次 `--dump-wasm` 就把机器毒化。同一条设置还会连带
+  废掉同一模块上的 MobiFlight Connector。现在收工不发该命令，改为**就绪时
+  显式设回上限**（`g_need_maxvars`）。
+
+- **版本号永远为空**。注册三连（Ping / Version.Get / Clients.Add）同一帧
+  连续三次 `SetClientData`，前两条被覆盖 —— 注册能成只是因为最后一条恰好是
+  `Clients.Add`。就绪后补问版本，`shutdown` 同时清掉版本缓存（重启后旧版本
+  号会留在日志里，比没有更误导）。
+
+- **DefineID 被多条通道共用 → 定义翻倍成 2048 字节，写入被静默丢弃
+  （2026-11-30，第十二轮）**。`AddToClientDataDefinition` 是**追加**语义：
+  Command 与 Response 共用 `CD_DEF_STR` 后，定义变成 "2 项 × 1024 字节"，
+  而区域只有 1024 字节，于是 `SetClientData` / `RequestClientData` 全部
+  `INVALID_DATA_SIZE(19)` —— **返回值是 S_OK**，错误只在 dispatch 里异步
+  冒一条 `EXCEPTION`，写入被整个丢掉。模块日志现象：
+  `recv[XFlySimBridge] cb=1064 cnt=1 avail=1023 ""`（长度对了、内容是空串）。
+  现在 ClientDataID / DefineID / RequestID 三段分开（1000 / 2000 / 3000），
+  每条通道独占一个 DefineID，且每次 `AddTo` 前先 `ClearClientDataDefinition`
+  （重复初始化 / 回退重试会继续追加）。
+
+- **WASM 模块用"短写"回包 → ack 全部被丢弃（2026-11-30，第十二轮）**。
+  `SimConnect_SetClientData` 的 `cbUnitSize` 小于区域尺寸时返回 `S_OK`，
+  但异步抛 `INVALID_DATA_SIZE` 并丢弃整次写入，所以 `boot probe hr=0` /
+  `ack hr=0` 都是假象。模块侧所有写入改走 `write_area_text()` /
+  `write_area_bytes()`，统一补 0 到整块区域尺寸（1024 / 4096）——
+  与 MobiFlight 模块按 `MOBIFLIGHT_MESSAGE_SIZE` 整块写一致。
+
+- **`PERIOD_ON_SET` 常量写成 2（那是 `VISUAL_FRAME`）**。SDK 里
+  `0=NEVER 1=ONCE 2=VISUAL_FRAME 3=ON_SET 4=SECOND`。写成 2 会订成"每帧"，
+  既浪费又把"写入失败"掩盖成"一直在收空串"（日志里 `dispatch id=16` 刷屏
+  就是这个）。两侧统一改为 3，并抽成具名常量。
+
+- **回退前缀复用同一批本地 ClientDataID → 回退分支必然失败**。
+  同一个 ID 不能改映射到另一个名字，`MapClientDataNameToID` 会抛
+  `DUPLICATE_ID` / `ILLEGAL_OPERATION`。回退改用独立的一段（1500/1501 +
+  2020/2021）。
+
+- **同名前缀重复注册会分配新槽位 → 区域名换 ID，映射失败**。模块现在
+  同名直接复用已有槽位并补发 ack。
+
+- **`reenlist_all()` 每次 `FlightLoaded` 都重新 `AddDef`** → 定义越堆越大，
+  之后所有写入 `INVALID_DATA_SIZE`。改为只重映射 + 重订阅（定义是客户端侧
+  描述，区域重建不影响它）。
+
+- **异常名表整体错位**：`sc: EXCEPTION 0x19(ALREADY_SUBSCRIBED)` 实际是
+  `ILLEGAL_OPERATION`、`0x1d(CLIENT_DATA_NOT_FOUND)` 实际是 `DUPLICATE_ID`
+  （后者这个枚举值根本不存在）。旧表抄自 FS2004/ESP 时代，从第 8 项起全错，
+  排查时按错名字去猜方向必然跑偏。已按 SDK `SIMCONNECT_EXCEPTION` 逐个对齐。
+
+### Added
+
+- `TestChannelIdInvariants` / `TestWasmWriteSize` 两组契约测试（6 条）：
+  DefineID 必须互不相同、AddTo 前必须 Clear、period 不得为 2、
+  回退 ID 必须独立、模块不得直接短写、`reenlist` 不得重新 AddDef。
+
+- **`dwDefineCount` 被当成字节数 → 命令永远是空串（2026-11-30，第十一轮）**。
+  模块日志现场：
+
+  ```
+  recv[XFlySimBridge] def=2001 req=0 cnt=1 ""
+  ```
+
+  `SIMCONNECT_RECV_CLIENT_DATA.dwDefineCount` 是"返回的数据**项个数**"。我们的
+  数据定义是"offset 0 起 1024 字节的单个项"，所以它恒等于 **1**。旧代码
+  `n = dwDefineCount` 只 memcpy 1 个字节，`buf` 永远是空串 → 任何
+  `MF.Clients.Add.*` 都匹配不上 → 永不回 `.Finished` → 客户端 5s 超时 → `failed`。
+
+  现在改用 `cbData - offsetof(RecvClientData, dwData)` 推真实可用字节数
+  （用 `offsetof` 而非手写 40，结构体一改也不会错位）。
+
+- **`setup_channel` 的 `def_size` 传了 DATATYPE 枚举 → 所有通道定义只有 9 字节**。
+  4 处调用点都写成 `SC_DATATYPE_STRING256`，而它等于 **9**，于是
+  `AddToClientDataDefinition(def, 0, 9, 0, UNUSED)` 只定义 9 个字节，SimConnect
+  把每次写入裁剪到 9 字节，**hr 全是 S_OK、完全静默**。长短命令（尤其
+  `MF.SimVars.Set.<RPN>`）会被腰斩。现已全部改为明确字节数
+  （`WASM_STR_LEN` / `WASM_LVARS_DEF`），并加契约用例禁止再传 DATATYPE。
+
+- **`--dump-wasm` 只打印日志末尾 12 行 → 关键行永远被冲掉**。模块每秒会产生
+  几十条 `dispatch #N id=16` 采样行，末尾 12 行全是它们，`recv` / `EXCEPTION` /
+  `hr≠0` 全被挤出窗口。现在按「头 20 行（module_init/SC_Open/注册）+
+  关键行（recv/异常/失败，最多 30）+ 尾 3 行」三段摘录。
+
+- **模块补记 SimConnect `EXCEPTION`**（`RECV_ID_EXCEPTION = 1`）。多数 SimConnect
+  错误（区域不存在、参数非法）**只**从这条消息报出来，不记就完全静默。
+
+- **wasm 缺官方工具链标记 → AOT 编出 DLL 但模拟器不实例化（2026-11-30，第十轮）**。
+  这是"桥永远 `failed`"的真正根因，之前几轮全在协议层排查，都扑空了。
+
+  现象极具误导性：`LocalState\packages\xflysim-bridge\*.dll` **有时间戳**（说明
+  包被识别、wasm 被 AOT 编译成功）、`--dump-wasm` 也没有任何 `wasm:` 报错，
+  但 `module_init` 一次都没执行、模块日志第一个字节都没写出来。
+
+  把本机 Community 里 200+ 个 `.wasm` 的 custom section 与导出集全解析后对比：
+
+  | 模块 | `target_features` | `StackSizesSection` | `GuardPages` | `malloc`/`free` | `__wasm_call_ctors` |
+  |---|---|---|---|---|---|
+  | MobiFlight / FSUIPC7 / XVoice / PMDG | ✓ | 部分 | 部分 | ✓ | ✓ |
+  | **xflysim-bridge（修复前）** | **✗** | **✗** | **✗** | **✗** | **✗** |
+
+  它是整个 Community 里唯一三样全无的模块。补法就是照抄官方
+  `vs\2022\Microsoft.Cpp.MSFS.Common.targets:121/129`：
+
+  - 编译加 `-fstack-size-section`（生成 `StackSizesSection`）、`-mbulk-memory`
+    （生成 `target_features`）、`-fvisibility=hidden`、`-ffunction-sections`、
+    `-fdata-sections`、`-fno-stack-protector`、`-fno-exceptions`、
+    `-fms-extensions`、`-fwritable-strings`，target 改 `wasm32-unknown-wasi`；
+  - 链接加 `--stack-guard-page --export-dynamic --export=malloc --export=free
+    --export=__wasm_call_ctors --export-table --export=mallinfo --export=mchunkit_begin
+    --export=mchunkit_next --export=get_pages_state --export=mark_decommit_pages`，
+    并链 `<SDK>\WASM\WasmVersions\MSFS_WasmVersions.a` +
+    导出 `GetSimConnectVersion` / `GetExtensionVersion` / `GetExtensionVersionBuffer`。
+
+  产物从 55,586 涨到 **68,766 字节**，导出 16 项，custom section 与官方一致。
+
+  build.ps1 末尾加了自检：缺 `target_features` / `StackSizesSection` /
+  `GetSimConnectVersion` 等任一项就直接失败，不再"编出了文件就当成功"。
+  契约测试同步新增 `test_build_uses_official_msfs_toolchain_flags`、
+  `test_build_output_declares_msfs_sections`、`test_no_stack_protector_symbols_become_imports`。
+
+- **`--allow-undefined` 不是敌人**：它是官方参数集里本来就有的开关。之前把它
+  禁掉（想借此抓 `__stack_chk_fail`）方向错了——官方靠 `-fno-stack-protector`
+  保证不漏。契约测试改为**直接校验产物导入表**里没有 `stack_chk` 一类符号。
+
+- **`CreateClientData` 失败被当成致命错误 → 注册死锁（2026-11-29 第九轮）**。
+  同一个 ClientData 名字只有第一个创建者能建成功：模块在 `module_init` 里建、
+  MConnect 启动时又建一遍，后建的一方必然拿到失败码。旧代码两侧都把失败
+  直接 `return`：
+  - 模块侧 `map_name()`：`Create` 失败即返回 0 → 整个 `register_client`
+    放弃 → 模块连默认 `Command` 通道都不订阅，永远收不到命令；
+  - 客户端侧 `setup_channel()`：`Create`/`AddToClientDataDefinition` 失败
+    即 `return 0` → 通道标记失败 → 不订阅、不写命令。
+
+  于是"谁先建"决定了桥能不能用，随机出现 `failed`。现在两侧都只把失败
+  当"区域已存在，按共享区继续"，只有 `MapClientDataNameToID` 才是硬条件
+  （MobiFlight 的模块同样不看 `Create` 的返回值）。新增用例
+  `MConnect/test/wasmbridge_test.c [11]`（`Create` 故意返回 `E_FAIL`，
+  断言仍进入 `REGISTERING` 且照常发出 `MF.Clients.Add.mconnect`）。
+
+- **`.Finished` 回包发错了区域**：MobiFlight 的实际实现是
+  `SendNewClientResponse(client, nc)` → `SendResponse(data, client)`，即回给
+  **发起注册的客户端**的 `Response` 区；我们之前只写进新客户端自己的
+  `Response`，客户端若只订阅默认通道就永远等不到（超时的另一半原因）。
+  现在两个区域都写一份，并在日志里分别打 `ack -> requester` / `ack -> self`。
+
+- **`commit_pages` 差点变成 import（模块实例化杀手）**：加文件日志后用上
+  stdio 的文件缓冲，Asobo 版 wasi-libc 的 sbrk 会把自定义扩展
+  `__wasi_commit_pages`（`wasi/api.h:2277`）拉进导入表。MobiFlight 的模块
+  导入表里**没有**它，宿主是否导出无保证 —— 缺一项就整模块静默不实例化。
+  在 `module.cpp` 里定义了 `__imported_wasi_snapshot_preview1_commit_pages`
+  把引用吃掉（只依赖 `memory.grow`，commit 只是宿主侧物理页提示）。
+  `tests/test_wasm_bridge_contract.py` 新增
+  `test_no_asobo_only_wasi_extensions` 锁死。
+
+### Added
+
+- **WASM 模块自带文件日志 + 心跳**（`wasm/xflysim-bridge/module.cpp`）：
+  `module_init` 第一句就按候选路径开 `xflysim-bridge.log`，逐步记录
+  `SC_Open hr=` / `subscribe` / `CallDispatch` / 每个区域 `map`+`create` 的
+  返回值 / `boot probe` / 收到的前 40 条命令。`--dump-wasm` 在 `failed` 时
+  自动把这份日志末尾 12 行打出来（`wasmbridge_dump_module_log()`），
+  省掉"猜是没加载还是没跑通"这一步。
+- 模块在还没有真实客户端注册时每 180 次派发往默认 `Response` 写
+  `XFYSIM-HB <n>`；客户端识别后打
+  `wasm: 模块心跳 "…"（模块在运行，但注册回包没到）`。
+- 模块订阅 `FlightLoaded`，收到后重新映射并重新订阅所有客户端通道
+  （`reenlist_all()`），避免换机/载入飞行后 ClientData 区被重建导致"连过一次
+  就再也不响应"。
+
+
+- **WASM 桥永远 `failed` 的真根因：import 的 `HANDLE` 类型写成了 i32（2026-11-29
+  第八轮，已部署待真机验证）**。真机 `--dump-wasm` 一直报
+  `注册超时（WASM 模块未加载/未响应）`，连回退到 `MobiFlight.*` 也超时。
+  逐层排查后确认：模拟器**已经把包编译成 DLL**
+  （`LocalState\packages\xflysim-bridge\m1cff03aee066f84f_0.dll`，67 KB，
+  22:19 生成），说明包被识别、模块被 AOT 编译，但 `module_init` 从未执行、
+  `SimConnect_connection` 里也没有本模块的名字。
+  比对两个**确实能在 2020 里跑**的模块（`MobiFlightWasmModule.wasm`、
+  `FSUIPC7_WASM.wasm`）的导入表发现：MSFS 的 WASM host 按自身原生 x64 签名
+  提供 `env.SimConnect_*`，**`HANDLE` 是 `i64` 而不是 `i32`**
+  （`SimConnect_Open` 首参是"指向 i64 句柄的指针"= i32、第 5 参
+  `hEventHandle` 是 i64）。类型不匹配时导入绑定失败，模块静默不实例化 ——
+  这正是"有 DLL 产物、但永不连 SimConnect、且零日志"的原因。
+  改法：`module.cpp` 用 `typedef long long ScHandle` 重写 10 个导入声明，
+  `g_h` 改 `ScHandle`；并新增
+  `tests/test_wasm_bridge_contract.py::TestWasmImportSignatures`（3 项）
+  直接解析 wasm 类型段，锁定"句柄必须 i64"并与 MobiFlight 模块逐项比对。
+  同时修 `SIMCONNECT_RECV_ID_EVENT_FRAME`：正确值是 **7**（原写 14，那是
+  `CUSTOM_ACTION`），导致"按帧读 LVar"永不触发、LVars 区不刷新。
+
+- **新增 WASM 模块自检探针 `XFYSIM-BOOT`**：`module_init` 成功后往默认
+  `Response` 区写 `XFYSIM-BOOT ok ver=0.0.2`；MConnect 建好通道后用
+  `PERIOD_ONCE` 读一次，日志打
+  `wasm: 模块自检 "…" → WASM 模块已加载并跑过 module_init`。
+  这样"模块没加载"与"加载了但 SimConnect 打不开"在日志里能直接区分，
+  不用再靠猜。
+
+- 顺带核实并写死两处易错契约（`SimConnect_RequestClientData` 只有 **9** 个
+  参数、`cbUnitSize` 属于 `SimConnect_SetClientData`），契约测试会拦住误改。
+
+### Added
+
 - **自研 WASM 桥改为 ClientData 协议，MSFS 2020/2024 全系列通用（2026-11-29，
   真机验证待办）**：原 `xflysim-bridge` 走 CommBus（`fsCommBusRegister/Call`），
   那是 MSFS 2024 专属——2020 模拟器与其 SimConnect.dll 完全没有 CommBus 导出
@@ -83,6 +305,124 @@
   C 10/10（players_test 26/26）、Python 全绿。
 
 ### Fixed
+
+- **WASM 桥首次真机验证即 `failed`：四处独立致命错，任何一处都足以让桥
+  完全连不上，且全都不报错（2026-11-29 第八轮，实测
+  `MConnectConsole.exe --dump-wasm` → `WASM 桥状态: failed`；同一份输出里
+  `--scan-only` 完全正常，说明与机型匹配无关）**：
+  ① **接收报文头漏了 `dwObjectID`**（`wasmbridge.c` 与 `pmdgbridge.c` 各一份
+  手写结构）→ `dwDefineID` 及其后所有字段整体前移 4 字节，
+  `d->dwDefineID == CD_DEF_STR/CD_DEF_FLOAT` 永远不成立，响应与 LVars 全被
+  丢弃，注册 5s 超时判 failed。改为复用 `sc.h` 里已经写对的
+  `SC_RECV_SIMOBJECT_DATA`，PMDG 侧补上字段；载荷起点从 `sizeof()-1`
+  改为 `offsetof()`（前者算进了尾部对齐补齐）。
+  ② **`CreateClientData(..., 0x1)` 把 `READ_ONLY` 当成了 `ALLOW_SHARED`**：
+  `SimConnect.h` 里根本没有 ALLOW_SHARED，`0x1` 是"只允许创建者写入"。
+  两侧都按 0x1 建区 → 谁也不是稳定创建者 → 命令/响应单向堵死。两侧统一
+  改 `DEFAULT(0)`。
+  ③ **`RequestClientData` 的 origin 传了 `SC_UNUSED`(0x7FFFFFFF)**（非法偏移，
+  SimConnect 直接 E_FAIL，通道根本没订阅上），且 `sc.h` 的函数指针原型
+  少两个参数（`dwReserved/cbUnitSize` 实际是 `origin/interval/limit`）。
+  原型改成 9 参数，调用点 origin/interval/limit 全 0。
+  ④ **两侧区域尺寸不一致**（客户端 256/128 vs WASM 1024/4096）→ 后建一方
+  Create 失败。统一 1024/1024/4096，并把客户端 LVars 定义改为按字节
+  （原来传 `DATATYPE_FLOAT32` 只覆盖 4 字节，每帧只回读 1 个变量）。
+
+  另外三处"装了模块也不生效"的独立原因一并修掉：
+  - **wasm 把 `__stack_chk_fail/_guard` 当成 `env` 导入**：MSFS 的 WASM host
+    不导出这两个符号（比对现成可用的 MobiFlight 模块 270 项 env 导入，0 命中），
+    模块实例化就失败、连"加载"都没有。编译加 `/GS-` + 源码本地定义兜底；
+    **去掉 `--allow-undefined`**，让这类符号在链接期直接报错而不是静默变成
+    import（本次就是靠移除它才暴露出这两个符号）。
+  - **通道前缀与 MobiFlight 撞名**：MobiFlight 模块注册的正是
+    `MobiFlight.Command/Response/LVars`，两者同装时会抢同一块区域。
+    自研桥改用 `XFlySimBridge.*`；MConnect 优先用它，5s 无应答再回退
+    `MobiFlight.*`（照顾只装了 MobiFlight 的机器），两个都超时才 failed。
+  - **社区包不合格**：`manifest.json/layout.json` 被 PowerShell
+    `-Encoding UTF8` 写出 UTF-8 **BOM**（能正常工作的 MobiFlight 包是无 BOM 的），
+    且包里多放了一个 `layout.json` 未登记的 `README.md` —— 任一都足以让
+    MSFS 判包无效、静默不加载。改为无 BOM 写出，README 移出社区目录
+    （放 `mconnect-0.0.2\xflysim-bridge-README.md`），打包脚本先清空旧目录；
+    `layout.json` 的 `date` 也从 `0` 改为真实 FILETIME（与 SDK PackageTool
+    产物一致，`0` 相当于 1601 年，没理由留这个差异）。
+
+  `--dump-wasm` 现在直接打印「失败原因: …」（通道名 + HRESULT 或注册超时），
+  并按两类前缀各等 5s；`wasmbridge_dump` 也输出最后错误。
+  测试：新增 `tests/test_wasm_bridge_contract.py` 18 项（报文头字段顺序、
+  载荷 offsetof、CreateClientData 标志、RequestClientData 9 参数与 origin=0、
+  两侧区域尺寸相等、wasm 导入表白名单/无 `__stack_chk_*`、包 layout 与目录
+  逐文件一致、尺寸精确、无 BOM）；wasmbridge_test 45/45、pmdgbridge_test
+  67/67、players_test 70/70、CTest 10/10、Python 432/432。
+  发布包已重打（client 4 / mconnect 11 / xconnect 4，三份 SHA 全通过），
+  新 wasm（29,033B，sha256 `5911545e…4a41`）已部署到
+  `L:\MSFS\Community\xflysim-bridge`（旧包备份在
+  `打包\_backup-xflysim-bridge-1657`）。
+- **进港/落地机组不出现，必须重连 FSD 才建模型（2026-11-29 第七轮，
+  实测 mconnect.log：CCA1378 在 roster 里存在十几秒，但整份日志只有
+  "已从 roster 消失，清理"，从未出现 match/create）**：三段断点同时补。
+  ① Python `model.py` 的 `on_roster_changed` 全仓从未赋值，`_on_fsd_packet`
+  收到新玩家/位置后只调了一个空回调，完全依赖 1Hz `_push_loop`；现在
+  `_notify_roster_changed()` 在「新玩家入表 / 位置无效→有效 / PI 补齐机型
+  航司尾号 / 飞行计划补机型 / 玩家离开」时立即 `push_roster()`。新增
+  `PlayerTrack.has_pos` 区分"有身份没位置"与真实位置，避免幽灵首包。
+  ② MConnect `handle_player_list` 新增新玩家入表日志；身份变化时除清
+  `retry_at` 还作废 PENDING 的旧 `create_request_id`（迟到回包不会用旧机型
+  建出来）；位置首次有效时清 `create_blocked/retry_at` 立即重试。
+  ③ `update_players` 新增创建阻塞原因 `AI_BLOCK_NO_POS / RANGE`：门外/
+  无位置时每 10s 打一条含 callsign/icao/airline/reg/dist 的日志；条件恢复
+  走 `ai_unblock()` 清退避并立即 `ai_create()`（覆盖"本机位置刚从不可用
+  变可用""机组刚进 40nm"）。另加 `AI_PENDING_TIMEOUT_SEC=6s`：创建请求
+  被模拟器吞掉时从 PENDING 转 FAILED 重试，旧实现会永久卡 PENDING。
+  目录匹配失败不再 `return`，强制 `ZZZZ`/`Generic Airliner Twin Engines
+  Asobo 00` 兜底，保证任何机组都有可创建模型；`--scan-only` 增加 A388 抽样，
+  实测 CCA+A320/B738/A388 均命中（A388→FSLTL_A388_ZZZZ）。
+  测试：players_test 新增 [14] 7 断言（门外→门内、无位置→有位置、PENDING
+  超时），70/70；CTest 10/10；Python 414/414（新增新玩家/首次位置/PI 变更
+  即时推送 3 例）。
+  **发布包已重打（2026-11-29 21:20）**：此前 `打包\mconnect-0.0.2\MConnect.exe`
+  停在 18:21（旧），`MConnect/build` 已是 21:15 含修复——这就是"改了没效果"
+  的真正原因。结束占用进程后重跑 `tools/build_package_dir.py --version 0.0.2`，
+  client 4 / mconnect 11 / xconnect 4 个文件全部重写，三份 `SHA256SUMS.txt`
+  逐条 `sha256sum -c` 通过；重打包前先用 `grep` 确认源 exe 内含本轮五条新日志
+  文案（创建条件恢复 / 位置首次有效 / 新玩家进入 roster / Generic Airliner
+  Twin Engines / 身份更新），避免再拷进旧二进制。
+- **客户端双开导致 roster 双推 / AI 反复删建（2026-11-29 第六轮）**：
+  `webapp.py` 入口新增 Windows 命名互斥锁 `Local\XFlySimClient-SingleInstance-<版本>`，
+  在 `run_web()` 建窗口、连 FSD、拉 MConnect 之前抢锁；重复启动只写一行
+  `[single-instance]` 日志后退出。句柄全局持有到进程退出，崩溃由 OS 自动释放；
+  非 Windows / ctypes 异常降级为不保护。实测 `acquire_single_instance()` 连续
+  两次 True/False，日志落盘。0.0.2 client 包已用 PyInstaller 重打
+  （`XFlySimClient.exe` SHA `fed21223…985e`），三组件 SHA256SUMS 全通过。
+  **包内 exe 端到端复验（2026-11-29 21:21）**：外部先 `CreateMutexW` 占住
+  `Local\XFlySimClient-SingleInstance-1.0.0`（注意名字用的是 `CLIENT_VERSION`
+  1.0.0，不是包版本 0.0.2），再启动包内 `XFlySimClient.exe` → **2.7s 内退出码 0
+  自行结束**，不建窗口，`打包\client-0.0.2\logs\xflysim-2026-11-29.log` 落下
+  `[WARN] [single-instance] 已有 XFlySimClient 在运行，本次启动已退出`，无进程残留。
+  此前用户机器上 20:43 出现的两个 `XFlySimClient.exe` 跑的是**包内 16:59 旧 exe**
+  （那时还没有单实例代码，包目录 exe 陈旧），不是保护失效；新包已覆盖。
+- **AI 高速机型删建循环 →「模型加载不连贯」（2026-11-29 第五轮，实测日志
+  mconnect-0.0.2 18:00~18:01：3 架战斗机 3 分钟内 create×39/remove×30，
+  每架 ~10s 一轮删建）**：昨天（第四轮重连修复）给探针加的位置漂移重建
+  用「回读 vs 渲染点固定 1km 偏差」判"写入未生效"，但渲染点自带
+  RENDER_DELAY（1.5~8s）网络滞后、MSFS AI 对象跟随写入流又有数秒追点
+  滞后 —— 巡航机型常态偏差就有 1~3km，任何超过 ~250kt 的飞机都被误判
+  成"写入未生效"→ 删对象重建 → 模型 LOD/贴图反复重载、引擎声每轮从头
+  起播（用户看到的"模型加载不连贯"）。冻结判据改为**运动感知**：
+  比推进量不比绝对位置 —— 渲染点每探针窗推进 `exp_m`、回读自推进
+  `got_m`，`偏差>600m 且 got<exp×0.5` 才算"对象没跟上"；滑行/停机慢速
+  窗（`exp_m<80m`）不做判据。追踪中的对象 `got≈exp` 与滞后大小无关，
+  4 窗连续验证零误报；冻结对象推进≈0 而渲染点照跑，连续 2 次（≈4s）
+  仍按时重建（CSN7556 卡 ZBAA 那类残影检测能力保留）。
+  同轮修两处探针簿记：①`probe_sent` 在 ai_remove/对象分配时清 0，会让
+  新对象首针没发出去就撞超时窗（实测日志「无响应 514463.6s」＝uptime
+  级差值）→ 改置当前时刻；②数据帧整体停滞（模拟器卡顿/加载，本轮实测
+  4 次停滞重连）期间探针发出去也回不来，旧逻辑把整个 roster 逐个"超时
+  重建"、重连后又清场重建一遍（双重全量 churn）→ 帧龄>2.5s 时探针静默
+  挂起，帧恢复自动续测。测试：players_test 冻结用例改为运动判据喂帧 +
+  新增「追踪滞后（恒差 2.2km 但同步推进）零误报」回归；Python 源码断言
+  换 `AI_DRIFT_MAX_M/MIN_ADV_M/MOTION_RATIO`。CTest 10/10、Python 409 全绿。
+  修复已编进 `MConnect/build`，0.0.2 发布包随后重打（旧包 exe 停在 16:59，
+  用户一直跑到的是旧逻辑）；`build_package_dir.py` 的 SHA 清单排除运行日志。
 
 - **engines 已上报但站点 API 仍为 null（2026-11-29 第四轮）**：
   PI 的 `ENGINES=` 只是第 4 槽占位（服务器/swift 都忽略取值），engines

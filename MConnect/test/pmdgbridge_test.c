@@ -103,14 +103,18 @@ static HRESULT WINAPI stub_adddef(HANDLE h, DWORD d, DWORD o, DWORD sz,
     (void)h; (void)d; (void)o; (void)sz; (void)e; (void)dt; return S_OK;
 }
 static HRESULT WINAPI stub_request(HANDLE h, DWORD cd, DWORD rq, DWORD df,
-                                   DWORD pd, DWORD f, DWORD r, DWORD cb) {
-    (void)h; (void)cd; (void)rq; (void)df; (void)pd; (void)f; (void)r; (void)cb;
+                                   DWORD pd, DWORD f, DWORD org, DWORD iv,
+                                   DWORD lim) {
+    (void)h; (void)cd; (void)rq; (void)df; (void)pd; (void)f; (void)org;
+    (void)iv; (void)lim;
     return S_OK;
 }
 
-/* 构造 PMDG 数据广播报文 */
+/* 构造 PMDG 数据广播报文。字段顺序与 SimConnect.h 一致，必须含 dwObjectID，
+ * 否则 dwDefineID 及其后的载荷起点都会前移 4 字节。 */
 typedef struct {
     DWORD dwSize, dwVersion, dwID, dwRequestID;
+    DWORD dwObjectID;
     DWORD dwDefineID, dwFlags;
     DWORD dwEntryNumber, dwOutOf, dwDefineCount;
     BYTE  data[1];
@@ -121,7 +125,7 @@ static void feed_data_for(PmdgType type, int mode, int sel, int extra,
                           int payload_size) {
     static BYTE buf[4096];
     RecvHdr* d = (RecvHdr*)buf;
-    DWORD hdr = (DWORD)(sizeof(RecvHdr) - 1);
+    DWORD hdr = (DWORD)offsetof(RecvHdr, data);
     int i;
 
     memset(buf, 0, sizeof(buf));

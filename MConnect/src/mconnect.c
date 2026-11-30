@@ -318,6 +318,7 @@ static void handle_player_list(const Json* root) {
         char callsign[24];
         Player* p = NULL;
         int slot;
+        int new_player = 0;
         double v;
         double lat = 0, lon = 0, alt_ft = 0, pitch = 0, bank = 0, hdg = 0, gs = 0;
         double agl_ft = -1.0;
@@ -351,6 +352,7 @@ static void handle_player_list(const Json* root) {
                     p->active = 1;
                     p->state = AI_STATE_IDLE;
                     snprintf(p->callsign, sizeof(p->callsign), "%s", callsign);
+                    new_player = 1;
                     break;
                 }
             }
@@ -373,10 +375,23 @@ static void handle_player_list(const Json* root) {
                 _stricmp(new_reg, p->reg) != 0) {
                 p->catalog_miss_count = 0;
                 p->create_attempts = 0;
+                p->create_blocked = AI_BLOCK_NONE;
+                /* PENDING 但对象还没分配：旧型号的创建请求可能马上回包。
+                 * 作废 request_id，让迟到的 ASSIGNED_OBJECT_ID 落空，避免
+                 * 用旧机型建出来后才被 model-change 再删一遍。 */
+                if (p->state == AI_STATE_PENDING && !p->object_id) {
+                    p->create_request_id = 0;
+                    p->pending_since = 0.0;
+                    p->state = AI_STATE_IDLE;
+                }
                 if (p->state == AI_STATE_FAILED) {
                     p->retry_at = 0.0;      /* 立即重试 */
                     p->state = AI_STATE_IDLE;
                 }
+                xc_logf("ai: %s 身份更新 icao=%s airline=%s reg=%s，"
+                        "清除创建退避并立即重试",
+                        callsign, new_icao[0] ? new_icao : "-",
+                        new_air[0] ? new_air : "-", new_reg[0] ? new_reg : "-");
             }
         }
 
@@ -438,9 +453,17 @@ static void handle_player_list(const Json* root) {
         p->roster_mark = 1;          /* 本轮名单里出现过 */
         p->roster_miss = 0;
         p->last_seen = now;
+        if (new_player)
+            xc_logf("ai: %s 新玩家进入 roster（icao=%s airline=%s reg=%s"
+                    " lat=%.5f lon=%.5f alt=%.0fft）",
+                    callsign, p->icao[0] ? p->icao : "-",
+                    p->airline[0] ? p->airline : "-",
+                    p->reg[0] ? p->reg : "-", lat, lon, alt_ft);
         /* 幽灵帧门：FSD 重连后服务器/对端可能重播坐标 ≈0、机型尾号空的
          * 条目；客户端侧也会过滤，但这里必须再挡一层。只跳过位置缓冲，
          * roster 标记与 last_seen 照常更新（对端真离线仍按超时清理）。 */
+        {
+        int had_pos = p->fix_count > 0;
         if (players_pos_usable(lat, lon) &&
             /* 客户端幽灵门用 0.05°；这里按同一阈值再挡一层"坐标≈0 且
              * 机型/尾号都空"的默认帧，避免重连首帧把 AI 摆到几内亚湾。 */
@@ -453,6 +476,19 @@ static void handle_player_list(const Json* root) {
             p->last_range_log = now;
             xc_logf("net: %s 幽灵坐标 %.5f/%.5f（icao=%s reg=%s），跳过位置",
                     callsign, lat, lon, p->icao, p->reg);
+        }
+        /* 位置从无效→有效：此前可能因"无位置"被挡在创建门外，现在必须
+         * 清退避立即重试。旧实现只在新玩家入表时评估一次，首包幽灵坐标
+         * 被丢后，后续真实包只更新 fix，不会唤醒创建。 */
+        if (!had_pos && p->fix_count > 0) {
+            p->create_blocked = AI_BLOCK_NONE;
+            if (p->state == AI_STATE_FAILED) {
+                p->state = AI_STATE_IDLE;
+                p->retry_at = 0.0;
+            }
+            xc_logf("ai: %s 位置首次有效 %.5f/%.5f，清除创建退避",
+                    callsign, lat, lon);
+        }
         }
         updated++;
     }
@@ -740,21 +776,30 @@ static double s_exc_win_start = 0.0;
 static int    s_exc_win_logged = 0;
 static unsigned s_exc_suppressed = 0;
 
+/* 必须与 SDK 的 SIMCONNECT_EXCEPTION 枚举**逐个对齐**（SimConnect.h:162）。
+ * 早期这里抄的是一份 FS2004/ESP 时代的老表，从第 8 项起全部错位：真实码
+ * 0x19(ILLEGAL_OPERATION) 被印成 "ALREADY_SUBSCRIBED"、0x1d(DUPLICATE_ID)
+ * 被印成 "CLIENT_DATA_NOT_FOUND"（这个枚举值根本不存在）—— 排查时按错的
+ * 名字去猜，方向必然跑偏。 */
 static const char* exc_name(unsigned long code) {
     static const char* kExcNames[] = {
         "NONE", "ERROR", "SIZE_MISMATCH", "UNRECOGNIZED_ID", "UNOPENED",
         "VERSION_MISMATCH", "TOO_MANY_GROUPS", "NAME_UNRECOGNIZED",
-        "INDEX_OUT_OF_BOUNDS", "STRING_MISMATCH", "GROUP_NEVER_DEFINED",
-        "GROUP_NOT_CREATABLE", "SYSTEM_NEVER_DEFINED", "SYSTEM_NOT_SUBSCRIBED",
-        "SYSTEM_ALREADY_SUBSCRIBED", "DATA_AREA_INVALID",
-        "DATA_AREA_NOT_AVAILABLE", "DUPLICATE_ID", "DUPLICATE_REQUEST",
-        "INTERNAL_ERROR", "OBJECT_TYPE_MISMATCH",
-        "OPERATION_INVALID_FOR_OBJECT_TYPE", "TOO_MANY_REQUESTS",
-        "EXTERNAL_EVENT_CREATION_FAILED", "EXTERNAL_EVENT_SIGNAL_FAILED",
-        "ALREADY_SUBSCRIBED", "ALREADY_CREATED", "UNKNOWN_EVENT_ID",
-        "UNKNOWN_CLIENT_EVENT_ID", "CLIENT_DATA_NOT_FOUND",
-        "CLIENT_DATA_DUPLICATE_DEFINE_ID", "CLIENT_DATA_INVALID_SIZE",
-        "CLIENT_DATA_INVALID_ACCESS"
+        "TOO_MANY_EVENT_NAMES", "EVENT_ID_DUPLICATE", "TOO_MANY_MAPS",
+        "TOO_MANY_OBJECTS", "TOO_MANY_REQUESTS", "WEATHER_INVALID_PORT",
+        "WEATHER_INVALID_METAR", "WEATHER_UNABLE_TO_GET_OBSERVATION",
+        "WEATHER_UNABLE_TO_CREATE_STATION",
+        "WEATHER_UNABLE_TO_REMOVE_STATION", "INVALID_DATA_TYPE",
+        "INVALID_DATA_SIZE", "DATA_ERROR", "INVALID_ARRAY",
+        "CREATE_OBJECT_FAILED", "LOAD_FLIGHTPLAN_FAILED",
+        "OPERATION_INVALID_FOR_OBJECT_TYPE", "ILLEGAL_OPERATION",
+        "ALREADY_SUBSCRIBED", "INVALID_ENUM", "DEFINITION_ERROR",
+        "DUPLICATE_ID", "DATUM_ID", "OUT_OF_BOUNDS", "ALREADY_CREATED",
+        "OBJECT_OUTSIDE_REALITY_BUBBLE", "OBJECT_CONTAINER", "OBJECT_AI",
+        "OBJECT_ATC", "OBJECT_SCHEDULE", "JETWAY_DATA", "ACTION_NOT_FOUND",
+        "NOT_AN_ACTION", "INCORRECT_ACTION_PARAMS",
+        "GET_INPUT_EVENT_FAILED", "SET_INPUT_EVENT_FAILED",
+        "EVENT_NAME_RESERVED", "INTERNAL", "CAMERA_API"
     };
     if (code < sizeof(kExcNames) / sizeof(kExcNames[0]))
         return kExcNames[code];
@@ -1118,6 +1163,7 @@ int main(int argc, char** argv) {
     int scan_only = 0;
     int dump_input = 0;
     int dump_wasm = 0;
+    int wasm_selftest = 0;
     int dump_profiles = 0;
     int parts_probe = 0;
     int toggle_labels = 0;
@@ -1134,6 +1180,7 @@ int main(int argc, char** argv) {
             if (_stricmp(argv[k], "--help") == 0 || _stricmp(argv[k], "-h") == 0 ||
                 _stricmp(argv[k], "--dump-input") == 0 ||
                 _stricmp(argv[k], "--dump-wasm") == 0 ||
+                _stricmp(argv[k], "--wasm-selftest") == 0 ||
                 _stricmp(argv[k], "--dump-profiles") == 0 ||
                 _stricmp(argv[k], "--parts-probe") == 0 ||
                 _stricmp(argv[k], "--scan-only") == 0)
@@ -1171,6 +1218,11 @@ int main(int argc, char** argv) {
         } else if (_stricmp(arg, "--dump-wasm") == 0) {
             /* 检查 WASM 桥是否可用（是否装了 MobiFlight WASM 模块）。 */
             dump_wasm = 1;
+        } else if (_stricmp(arg, "--wasm-selftest") == 0) {
+            /* 端到端自检：写一个 LVar 再读回来。状态 ready 只证明"注册握手成功"，
+             * 不证明 RPN 真的被执行 —— 这条命令才证明写入链路可用。
+             * 需要在飞行中运行（LVar 只在载入飞行后存在）。 */
+            wasm_selftest = 1;
         } else if (_stricmp(arg, "--dump-profiles") == 0) {
             /* 打印机型档案表（不连模拟器）。用于确认某机型被哪个档案命中、
              * 该档案支持哪些操作，以及各机模的已知限制。 */
@@ -1198,7 +1250,8 @@ int main(int argc, char** argv) {
                    "  --scan <dir>       只用指定目录作为机型目录（默认自动探测 Community/Official）\n"
                    "  --scan-only        只扫描机型目录并打印统计，不连模拟器（排查机型匹配用）\n"
                    "  --dump-input       把当前机模的 Input Events 表写入日志（调试深度机模用）\n"
-                   "  --dump-wasm        检查 WASM 桥（MobiFlight 模块）是否可用\n"
+                   "  --dump-wasm        检查 WASM 桥（xflysim-bridge / MobiFlight）是否可用\n"
+                   "  --wasm-selftest    WASM 桥端到端自检：写一个 LVar 再读回（需在飞行中）\n"
                    "  --dump-profiles    打印机型档案表（各机模的实测写法与限制）\n"
                    "  --parts-probe      真机探针：注入临时 AI 飞机，检测部件 SimVar/灯光事件是否可写\n"
                    "  --labels           翻转 MSFS 内置机模标签（标签显示 AI 呼号，toggle 语义）\n"
@@ -1256,7 +1309,8 @@ int main(int argc, char** argv) {
         /* 抽样验证：用几个常见机型看能否匹配到可创建的标题 */
         {
             static const char* kSamples[] = {
-                "B738", "A20N", "A320", "B77W", "A359", "E190", "C172", "XXXX"
+                "B738", "A20N", "A320", "A388", "B77W", "A359", "E190",
+                "C172", "XXXX"
             };
             size_t k;
             printf("\n抽样匹配（机型 / 航司 / 尾号 → 容器标题 + 涂装）：\n");
@@ -1438,8 +1492,9 @@ int main(int argc, char** argv) {
     }
 
     if (dump_wasm) {
+        /* 两个前缀各给 5s（自研桥优先，失败回退 MobiFlight），留点余量 */
         int waited = 0;
-        while (waited < 8000) {
+        while (waited < 14000) {
             Sleep(500);
             waited += 500;
             g_sc.CallDispatch(g_sc_handle, dispatch_proc, NULL);
@@ -1447,22 +1502,144 @@ int main(int argc, char** argv) {
             if (wasmbridge_state() == WASM_STATE_READY ||
                 wasmbridge_state() == WASM_STATE_FAILED) break;
         }
+        /* 就绪后还要等补问的版本号回来（命令区一格，一次一条）：不等就
+         * 永远打印空版本，容易让人以为模块版本没读到。 */
+        if (wasmbridge_state() == WASM_STATE_READY) {
+            char v[32];
+            int k;
+            for (k = 0; k < 15; k++) {
+                if (wasmbridge_version(v, sizeof(v))) break;
+                Sleep(100);
+                g_sc.CallDispatch(g_sc_handle, dispatch_proc, NULL);
+                wasmbridge_poll(xc_now_sec());
+            }
+        }
         wasmbridge_dump();
-        xc_infof("  WASM 桥状态: %s", wasmbridge_state_name(wasmbridge_state()));
+        xc_infof("  WASM 桥状态: %s（通道前缀 %s.*）",
+                 wasmbridge_state_name(wasmbridge_state()), wasmbridge_prefix());
         {
             char v[32];
             if (wasmbridge_version(v, sizeof(v)))
                 xc_infof("  WASM 模块版本: %s", v);
         }
         if (wasmbridge_state() == WASM_STATE_FAILED) {
+            const char* why = wasmbridge_last_error();
+            if (why && why[0]) xc_infof("  失败原因: %s", why);
+            /* 模块自己写的日志比任何猜测都准：有文件 → 看 SC_Open /
+             * 名字映射 / 订阅各步的返回值；没文件 → 模块根本没被实例化。 */
+            wasmbridge_dump_module_log();
             xc_infof("[!] 未连上 WASM 模块。请把随包的 community\\xflysim-bridge "
-                     "整个目录拷进 MSFS Community（2020/2024 通用）；");
+                     "整个目录拷进 MSFS Community（2020/2024 通用），"
+                     "**完全退出并重启**模拟器（WASM 只在启动时加载），再进飞行后重试；");
             xc_infof("    或安装 MobiFlight WASM Module：");
             xc_infof("    https://github.com/MobiFlight/MobiFlight-WASM-Module");
         }
         wasmbridge_shutdown();
         sc_close();
         return 0;
+    }
+
+    /* 6d. --wasm-selftest：端到端验证"RPN 写进去真的生效"。
+     *
+     * 状态 ready 只说明 MF.Clients.Add 的 Finished 回包到了（注册握手成功），
+     * 命令区能不能写、RPN 会不会被执行、LVars 数组能不能读回，都不在它的
+     * 证明范围内。这里用一个自造的 LVar 做闭环：
+     *   ① MF.SimVars.Set.4242 (>L:XFYSIM_SELFTEST)
+     *   ② MF.SimVars.Add.(L:XFYSIM_SELFTEST)  → 模块每帧执行并把 float 写回数组
+     *   ③ 读回 4242 → 写入 + 读取双向都通
+     * 不依赖任何机模，2020/2024 通用。 */
+    if (wasm_selftest) {
+        const char* kProbe = "XFYSIM_SELFTEST";
+        const double kWant = 4242.0;
+        char rpn[96];
+        char calc[64];
+        double got = 0.0;
+        int waited = 0;
+        int pass = 0;
+
+        while (waited < 14000) {
+            Sleep(200);
+            waited += 200;
+            g_sc.CallDispatch(g_sc_handle, dispatch_proc, NULL);
+            wasmbridge_poll(xc_now_sec());
+            if (wasmbridge_state() == WASM_STATE_READY ||
+                wasmbridge_state() == WASM_STATE_FAILED) break;
+        }
+        xc_infof("  WASM 桥状态: %s（通道前缀 %s.*）",
+                 wasmbridge_state_name(wasmbridge_state()), wasmbridge_prefix());
+        {
+            char v[32];
+            int k;
+            for (k = 0; k < 15; k++) {
+                if (wasmbridge_version(v, sizeof(v))) break;
+                Sleep(100);
+                g_sc.CallDispatch(g_sc_handle, dispatch_proc, NULL);
+                wasmbridge_poll(xc_now_sec());
+            }
+            if (wasmbridge_version(v, sizeof(v)))
+                xc_infof("  WASM 模块版本: %s", v);
+            else
+                xc_infof("  WASM 模块版本: （未取到，不影响自检）");
+        }
+
+        if (wasmbridge_state() != WASM_STATE_READY) {
+            xc_infof("[x] 自检失败：桥未就绪，先跑 --dump-wasm 看原因");
+            if (wasmbridge_last_error()[0])
+                xc_infof("    失败原因: %s", wasmbridge_last_error());
+            wasmbridge_shutdown();
+            sc_close();
+            return 1;
+        }
+
+        /* ① 写：RPN 先入队，泵几帧让它真正发出去并被 WASM 执行 */
+        snprintf(rpn, sizeof(rpn), "%.0f (>L:%s)", kWant, kProbe);
+        if (wasmbridge_exec_rpn(rpn) != 0) {
+            xc_infof("[x] 自检失败：RPN 入队失败（桥未就绪？）");
+            wasmbridge_shutdown();
+            sc_close();
+            return 1;
+        }
+        xc_infof("  写入: %s", rpn);
+        {
+            int i;
+            for (i = 0; i < 6; i++) {   /* ~600ms：命令一帧一条，足够排空 */
+                Sleep(100);
+                g_sc.CallDispatch(g_sc_handle, dispatch_proc, NULL);
+                wasmbridge_poll(xc_now_sec());
+            }
+        }
+
+        /* ② 读：注册监视变量，等 LVars 通道回值 */
+        snprintf(calc, sizeof(calc), "(L:%s)", kProbe);
+        if (wasmbridge_watch(calc, 0) != 0) {
+            xc_infof("[x] 自检失败：注册监视变量失败");
+            wasmbridge_shutdown();
+            sc_close();
+            return 1;
+        }
+        waited = 0;
+        while (waited < 8000) {
+            Sleep(100);
+            waited += 100;
+            g_sc.CallDispatch(g_sc_handle, dispatch_proc, NULL);
+            wasmbridge_poll(xc_now_sec());
+            if (wasmbridge_get_value(0, &got)) break;
+        }
+
+        if (!wasmbridge_get_value(0, &got)) {
+            xc_infof("[x] 自检失败：8s 内没读到 (L:%s) 的值"
+                     "（LVars 通道无数据）", kProbe);
+        } else if (got == kWant) {
+            pass = 1;
+            xc_infof("[√] 自检通过：写 %.0f → 读回 %.0f（RPN 执行 + 变量回读双向可用）",
+                     kWant, got);
+        } else {
+            xc_infof("[x] 自检失败：写入 %.0f，读回 %.0f（RPN 未生效）",
+                     kWant, got);
+        }
+        wasmbridge_shutdown();
+        sc_close();
+        return pass ? 0 : 1;
     }
 
     /* 7. 网络线程（句柄保留到退出，清理时等待其结束） */

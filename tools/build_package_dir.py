@@ -50,7 +50,7 @@ def _finish(d: Path, version: str, readme: str) -> None:
         f.write(readme)
     lines = []
     for p in sorted(d.rglob("*")):
-        if p.is_file() and p.name not in ("SHA256SUMS.txt",):
+        if p.is_file() and p.name != "SHA256SUMS.txt" and p.suffix.lower() != ".log":
             lines.append(f"{_sha256(p)}  {p.relative_to(d).as_posix()}")
     # LF 行尾：sha256sum -c 与 Get-FileHash 都能直接校验（CRLF 会让
     # sha256sum 把 \r 当成文件名的一部分）。
@@ -64,6 +64,7 @@ def client_readme(v: str) -> str:
 ====================
 
 双击 XFlySimClient.exe 运行（无需安装 Python）。
+已启用单实例保护：重复双击只会写一行日志后退出，不会连 FSD / 拉起第二套 MConnect。
 
 系统要求
 --------
@@ -78,7 +79,7 @@ def client_readme(v: str) -> str:
 版本
 ----
   VERSION            {v}
-  构建方式           PyInstaller --onefile（Python 3.14）
+  构建方式           PyInstaller --onefile（Python 3.13）
   构建脚本           tools/build_exe_pipfree.ps1（本机 pip 损坏时的替代路径）
 
 完整性
@@ -95,8 +96,8 @@ def mconnect_readme(v: str) -> str:
 ----
   MConnect.exe            GUI 子系统（无控制台），日常运行
   MConnectConsole.exe     同一份代码的控制台版，看日志/诊断用
-  community\\xflysim-bridge\\   自研 WASM 桥（**仅 MSFS 2024 需要**）
-  tools\\probe.exe          CommBus 双向通验证探针（配 SimConnect.dll）
+  community\\xflysim-bridge\\   自研 WASM 桥（MSFS 2020 / 2024 通用）
+  tools\\probe.exe          旧版 CommBus 探针（仅 2024；全系列验证请用 --dump-wasm）
 
 运行方式
 --------
@@ -110,15 +111,34 @@ LVar 支持（应答机/COM/音频面板等深度机模）
   Community，无需 MobiFlight。自研桥走 ClientData 协议（兼容 MobiFlight 的
   MF.* 命令），两个版本都能用。
 
+  自研桥用自己的通道前缀 XFlySimBridge.*，**不会**和已装在同一 Community 里
+  的 MobiFlight WASM 模块抢区域（两者可以共存）。只装了 MobiFlight 模块
+  的机器，MConnect 会在 5 秒超时后自动回退到 MobiFlight.*。
+  装/更新时请**先删掉整个旧目录**再拷新的：旧版残留的 README.md 不在
+  layout.json 里，会让 MSFS 把整个包判为无效（静默不加载）。
+
   未装任何 WASM 时：程序照常运行，标准 SimVar 部件/位置全部正常，
   只有"仅以 LVar/RPN 暴露"的写入（部分 Fenix/PMDG/FSL 面板操作）会退回标准事件。
 
-验证 CommBus 是否通
--------------------
-  启动 MSFS 2024 进主菜单后：
-      tools\\probe.exe
-  期望： [rsp] PONG 1  →  [probe] 结果：双向通 OK
-  在 MSFS 2020 上运行会因缺少 CommBus 导出而无法启动探针（符合上表）。
+验证 WASM 桥是否通（2020 / 2024 同一命令）
+------------------------------------------
+  1) 先删掉 MSFS\\Community\\xflysim-bridge，再把 community\\xflysim-bridge
+     整个目录拷进去
+  2) 完全退出并重启 MSFS（WASM 只在启动时加载），进入飞行（不是主菜单）
+  3) 在 MConnectConsole.exe 所在目录执行：
+         MConnectConsole.exe --dump-wasm
+     期望：WASM 桥状态: ready（通道前缀 XFlySimBridge.*）
+           WASM 模块版本: 0.0.2
+     日志还应出现 wasm: 已在 "XFlySimBridge.*" 上请求注册为 "mconnect"
+     若为 failed，命令会直接打印"失败原因:"一行，按它对照
+     xflysim-bridge-README.md 的排查表。
+  4) 再跑一次端到端自检（证明 RPN 真的能执行，不只是握手成功）：
+         MConnectConsole.exe --wasm-selftest
+     期望：[√] 自检通过：写 4242 → 读回 4242
+           返回码 0；返回 1 表示写入或回读失败，同样先看 --dump-wasm。
+
+  注意：MConnectConsole.exe 在 MConnect 包根目录，不在 Community。
+  tools\\probe.exe 是旧版 2024-only CommBus 探针，不能用来验证本桥。
 
 版本：{v}
 """
@@ -168,11 +188,18 @@ def main() -> int:
     _copy(ROOT / "MConnect/build/MConnect.exe", d / "MConnect.exe")
     _copy(ROOT / "MConnect/build/MConnectConsole.exe", d / "MConnectConsole.exe")
     wasm = ROOT / "wasm/xflysim-bridge/package"
+    # 必须先清空：留着上一版的文件（比如早先放进来的 README.md）会让
+    # layout.json 与目录不一致，MSFS 会当成无效包静默不加载。
+    community = d / "community/xflysim-bridge"
+    if community.exists():
+        shutil.rmtree(community)
     for p in wasm.rglob("*"):
         if p.is_file():
-            _copy(p, d / "community/xflysim-bridge" / p.relative_to(wasm))
+            _copy(p, community / p.relative_to(wasm))
+    # README **不能**放进 community 目录：MSFS 的 layout.json 必须逐文件列全，
+    # 多一个未登记的文件包会静默不加载（layout 与目录不一致）。放到包根目录。
     _copy(ROOT / "wasm/xflysim-bridge/README.md",
-          d / "community/xflysim-bridge/README.md")
+          d / "xflysim-bridge-README.md")
     probe = ROOT / "wasm/xflysim-bridge/probe"
     _copy(probe / "probe.cpp", d / "tools/probe.cpp")
     _copy(probe / "build/probe.exe", d / "tools/probe.exe")
@@ -200,8 +227,8 @@ def main() -> int:
 2) mconnect-{v}\\          MSFS 桥（外部进程）
    MConnect.exe              GUI 版，随客户端自动拉起或手动运行
    MConnectConsole.exe       控制台版，诊断看日志用
-   community\\xflysim-bridge\\ 自研 WASM 桥（**仅 MSFS 2024** 需要；丢进 Community）
-   tools\\probe.exe           CommBus 双向验证探针（同目录需 SimConnect.dll）
+   community\\xflysim-bridge\\ 自研 WASM 桥（MSFS 2020/2024 通用；丢进 Community）
+   tools\\probe.exe           旧版 2024-only CommBus 探针；请用 --dump-wasm 验证
 
 3) xconnect-{v}\\          X-Plane 插件
    XConnect.xpl              放到 <X-Plane>\\Resources\\plugins\\XConnect\\

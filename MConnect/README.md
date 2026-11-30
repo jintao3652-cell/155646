@@ -116,7 +116,8 @@ MConnectConsole.exe [选项]
   --scan <dir>       只用指定目录作为机型目录
   --scan-only        只扫描机型目录并打印统计，不连模拟器
   --dump-input       把当前机模的 Input Events 表写入日志（调试深度机模）
-  --dump-wasm        检查 WASM 桥（MobiFlight 模块）是否可用
+  --dump-wasm        检查 WASM 桥（xflysim-bridge / MobiFlight）是否可用
+  --wasm-selftest    WASM 桥端到端自检：写一个 LVar 再读回（需在飞行中）
   --dump-profiles    打印机型档案表（各机模实测写法与已知限制）
   --parts-probe      真机探针：注入临时 AI 飞机，检测部件 SimVar/灯光事件是否可写
   --traffic-lib <s>  AI 模型库偏好：auto（默认）/ fsltl / aig
@@ -522,7 +523,7 @@ SimConnect_SetInputEvent(hash, 大小, 值) → 触发
 分类优先级容易错的地方：`XPDR_IDENT` 必须先判 IDENT，否则会被 `XPDR`
 泛匹配吃成 MODE；`XPDR_MODE` 必须先判 MODE，否则会被当成 CODE。
 
-#### ③ WASM 桥（MobiFlight 协议）
+#### ③ WASM 桥（自研 xflysim-bridge，兼容 MobiFlight MF.* 协议）
 
 ```
 MobiFlight.Command    客户端 → WASM（写字符串命令）
@@ -536,27 +537,40 @@ MobiFlight.LVars      WASM → 客户端（float 数组，按 Add 顺序）
   MF.Clients.Add.<名字>                     注册自己的独立通道
 ```
 
+**全系列统一**：随包 `community/xflysim-bridge` 是本项目自研 WASM，走
+ClientData（不是 2024-only 的 CommBus），MSFS 2020 / 2024 都能用，不依赖
+MobiFlight WASM Module。协议兼容 MF.* 是为了复用 MConnect 已有的桥客户端。
+
 **为什么不直接用默认通道**：`MobiFlight.*` 是给 MobiFlight Connector 自己用的。
 如果 MConnect 也写它，就会和用户打开的 Connector **抢通道**——两边的
 `SimVars.Add` 偏移互相踩，读到的值全是错的。所以先
 `MF.Clients.Add.mconnect`，拿到 `mconnect.Command` / `.Response` / `.LVars`
 三条独立通道后再用。
 
-**首个命令可能丢失**：MobiFlight 文档明确提到"新客户端启动后第一条命令有时被
-忽略"，因此注册时先发 `MF.Ping` 探活。
+**首个命令可能丢失**：新客户端启动后第一条命令有时被忽略，因此注册时先发
+`MF.Ping` 探活。
 
 **与 XVoice 的对应关系**：XVoice 用的 WASimCommander 跟这是一回事——都是
 "模拟器内 WASM + ClientData 共享内存 + execute_calculator_code"。区别在协议
-格式：WASimCommander 是二进制结构体，MobiFlight 是文本命令。MConnect 选了
-MobiFlight，因为协议简单、且用户装机率更高（MobiFlight Connector 用户群大）。
+格式：WASimCommander 是二进制结构体，xflysim-bridge / MobiFlight 是文本命令。
 
-调试：
+调试（诊断输出请用 `MConnectConsole.exe`，GUI 版看不到 stdout）：
 
 ```bash
-MConnect.exe --dump-input    # 列出当前机模全部 InputEvent（查按钮名）
-MConnect.exe --dump-wasm      # 检查 WASM 桥是否可用 + 模块版本
-MConnect.exe --parts-probe    # 真机验证他机起落架/襟翼/油门/灯光能否被驱动
+MConnectConsole.exe --dump-input    # 列出当前机模全部 InputEvent（查按钮名）
+MConnectConsole.exe --dump-wasm     # 检查 WASM 桥是否可用 + 模块版本
+MConnectConsole.exe --wasm-selftest # 端到端自检：写 LVar 再读回（证明 RPN 真能执行）
+MConnectConsole.exe --parts-probe   # 真机验证他机起落架/襟翼/油门/灯光能否被驱动
 ```
+
+`--dump-wasm` 必须在 **MSFS 已启动并进入飞行** 后运行；命令是在 MConnect 包
+根目录执行，不是 MSFS 的 `Community` 目录。期望输出 `state=ready`、
+`version=0.0.2`。
+
+`--wasm-selftest` 比 `--dump-wasm` 更进一步：`ready` 只说明注册握手成功，
+不证明命令区可写、RPN 会被执行。自检用自造 LVar 闭环
+（`4242 (>L:XFYSIM_SELFTEST)` → 注册监视 → 读回比对），通过时打印
+`[√] 自检通过：写 4242 → 读回 4242`，返回码 0；不依赖任何机模。
 
 `--parts-probe` 需先进入飞行，约 12 秒后打印 `parts probe: ai_objects=1
 parts_setdata=OK light_events=OK`。任一项 `FAILED` 表示该写入通道在当前

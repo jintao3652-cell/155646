@@ -5,6 +5,7 @@
 #include "pmdgbridge.h"
 #include "sc.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -107,8 +108,9 @@ int pmdgbridge_init(PmdgType type) {
         g_state = PMDG_STATE_OFF;
         return -1;
     }
-    hr = g_sc.CreateClientData(g_sc_handle, p->data_id, p->data_size,
-                               0x1 /*ALLOW_SHARED*/);
+    /* CreateClientData 的 0x1 是 READ_ONLY（不是"共享"）：那样非创建者不能写。
+     * PMDG 模块自己也是用 DEFAULT(0) 建这两条通道，标志一致才能挂上去。 */
+    hr = g_sc.CreateClientData(g_sc_handle, p->data_id, p->data_size, 0);
     if (FAILED(hr)) {
         xc_logf("pmdg: CreateClientData(Data) hr=0x%08lx", (unsigned long)hr);
         g_state = PMDG_STATE_FAILED;
@@ -123,10 +125,11 @@ int pmdgbridge_init(PmdgType type) {
         return -1;
     }
     /* SIMCONNECT_PERIOD_SIM_FRAME(1)：PMDG 按帧广播，用 ON_SET(2) 会漏掉
-     * 中间变化（旋钮快速转动时）。应答机状态变化不频繁，按帧更可靠。 */
+     * 中间变化（旋钮快速转动时）。应答机状态变化不频繁，按帧更可靠。
+     * origin/interval/limit 只对 SECOND/USE_FRAME 有意义，一律填 0。
+     * RequestClientData 只有 9 个参数（无 cbUnitSize）。 */
     hr = g_sc.RequestClientData(g_sc_handle, p->data_id, PMDG_DATA_REQ,
-                                p->data_def, 1 /*SIM_FRAME*/, 0, 0,
-                                p->data_size);
+                                p->data_def, 1 /*SIM_FRAME*/, 0, 0, 0, 0);
     if (FAILED(hr)) {
         xc_logf("pmdg: RequestClientData(Data) hr=0x%08lx", (unsigned long)hr);
         g_state = PMDG_STATE_FAILED;
@@ -141,7 +144,7 @@ int pmdgbridge_init(PmdgType type) {
         g_state = PMDG_STATE_FAILED;
         return -1;
     }
-    hr = g_sc.CreateClientData(g_sc_handle, p->ctrl_id, 8, 0x1);
+    hr = g_sc.CreateClientData(g_sc_handle, p->ctrl_id, 8, 0);
     if (FAILED(hr)) {
         xc_logf("pmdg: CreateClientData(Control) hr=0x%08lx", (unsigned long)hr);
         g_state = PMDG_STATE_FAILED;
@@ -287,12 +290,15 @@ int pmdgbridge_set_xpdr_ident(void) {
 
 /* ---------------- 接收解析 ---------------- */
 
-/* SIMCONNECT_RECV_CLIENT_DATA 头：与 SIMOBJECT_DATA 相同布局 */
+/* SIMCONNECT_RECV_CLIENT_DATA 头：与 SIMOBJECT_DATA 相同布局。
+ * 必须包含 dwObjectID —— 漏掉它会让 dwDefineID 及其后所有字段前移 4 字节，
+ * 于是 `d->dwDefineID != p->data_def` 永远成立、载荷起点也偏 4 字节。 */
 typedef struct {
     DWORD dwSize;
     DWORD dwVersion;
     DWORD dwID;
     DWORD dwRequestID;
+    DWORD dwObjectID;
     DWORD dwDefineID;
     DWORD dwFlags;
     DWORD dwEntryNumber;
@@ -306,7 +312,7 @@ void pmdgbridge_on_client_data(const void* pkt, DWORD cbData) {
     DWORD hdr;
 
     if (!d || !g_proto) return;
-    hdr = (DWORD)(sizeof(PmdgRecvHdr) - 1);
+    hdr = (DWORD)offsetof(PmdgRecvHdr, data);   /* 不能用 sizeof-1：尾部有对齐补齐 */
     if (cbData < hdr) return;
     if (d->dwDefineID != g_proto->data_def) return;   /* 不是本机型的数据 */
 
