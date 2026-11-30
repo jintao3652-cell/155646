@@ -23,6 +23,26 @@
 
 ### Fixed
 
+- **ACC 形状干净了，站点 aircraft 部件区仍全是默认值（2026-11-30，第十七轮）**。
+  13:28 真机：`[ACC ] ✓ config 只有白名单七个键`，但站点 `engines=null`、
+  `lights` 全 false、`gearDown=false`、`flapsPct=0` —— 整个部件区没被采纳。
+  站点匿名接口取样（10 分钟内多次）给出两条硬事实：
+  - **数据是活的**：CSC2494 的 `flapsPct` 从 20 变到 80；
+  - **engines 与 PI 无关**：CES5012 没有 equipment/livery（没答 PIR）却有
+    engines=2；CES5121 的 B738 只有 **1** 台 → 采集端照抄客户端发的台数，
+    不做机型推断。
+
+  剩下能改的只有两处结构差异，本轮都改：
+  1. **键序**：swift 用 Qt `QJsonObject`，序列化天然按字母序；我们原来插入序
+     （`is_full_data` 打头）。服务端是私有实现，若按前缀/字符串取字段就取不到。
+     `_acfg_dump()` 改 `sort_keys=True`，与 swift 逐字节同构。
+  2. **增量只发 `@94836`，SERVER 只收到 60s 一次的全量**。站点部件字段是活数据，
+     说明采集端吃增量流。现在增量也直发 SERVER（`_send_acc()` 统一发全部目标）。
+  - 顺带修令牌桶双扣：一条 ACC 原来每个目标各扣一格（5s 桶很快耗尽、后续变化
+    被静默丢弃），现在只扣一次。
+  - 新增诊断：发往 SERVER 的 ACC 留原文，`$ER` 在 2s 内到达就打印
+    `[parts] $ER 004 紧跟 ACC（很可能就是它被拒）：…` —— 服务器拒 ACC 时只说
+    "Syntax error"，这是唯一的归因手段。
 - **`tools/verify_site_aircraft.py` 打出过期结论，把已修的 bug 当现场问题
   （2026-11-30，第十六轮）**。真机第一次跑这个脚本时，表格里三个字段全是
   「本机没发」、engines 判「服务器未采纳」、结论还在说「需 pyfsd 解析

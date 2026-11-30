@@ -178,6 +178,7 @@ class FsdSession:
         # 再也不更新（误归因时尤其致命）。到点重新开启并试发一次全量。
         self._acfg_server_retry_at = 0.0
         self._last_acc_server_sent = 0.0
+        self._last_acc_payload = ""     # 上一条发往 SERVER 的 ACC 原文（$ER 归因）
         self._last_pi_sent = 0.0     # 最近一次 PI 上线时刻（004 归因用）
         self._last_pi_audit = ""     # [report] 自检行去重
 
@@ -210,6 +211,7 @@ class FsdSession:
         self._acfg_server_ok = True
         self._acfg_server_retry_at = 0.0
         self._last_acc_server_sent = 0.0
+        self._last_acc_payload = ""     # 上一条发往 SERVER 的 ACC 原文（$ER 归因）
         self._last_pi_sent = 0.0
         self._last_pi_audit = ""
         # 新连接重新探测（服务器可能不同）
@@ -559,8 +561,20 @@ class FsdSession:
 
     @staticmethod
     def _acfg_dump(payload: dict) -> Optional[str]:
+        """序列化成线上 JSON，**键按字母序**（sort_keys）。
+
+        swift 用 Qt 的 QJsonObject 序列化，键天然是排序的：
+        `{"config":{"engines":…,"flaps_pct":…,"gear_down":…,"is_full_data":…,
+        "lights":…,"on_ground":…,"spoilers_out":…}}`
+
+        我们原来是插入序（`is_full_data` 打头）。JSON 语义上等价，但服务器是
+        私有实现，2026-11-30 真机一直拿不到 engines（站点恒 null），而
+        与参考客户端唯一的剩余差异就是这个键序 —— 服务器若用字符串/前缀
+        匹配取字段，插入序会取不到。改成排序输出，做到与 swift 逐字节同构。
+        """
         try:
-            return json.dumps(payload, separators=(",", ":"), allow_nan=False)
+            return json.dumps(payload, separators=(",", ":"),
+                              sort_keys=True, allow_nan=False)
         except ValueError:
             return None
 
@@ -660,13 +674,37 @@ class FsdSession:
         first_parts_frame = self._acfg_last_sent is None
         self._acfg_last_sent = norm
         self._acfg_full = norm
-        self._send(pk.aircraft_config(self.callsign, ACFG_BROADCAST_TO, payload))
+        # 增量也发给 SERVER（原来只发 @94836 广播）。站点 `aircraft` 的几个
+        # 部件字段是**活数据**（实测 CSC2494 的 flapsPct 几分钟内 20→80），
+        # 说明采集端吃的是增量流；我们过去把 SERVER 通道只留给 60s 一次的全量，
+        # 一旦服务端只把增量并进玩家记录，站点就永远看不到任何变化。
+        self._send_acc(payload, granted=True)   # 令牌已在上面扣过
         if first_parts_frame:
             # 首帧部件到达：立即向 SERVER 补一条全量（站点 aircraft.engines
             # 的唯一来源，见 ACFG_SERVER_TARGET）。否则要等重发调度走到下一
             # 个点（最长 60s），期间站点 engines 一直是 null —— 正是
             # "engines 显示 null" 的最后一条残余路径。
             self._broadcast_full_aircraft_config()
+
+    def _send_acc(self, payload: str, granted: Optional[bool] = None) -> None:
+        """把一条 ACC 发到全部目标（SERVER 在前），并记下时刻用于 $ER 关联。
+
+        SERVER 那条是站点 aircraft 字段的唯一来源；广播那条给对端渲染。
+        发送后若紧跟一条 `$ER`，`_on_line` 会把两者关联打出来 —— 服务器拒绝
+        ACC 时不会指名道姓，这个关联是唯一的线索。
+
+        令牌只扣一次（一条 ACC = 一个节奏单位）。以前每个目标各扣一次，
+        增量一次就吃掉两格，后面的变化直接被丢 —— 正是"令牌桶掐断"的老坑。
+        """
+        granted = self._acfg_take_token() if granted is None else granted
+        for target in self._acfg_targets():
+            if target == ACFG_SERVER_TARGET:
+                # SERVER 那条令牌不足也发：它是站点四个部件字段的唯一通道。
+                self._last_acc_server_sent = time.monotonic()
+                self._last_acc_payload = payload
+            elif not granted:
+                continue
+            self._send(pk.aircraft_config(self.callsign, target, payload))
 
     def _send_full_aircraft_config(self, to: str) -> None:
         """对端请求全量（{"request":"full"}）→ 应答完整配置（is_full_data=true）。"""
@@ -720,6 +758,12 @@ class FsdSession:
             # 其它 004 语法错误也节流，避免刷爆 UI/日志
             if code == pk.ERR_SYNTAX:
                 now = time.monotonic()
+                # 服务器拒 ACC 时只说 "Syntax error"，不点名是哪条报文。
+                # ACC 是唯一由我们拼 JSON 的报文，紧跟在 ACC 之后的 004 基本
+                # 就是它 —— 把原文打出来，否则只能靠猜（键序、多余键、转义）。
+                if now - self._last_acc_server_sent < 2.0 and self._last_acc_payload:
+                    self._log(f"[parts] $ER 004 紧跟 ACC（很可能就是它被拒）："
+                              f"{self._last_acc_payload}")
                 if now - self._last_syntax_log_at < 5.0:
                     return
                 self._last_syntax_log_at = now
@@ -974,20 +1018,9 @@ class FsdSession:
             {"config": self._acfg_swift_shape(full, self._ensure_engines())})
         if payload is None:
             return
-        sent_server = False
-        for target in self._acfg_targets():
-            if target == ACFG_SERVER_TARGET:
-                # 有令牌就消耗，没有也发：每轮全量最多一条 SERVER，流量可忽略，
-                # 但它是四字段里 engines 的唯一通道，不能让令牌桶掐断。
-                self._acfg_take_token()
-            elif not self._acfg_take_token():
-                continue
-            self._send(pk.aircraft_config(self.callsign, target, payload))
-            if target == ACFG_SERVER_TARGET:
-                sent_server = True
+        self._send_acc(payload)
         n_eng = len(full.get("engines") or {})
-        if sent_server:
-            self._last_acc_server_sent = time.monotonic()
+        if self._acfg_server_ok:
             # 打出 config 的键：服务器对白名单外的键是**整条丢弃且不回 $ER**，
             # 一旦哪天真多了键，这一行是唯一能一眼看出来的地方。
             self._log(f"[parts] full ACC -> SERVER（engines="

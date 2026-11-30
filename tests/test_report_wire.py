@@ -255,19 +255,50 @@ class TestIncrementalAccWire(unittest.TestCase):
     def _notify(self, s: FsdSession, parts: dict) -> None:
         s.notify_aircraft_parts(parts)
 
+    @staticmethod
+    def _accs(s: FsdSession) -> list:
+        """[(目标, config)]：增量现在同时发 SERVER 与广播，要按目标看。"""
+        out = []
+        for ln in s._link.sent:
+            if ":ACC:" in ln:
+                to = ln.split(":", 2)[1]
+                out.append((to, json.loads(ln.split("ACC:", 1)[1])["config"]))
+        return out
+
     def test_first_frame_also_sends_full_to_server(self):
         s = _session()
         s.engines = 2
         self._notify(s, {"lights": {"beacon_on": True},
                          "engines": {"1": {"on": True}, "2": {"on": True}},
                          "gear_down": True})
-        cfgs = [json.loads(ln.split("ACC:", 1)[1])["config"]
-                for ln in s._link.sent if ":ACC:" in ln]
+        cfgs = [c for _, c in self._accs(s)]
         self.assertTrue(cfgs)
         full = [c for c in cfgs if c.get("is_full_data")]
         self.assertTrue(full, "首帧部件必须伴随一条全量 ACC（SERVER 端 engines 来源）")
         # 全量里的 engines 是真实状态，不是全关掩码
         self.assertIs(full[0]["engines"]["1"]["on"], True)
+
+    def test_acc_json_keys_are_sorted_like_swift(self):
+        """ACC 的 JSON 键必须按字母序（与 swift 的 QJsonObject 逐字节同构）。
+
+        服务器是私有实现；2026-11-30 真机里我们与参考客户端唯一的剩余差异
+        就是这个键序（我们原来是插入序，`is_full_data` 打头）。JSON 语义等价，
+        但若服务端用前缀/字符串匹配取字段，插入序就取不到 engines。
+        """
+        s = _session()
+        s.engines = 2
+        self._notify(s, {"lights": {"beacon_on": True},
+                         "engines": {"1": {"on": True}, "2": {"on": True}},
+                         "gear_down": True, "flaps_pct": 25,
+                         "on_ground": True, "spoilers_out": False})
+        line = [ln for ln in s._link.sent if ":ACC:" in ln][0]
+        payload = line.split("ACC:", 1)[1]
+        self.assertTrue(payload.startswith('{"config":{"engines"'), payload)
+        keys = list(json.loads(payload)["config"])
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(keys, ["engines", "flaps_pct", "gear_down",
+                                "is_full_data", "lights", "on_ground",
+                                "spoilers_out"])
 
     def test_flaps_increment_keeps_last_engine_state(self):
         s = _session()
@@ -281,13 +312,15 @@ class TestIncrementalAccWire(unittest.TestCase):
         self._notify(s, {"lights": {"beacon_on": True},
                          "engines": {"1": {"on": True}, "2": {"on": True}},
                          "flaps_pct": 35})
-        cfgs = [json.loads(ln.split("ACC:", 1)[1])["config"]
-                for ln in s._link.sent if ":ACC:" in ln]
-        self.assertEqual(len(cfgs), 1)
-        self.assertEqual(cfgs[0].get("flaps_pct"), 35)
-        self.assertIs(cfgs[0]["engines"]["1"]["on"], True)
-        self.assertIs(cfgs[0]["engines"]["2"]["on"], True)
-        self.assertNotIn("aircraft", cfgs[0])
+        accs = self._accs(s)
+        # 增量也直发 SERVER（站点 aircraft 的部件字段是活数据，只吃增量流）
+        self.assertEqual([to for to, _ in accs], ["SERVER", "@94836"])
+        self.assertEqual(accs[0][1], accs[1][1])
+        cfg = accs[0][1]
+        self.assertEqual(cfg.get("flaps_pct"), 35)
+        self.assertIs(cfg["engines"]["1"]["on"], True)
+        self.assertIs(cfg["engines"]["2"]["on"], True)
+        self.assertNotIn("aircraft", cfg)
 
     def test_engine_change_increment_carries_true_state(self):
         s = _session()
@@ -299,12 +332,11 @@ class TestIncrementalAccWire(unittest.TestCase):
         self._notify(s, {"lights": {"beacon_on": True},
                          "engines": {"1": {"on": True}, "2": {"on": False}},
                          "flaps_pct": 0})
-        cfgs = [json.loads(ln.split("ACC:", 1)[1])["config"]
-                for ln in s._link.sent if ":ACC:" in ln]
-        self.assertEqual(len(cfgs), 1)
-        self.assertIs(cfgs[0]["engines"]["2"]["on"], False)
-        # swift 形状副本同步携带
-        self.assertNotIn("aircraft", cfgs[0])
+        accs = self._accs(s)
+        self.assertEqual([to for to, _ in accs], ["SERVER", "@94836"])
+        self.assertIs(accs[0][1]["engines"]["2"]["on"], False)
+        # 严格白名单：不得出现 aircraft 副本
+        self.assertNotIn("aircraft", accs[0][1])
 
 
 if __name__ == "__main__":
