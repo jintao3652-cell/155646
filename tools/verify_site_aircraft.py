@@ -174,16 +174,31 @@ def fetch_site(url: str, token: str = "", cookie: str = "", timeout: float = 15.
         return {"error": "站点返回的不是 JSON（接口地址或登录态有问题）"}
 
 
+def _find_players(items, depth: int = 0):
+    """在多种外壳里找玩家列表：list / {pilots:[…]} / {data:{pilots:[…]}}。
+
+    站点实际返回 `{"code":20000,"data":{"pilots":[…],"controllers":[…]}}`，
+    旧实现只认 `{"data":[…]}`，会误报"结构无法识别"。
+    """
+    if isinstance(items, list):
+        return items
+    if not isinstance(items, dict) or depth > 3:
+        return None
+    for key in ("pilots", "data", "rows", "list", "result", "items"):
+        if key in items:
+            found = _find_players(items[key], depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
 def pick_player(data, callsign: str) -> dict:
-    """从站点返回里找目标呼号的 aircraft 对象（兼容 list / {data:[…]} 两种外壳）。"""
-    items = data
-    if isinstance(items, dict):
-        for key in ("data", "rows", "list", "result"):
-            if isinstance(items.get(key), list):
-                items = items[key]
-                break
-    if not isinstance(items, list):
+    """从站点返回里找目标呼号的 aircraft 对象（兼容多种外壳）。"""
+    items = _find_players(data)
+    if items is None:
         return {"error": "站点返回结构无法识别（预期是玩家列表）"}
+    if not items:
+        return {"error": "站点在线列表为空"}
     want = callsign.upper()
     for it in items:
         if not isinstance(it, dict):

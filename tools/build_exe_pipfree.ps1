@@ -1,4 +1,4 @@
-# 无 pip 构建 XFlySimClient.exe / XUpdate.exe
+﻿# 无 pip 构建 XFlySimClient.exe / XUpdate.exe
 #
 # 为什么需要这个脚本：本机两套 Python 的 pip 都被削过
 # （site-packages\pip\_vendor\cachecontrol\caches 只剩 __pycache__，

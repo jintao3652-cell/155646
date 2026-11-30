@@ -60,10 +60,15 @@ sequenceDiagram
 | 现象 | 断点 | 判据 |
 |---|---|---|
 | PI 有 `ENGINES=2`、站点 null | PI 第 4 槽被 `REG=` 顶掉（省略 ENGINES） | 日志 `[report] … PI …` 里 `REG=` 排在第 4 位 |
-| 前三个字段有值、仅 engines null | ACC 未被服务器采纳 | 日志无 `[parts] full ACC -> SERVER`，或出现 `服务器不接受直发 SERVER 的 ACC` |
+| 前三个字段有值、仅 engines null | **ACC 被服务器整条丢弃**（config 里有多余键） | 日志 `[parts] acc json` 的 `config` 出现 `aircraft` / `throttle_ratio` / 第 7 个之外的灯 |
+| 前三个字段有值、仅 engines null（旧） | ACC 未被服务器采纳 | 日志无 `[parts] full ACC -> SERVER`，或出现 `服务器不接受直发 SERVER 的 ACC` |
 | 全部字段 null | 残缺 PI 覆盖 / 机型完全未知（PI 整条不发） | `[report]` 行缺失或只有 `AIRLINE=` |
 | 站点有值、对端显示全关 | ACC 增量把 engines 当"未变化"省略 | `[parts] acc json` 里 `is_full_data=false` 且无 `engines` |
 | MC 换机模后 `engine_count=0` | 模拟器台数未就绪 | `mconnect.log` 的 `raw: … engN=0` |
+
+> 2026-11-30 更正：服务器**有** ACC 实现，只是按白名单严格解析
+> （`is_full_data/lights/engines/gear_down/flaps_pct/spoilers_out/on_ground`），
+> 多一个未知键就整条丢。详见 `docs/上报四字段-根因与修复.md` §13。
 
 ## 4. 30 秒定位
 
@@ -95,6 +100,8 @@ findstr /C:"full ACC" /C:"acc json" logs\xflysim-*.log
 
 ## 6. 仍然依赖服务器的部分
 
-站点 `aircraft.engines` 的最终写入逻辑在服务器：若它对
-`$CQ…:SERVER:ACC` 与 PI 第 4 槽都忽略，客户端无法单方面解决。本客户端已
-把两条通道都送到它能收的目标，并在被 004 拒绝时自动降级只发广播。
+站点 `aircraft.engines` 的最终写入逻辑在服务器。2026-11-30 站点实测确认
+**服务器有 ACC 实现**（同服务器 swift 与其他 XFlySim 客户端 engines 均有值），
+但 `config` 走白名单严格解析：多一个未知键就整条丢弃，且不回 `$ER`。
+所以客户端这边现在只发七个标准键（`ACFG_CONFIG_KEYS`），
+任何"提高命中率"的额外副本都不许上线。被 004 拒绝时仍自动降级只发广播。

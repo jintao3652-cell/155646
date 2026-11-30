@@ -23,6 +23,37 @@
 
 ### Fixed
 
+- **站点 `aircraft.engines` 恒 null：ACC 里多两个键，被服务器整条丢弃
+  （2026-11-30，第十五轮）**。XFlySim 服务器对 `$CQ…:ACC` 的 `config` 按
+  **白名单**解析（`is_full_data` / `lights` / `engines` / `gear_down` /
+  `flaps_pct` / `spoilers_out` / `on_ground`），多一个未知键就整条丢弃 ——
+  症状极具误导性：PI 的 `equipment/airline/livery` 一切正常，只有 ACC 管的
+  `engines`（以及 lights/flaps/onGround）停在旧值或 null，`$ER` 里一个字都没有。
+
+  我们多发的正是两个"提高命中率"的经验补丁：
+  `config.aircraft.engines` 副本（旧猜想"服务器读 swift 的嵌套位置"）和
+  `throttle_ratio`（给对端 AI 油门用）。2026-11-30 12:43 站点实测（匿名
+  `/pilot/api/fsd/list/allOnlineUser`）反证了这个猜想：同服务器 5 名在线玩家中
+  4 人 `engines` 有值（含 swift 客户端 `CSC2494`，其 ACC 线上形状**只有七个
+  顶层键、没有 `aircraft`**），只有本机恒 null。
+
+  修复：
+  1. `FsdSession.ACFG_CONFIG_KEYS` 白名单，`_acfg_swift_shape()` 出口一律裁剪
+     —— 副本与 `throttle_ratio` 永不上线；
+  2. `model.py` 不再把油门注入 ACC（对端油门改由引擎状态推断）；
+  3. 登录确认（`STATE_ONLINE`）之前不再发全量 ACC：那时服务器还没建会话，
+     且 engines 还是"按台数补的全关占位"，先发只会给出假熄火状态；
+  4. 接收侧 `_flatten_swift_acfg` 保留，仍兼容对端带 `aircraft` 副本的老报文。
+
+  测试：`tests/test_acc_norm.py` 白名单用例重写（断言输出 ⊆ 七键、无
+  `aircraft`/`throttle_ratio`），`tests/test_report_wire.py` 4 处嵌套断言改为
+  白名单断言；Python 454 项全绿。
+
+- **`tools/verify_site_aircraft.py` 认不出站点真实返回结构**。接口实际是
+  `{"code":20000,"data":{"pilots":[…]}}`，旧 `pick_player` 只认 `{"data":[…]}`
+  → 恒报"结构无法识别"。现在递归查找 `pilots/data/rows/list/result`，
+  且匿名即可访问（无需 token），`--online` 直接可用。
+
 - **2024 上 `--dump-wasm` 失败时打不出模块日志（2026-11-30，第十四轮）**。
   日志落点随安装方式不同：Store 版在 `%LOCALAPPDATA%\Packages\<包>\LocalState\
   packages\…`，而 Steam 侧 2024 在 `%APPDATA%\Microsoft Flight Simulator 2024\

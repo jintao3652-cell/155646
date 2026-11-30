@@ -35,35 +35,40 @@ class TestAccNorm(unittest.TestCase):
         FsdSession._norm_parts(raw)
         self.assertEqual(raw, {"lights": {"beacon_on": 1}})
 
-    def test_swift_shape_nests_engines(self):
-        """engines 必须嵌进 config.aircraft.engines（服务器只认 swift 形状）。
+    def test_wire_shape_is_strict_whitelist(self):
+        """ACC 只能发服务器白名单里的七个键（多一个整块被丢）。
 
-        实测 api.xflysim.com：swift 客户端 engines 全部入库，顶层 engines
-        被忽略（站点 JSON engines=null）。顶层副本保留给自家客户端 roster。"""
+        2026-11-30 站点实测反证了"再塞一份 config.aircraft.engines 副本能提高
+        命中率"的旧结论：同服务器上 swift（livery `SWIFT_L1021A672M81002`）
+        与其他 XFlySim 客户端 engines 全都有值，只有本机恒 null；逐键对照只
+        差两个键 —— 我们多发了 `aircraft` 副本和 `throttle_ratio`。服务器严格
+        解析，整条 ACC 被丢弃，`aircraft.engines` 自然永远 null。
+        """
         cfg = {
-            "lights": {"beacon_on": True},
+            "lights": {"beacon_on": True, "wing_on": True},   # wing 该被裁掉
             "engines": {"1": {"on": True}, "2": {"on": False}},
             "gear_down": True,
+            "flaps_pct": 25,
+            "throttle_ratio": 0.4,                            # 非白名单键
         }
-        out = FsdSession._acfg_swift_shape(cfg)
+        out = FsdSession._acfg_swift_shape(cfg, engine_count=2)
 
-        self.assertEqual(out["aircraft"]["engines"],
-                         {"1": {"on": True}, "2": {"on": False}})
+        self.assertLessEqual(set(out), set(FsdSession.ACFG_CONFIG_KEYS))
+        self.assertNotIn("aircraft", out)          # 旧副本：会让整条 ACC 被丢
+        self.assertNotIn("throttle_ratio", out)
         self.assertEqual(out["engines"],
                          {"1": {"on": True}, "2": {"on": False}})
+        self.assertEqual(out["lights"], {"beacon_on": True})
 
         # 原字典不被修改（send 端在 diff 之后才做形状变换）
+        self.assertIn("throttle_ratio", cfg)
         self.assertNotIn("aircraft", cfg)
-
-        # 无引擎时不产生空 aircraft 对象（避免覆盖服务器的机型字段）
-        empty = FsdSession._acfg_swift_shape({"lights": {"beacon_on": True}})
-        self.assertNotIn("aircraft", empty)
 
     def test_acfg_swift_shape_synthesizes_engines(self):
         """桥没给 engines 时按台数补占位掩码 —— 全量与增量都要带。
 
-        站点 `aircraft.engines` 唯一来源是 ACC 的
-        `config.aircraft.engines`；任何一条 ACC 缺键都可能把已存值冲成 null。
+        站点 `aircraft.engines` 唯一来源是 ACC 的 `config.engines`；任何一条
+        ACC 缺键都可能把已存值冲成 null。
         ⚠️ 增量绝不能注入"全关"：调用方 `notify_aircraft_parts` 负责把上次
         已发的真实引擎状态填进增量，本函数只在调用方也没给时才用占位。
         """
@@ -72,19 +77,16 @@ class TestAccNorm(unittest.TestCase):
                                             engine_count=2)
         self.assertEqual(full["engines"],
                          {"1": {"on": False}, "2": {"on": False}})
-        self.assertEqual(full["aircraft"]["engines"],
-                         {"1": {"on": False}, "2": {"on": False}})
-        # 增量也必须带 engines（含嵌套形状）
+        # 增量也必须带 engines
         for cfg in ({"lights": {"beacon_on": True}, "is_full_data": False},
                     {"lights": {"beacon_on": True}}):
             out = FsdSession._acfg_swift_shape(cfg, engine_count=2)
             self.assertEqual(out["engines"],
                              {"1": {"on": False}, "2": {"on": False}})
-            self.assertEqual(out["aircraft"]["engines"], out["engines"])
         # 调用方给了真实状态时不覆盖
         real = {"1": {"on": True}, "2": {"on": False}}
         out = FsdSession._acfg_swift_shape({"engines": real}, engine_count=2)
-        self.assertEqual(out["aircraft"]["engines"], real)
+        self.assertEqual(out["engines"], real)
         # 台数未知（0）时不伪造
         self.assertNotIn("engines",
                          FsdSession._acfg_swift_shape(

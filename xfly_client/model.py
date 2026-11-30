@@ -1233,17 +1233,13 @@ class NetworkModel:
                     fsd.send_full_aircraft_config()
             # 机模部件变化 → 增量机模配置 ACC 上报（$CQ:@94836）
             #
-            # 油门不在插件的 parts 里（它是 flight_data 顶层字段），这里合并进去：
-            # 对端用它驱动 CSL 推力动画 / AI 油门。服务器对 ACC JSON 原样转发
-            # （fsd.log 实测），未知键对旧客户端无副作用。
-            # 引擎全关时不合并（0 油门没有意义，避免关车瞬间多一条增量）。
+            # 不要往 ACC 里塞服务器 schema 之外的键：XFlySim 服务器按白名单
+            # 解析 `config`，多一个未知键就**整条 ACC 被丢弃**，表现出来的却是
+            # "PI 正常、站点 aircraft.engines 恒 null"。油门曾在这里以
+            # `throttle_ratio` 注入，2026-11-30 站点实测确认就是这个键（连同
+            # 早先的 `config.aircraft` 副本）把本机的 engines 一起带走了。
+            # 发送前 `_acfg_swift_shape` 还会再按白名单裁一次，这里不再注入。
             acc_parts = dict(fd.parts or {})
-            engines_running = any(
-                bool((e or {}).get("on")) if isinstance(e, dict) else bool(e)
-                for e in (acc_parts.get("engines") or {}).values()
-            )
-            if engines_running:
-                acc_parts["throttle_ratio"] = round(fd.throttle_ratio, 3)
             fsd.notify_aircraft_parts(acc_parts)
 
     # ---------- 注册号（尾号） ----------

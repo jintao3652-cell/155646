@@ -176,8 +176,9 @@ class TestFullAccWire(unittest.TestCase):
         cfg = json.loads(s._link.sent[0].split("ACC:", 1)[1])["config"]
         self.assertIs(cfg["is_full_data"], True)
         self.assertEqual(cfg["engines"]["1"]["on"], True)
-        # swift 形状副本同时保留（服务器实测读这个位置）
-        self.assertEqual(cfg["aircraft"]["engines"], cfg["engines"])
+        # 严格白名单：不得出现 aircraft 副本（服务器会整条丢弃）
+        self.assertNotIn("aircraft", cfg)
+        self.assertLessEqual(set(cfg), set(FsdSession.ACFG_CONFIG_KEYS))
 
     def test_full_broadcast_synthesizes_engines_when_missing(self):
         s = _session()
@@ -204,8 +205,8 @@ class TestFullAccWire(unittest.TestCase):
         self.assertTrue(server, "必须有一条发往 SERVER 的全量 ACC")
         cfg = json.loads(server[0].split("ACC:", 1)[1])["config"]
         self.assertTrue(cfg["is_full_data"])
-        self.assertEqual(len(cfg["aircraft"]["engines"]), 2)
-        self.assertEqual(cfg["aircraft"]["engines"], cfg["engines"])
+        self.assertEqual(len(cfg["engines"]), 2)
+        self.assertNotIn("aircraft", cfg)
 
     def test_004_downgrade_self_heals(self):
         """004 误归因关闭 SERVER 通道后必须在重探时恢复，不能整会话失效。"""
@@ -286,7 +287,7 @@ class TestIncrementalAccWire(unittest.TestCase):
         self.assertEqual(cfgs[0].get("flaps_pct"), 35)
         self.assertIs(cfgs[0]["engines"]["1"]["on"], True)
         self.assertIs(cfgs[0]["engines"]["2"]["on"], True)
-        self.assertEqual(cfgs[0]["aircraft"]["engines"], cfgs[0]["engines"])
+        self.assertNotIn("aircraft", cfgs[0])
 
     def test_engine_change_increment_carries_true_state(self):
         s = _session()
@@ -303,7 +304,7 @@ class TestIncrementalAccWire(unittest.TestCase):
         self.assertEqual(len(cfgs), 1)
         self.assertIs(cfgs[0]["engines"]["2"]["on"], False)
         # swift 形状副本同步携带
-        self.assertEqual(cfgs[0]["aircraft"]["engines"], cfgs[0]["engines"])
+        self.assertNotIn("aircraft", cfgs[0])
 
 
 if __name__ == "__main__":

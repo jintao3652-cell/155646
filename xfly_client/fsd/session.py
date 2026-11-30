@@ -564,42 +564,52 @@ class FsdSession:
         except ValueError:
             return None
 
+    # XFlySim FSD 服务器 ACC 的**严格键集**，与 swift / vPilot 线上报文逐键一致：
+    #   is_full_data / lights / engines / gear_down / flaps_pct /
+    #   spoilers_out / on_ground
+    # 服务器按白名单解析，**多一个未知键就整块丢弃**（见 aircraft_profile 里
+    # 6 灯裁剪的同一约束）。整块丢弃的表现很隐蔽：PI 的 equipment/airline/
+    # livery 一切正常，只有 ACC 管的 `aircraft.engines` 恒为 null。
+    #
+    # 2026-11-30 站点实测反证了"冗余副本能提高命中率"的旧猜想：同一服务器
+    # 上 swift（CSC2494，livery SWIFT_L1021A672M81002）与其他 XFlySim 客户端
+    # engines 全都有值，只有本机恒 null；对照报文只差两个键 —— 我们多发了
+    # `config.aircraft.engines` 副本和 `throttle_ratio`。两者都不在白名单里，
+    # 于是每条 ACC 都被服务器整块扔掉（连 flap/on_ground 也一起没更新）。
+    # 现在发送前一律按白名单裁剪，多余键永不上线。
+    ACFG_CONFIG_KEYS = (
+        "is_full_data", "lights", "engines", "gear_down",
+        "flaps_pct", "spoilers_out", "on_ground",
+    )
+
     @staticmethod
     def _acfg_swift_shape(cfg: dict, engine_count: int = 0) -> dict:
-        """ACC 的线上形状：标准顶层 + 一份 swift 形状的冗余副本。
+        """ACC 的线上形状：服务器严格白名单里的七个顶层键。
 
-        权威格式是 VATSIM ACC 文档写的那七个顶层键（`is_full_data` /
-        `lights` / `engines` / `gear_down` / `flaps_pct` / `spoilers_out` /
-        `on_ground`）——swift 与 vPilot 都这么发，对端只认这些。
-
-        额外再放一份 `config.aircraft.engines`：swift 的
-        `CAircraftConfiguration::toJson()` 把模型（含引擎）放在 `aircraft`
-        键下，XFlySim 服务器实测会读这个位置。未知键对宽容解析器无害，对
-        位置敏感的部分也只会多一层，所以两个位置同时给，最大化命中率。
+        权威格式就是 VATSIM ACC 文档那七个键，swift 与 vPilot 都只发这些；
+        服务器严格解析，多余键会让**整条 ACC** 被丢弃。
 
         `engine_count` > 0 且 `engines` 缺失时（桥当前帧没给引擎状态）
         按台数补一份掩码 —— 站点 `aircraft.engines` 缺键就是 null，
         宁可先报占位让下一帧覆盖，也不要留空。
 
-        ⚠️ 全量 **和增量** 都必须带 `engines`（2026-11-29 收敛）：站点只在
-        能读到 `config.aircraft.engines` 时才写 engines，任何一条 ACC 缺键
-        都可能把已存值冲掉。但增量绝不能注入"全关"掩码 —— 那样襟翼或灯光
-        的一次变化会把对端 AI 的引擎错画成关车。调用方（`notify_aircraft_parts`）
-        负责在增量缺 engines 时把**上次已发的真实状态**填进来，这里只是
-        兜底形状：仅在调用方也没给状态时才用全关占位。
+        全量 **和增量** 都必须带 `engines`（2026-11-29 收敛）：站点只在能读到
+        `config.engines` 时才写 engines。但增量绝不能注入"全关"掩码 —— 那样
+        襟翼或灯光的一次变化会把对端 AI 的引擎错画成关车。调用方
+        （`notify_aircraft_parts`）负责在增量缺 engines 时把**上次已发的真实
+        状态**填进来，这里只是兜底形状：仅在调用方也没给状态时才用全关占位。
         """
-        out = dict(cfg)
+        out = {k: cfg[k] for k in FsdSession.ACFG_CONFIG_KEYS if k in cfg}
         eng = out.get("engines")
         if not isinstance(eng, dict) or not eng:
             n = int(engine_count or 0)
             if n > 0:
                 from ..report_identity import engine_mask
-                eng = engine_mask(n)
-                out["engines"] = eng
-        if isinstance(eng, dict) and eng:
-            ac = dict(out.get("aircraft") or {})
-            ac["engines"] = eng
-            out["aircraft"] = ac
+                out["engines"] = engine_mask(n)
+        lights = out.get("lights")
+        if isinstance(lights, dict):
+            out["lights"] = {k: v for k, v in lights.items()
+                             if k in SERVER_LIGHT_KEYS}
         return out
 
     @staticmethod
@@ -940,6 +950,11 @@ class FsdSession:
         增量 ACC 用尽 → `break` 掉 SERVER → engines 长时间 null。
         """
         if not self._link.connected:
+            return
+        if self.state != STATE_ONLINE:
+            # 登录确认前不发 ACC：此时服务器还没建好会话，整条会被丢掉；
+            # 而且那一帧的 engines 还是"按台数补的全关占位"，先送到站点
+            # 反而会给出一份假的熄火状态。等 STATE_ONLINE 与部件帧到达。
             return
         # `_acfg_full` 在 connect() / 重连后是 None：此前这里直接 return，
         # 导致"本机日志有 [report] PI、但一条 SERVER 全量 ACC 都没发过"，
