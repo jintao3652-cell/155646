@@ -49,22 +49,42 @@ def looks_like_registration(raw: str) -> bool:
         return False
     has_digit = any(ch.isdigit() for ch in s)
     has_alpha = any(ch.isalpha() for ch in s)
+    if "-" in s:
+        # 注册号的 '-' 紧跟国家/地区前缀（B-16101 / VH-OEI / 9V-SGA）；
+        # CF6-80C（发动机型号）、737-800（机型）的 '-' 在第 3 位以后。
+        dash_at = s.index("-")
+        if not 1 <= dash_at <= 2:
+            return False
+        return has_alpha
     if has_digit:
-        return has_alpha or "-" in s
-    # 纯字母：必须是 D-AIKN 这类带连字符的欧陆尾号
-    return "-" in s and sum(ch.isalpha() for ch in s) >= 4
+        return has_alpha                         # N829PL / HL8082
+    # 纯字母且无连字符：不是注册号（D-AIKN 这类走上面的分支）
+    return False
 
 
 def tail_from_text(text: str) -> str:
-    """从自由文本里挑出第一个像尾号的 token。
+    """从自由文本里挑出注册号：先括号里，再整段。
 
     典型输入：涂装目录名 `B-1234 China Southern`、`N829PL_Livery`、
-    FSInn 描述串 `DLH A359 B-1234`、X-Plane 涂装路径末段。
+    FSInn 描述串 `DLH A359 B-1234`、MSFS2024 LIVERY NAME
+    `CF6-80c EVA Air(B-16101)`（必须取 B-16101，不能取发动机型号）。
     """
-    for chunk in (text or "").replace("\\", "/").replace("/", " ").split():
-        for token in chunk.split("_") if "_" in chunk else [chunk]:
+    import re
+
+    def tokens(s: str):
+        for chunk in (s or "").replace("\\", "/").replace("/", " ").split():
+            for token in chunk.split("_") if "_" in chunk else [chunk]:
+                yield token
+
+    raw = text or ""
+    # 涂装作者把注册号写在括号里时是显式标注，优先于前面的型号/发动机串。
+    for inside in re.findall(r"[\(\[]([^\)\]]*)[\)\]]", raw):
+        for token in tokens(inside):
             if looks_like_registration(token):
                 return norm_registration(token)
+    for token in tokens(raw):
+        if looks_like_registration(token):
+            return norm_registration(token)
     return ""
 
 

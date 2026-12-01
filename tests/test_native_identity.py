@@ -40,7 +40,8 @@ class RegistrationChainTest(unittest.TestCase):
         block = src[src.index("static int reg_like"):]
         block = block[:block.index("\n}\n") + 3]
         self.assertIn("dash", block)
-        self.assertIn("'N'", block)      # N 字头尾号（N829PL）
+        self.assertIn("N829PL", block)   # 无短横的 N 字头尾号仍接受
+        self.assertIn("dash_at", block)  # CF6-80C 这类发动机型号必须挡掉
         self.assertIn("n < 5", block)    # 长度下限挡 B738
 
     def test_client_guard_against_own_callsign(self):

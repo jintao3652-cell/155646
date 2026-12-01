@@ -1562,57 +1562,88 @@ static double n1_sane(double v) {
  *   4) TITLE 里的尾号 token —— 涂装标题常写 "... D-AIKI"（src="title"）；
  *   5) 都不像 → 空串，不伪造。
  *
- * 形状判定比较保守：必须含 '-'（B-6419 / D-AIKI）或 N 字头数字（N829PL），
- * 且长度 5~10 —— 这样 "A320NEO"/"B738"/"Lufthansa" 都不会被当成尾号。
+ * 形状判定比较保守：长度 5~10；带 '-' 时短横必须紧跟 1~2 位前缀
+ * （B-16101 / D-AIKI / VH-OEI）；不带短横则须同时含字母与数字
+ * （N829PL / HL8082）—— "CF6-80C"/"A320NEO"/"Lufthansa" 都不算。
  * 注意 cfg 来源**只做归一化**（去引号/空白），不做 reg_like 形状判定 ——
  * 涂装的 atc_id 就是注册号本身（B-6236 / N829PL / D-AIKN），即便个别
  * 不合规形状也是涂装作者的有意选择，比标点/呼号的 ATC ID 可信得多。 */
 static int reg_like(const char* s) {
-    int n = 0, digit = 0, alpha = 0, dash = 0;
+    int n = 0, digit = 0, alpha = 0, dash = 0, dash_at = -1;
     const char* p = s;
     if (!s || !*s) return 0;
     for (; *p; p++) {
         const unsigned char c = (unsigned char)*p;
         if (isalnum(c)) { n++; if (isdigit(c)) digit++; else alpha++; }
-        else if (c == '-') { n++; dash++; }
-        else return 0;
+        else if (c == '-') {
+            n++; dash++;
+            if (dash_at < 0) dash_at = (int)(p - s);
+        } else return 0;
     }
     if (n < 5 || n > 10) return 0;
-    if (!digit) return dash && alpha >= 4;          /* D-AIKN（无数字） */
-    if (dash && alpha) return 1;                    /* B-6419 / D-AIKI */
-    if (toupper((unsigned char)s[0]) == 'N') return 1; /* N829PL */
-    return 0;                                       /* A320NEO / 737-800 */
+    /* 2026-12-01：注册号的 '-' 紧跟在国家/地区前缀后（最多两位）：
+     *   B-16101 / D-AIKN / VH-OEI / 9V-SGA / A6-EQK
+     * 发动机型号 `CF6-80C`、机身长度 `737-800` 的 '-' 在第 3 位以后，
+     * 旧规则只看"含 '-' + 字母 + 数字"，把 CF6-80C 当成注册号上报。 */
+    if (dash) {
+        if (dash_at < 1 || dash_at > 2) return 0;
+        return alpha > 0;                           /* B-6419 / D-AIKI */
+    }
+    if (!digit) return 0;
+    return alpha > 0;                               /* N829PL / HL8082 */
 }
 
-/* 从自由文本里取第一个像尾号的 token（只按空白/下划线切，'-' 属于尾号）。 */
-static int reg_from_text(const char* text, char* out, int cap) {
+/* 在 [begin,end) 范围内取第一个像尾号的 token（'-' 属于尾号）。 */
+static int reg_scan_range(const char* text, size_t begin, size_t end,
+                          char* out, int cap) {
     char tok[32];
     int ti = 0;
-    const char* p = text;
+    size_t i;
     if (!text || !out || cap < 2) return 0;
     out[0] = '\0';
-    for (;;) {
-        const char c = *p;
+    for (i = begin; i <= end; i++) {
+        const char c = (i < end) ? text[i] : '\0';
         const int sep = (c == '\0' || c == ' ' || c == '\t' || c == '_' ||
                          c == '\r' || c == '\n' || c == ',' || c == '(' ||
-                         c == ')' || c == '[' || c == ']');
+                         c == ')' || c == '[' || c == ']' || c == '/');
         if (sep) {
-            int i;
+            int j;
             tok[ti] = '\0';
             if (reg_like(tok)) {
-                for (i = 0; i < ti && i < cap - 1; i++)
-                    out[i] = (char)toupper((unsigned char)tok[i]);
-                out[i] = '\0';
+                for (j = 0; j < ti && j < cap - 1; j++)
+                    out[j] = (char)toupper((unsigned char)tok[j]);
+                out[j] = '\0';
                 return 1;
             }
             ti = 0;
-            if (c == '\0') break;
         } else if (ti < (int)sizeof(tok) - 1) {
             tok[ti++] = c;
         }
-        p++;
     }
     return 0;
+}
+
+/* 从自由文本里取注册号：先看括号里的内容（涂装名常写 `EVA Air(B-16101)`），
+ * 再看整段文本。括号内是涂装作者显式标注的尾号，优先于前面的发动机型号
+ * （`CF6-80c EVA Air(B-16101)` 必须取 B-16101，不能取 CF6-80C）。 */
+static int reg_from_text(const char* text, char* out, int cap) {
+    size_t i, n;
+    if (!text || !out || cap < 2) return 0;
+    out[0] = '\0';
+    n = strlen(text);
+    for (i = 0; i < n; i++) {
+        char open = text[i];
+        char close;
+        size_t j;
+        if (open == '(') close = ')';
+        else if (open == '[') close = ']';
+        else continue;
+        for (j = i + 1; j < n; j++) {
+            if (text[j] == close) break;
+        }
+        if (j < n && reg_scan_range(text, i + 1, j, out, cap)) return 1;
+    }
+    return reg_scan_range(text, 0, n, out, cap);
 }
 
 /* 归一化注册号：只留 [A-Z0-9-]，转大写，限长。cfg 的 atc_id 可能带
@@ -1714,6 +1745,49 @@ static const char* effective_registration(const char** src) {
     return buf;   /* 空串：客户端三级兜底（手动 > 模拟器 > 上次记录） */
 }
 
+/* JSON 字符串转义。flight_data 里所有字符串都过这一道：
+ *
+ * 2026-12-01 实机踩坑：cfg_path 是 Windows 路径（`F:\Community ...`），
+ * 以前直接 `%.255s` 拼进 JSON，产出 `\C` 这种**非法 JSON 转义**；
+ * LIVERY NAME 里的单引号本身合法，但涂装名也可能带反斜杠，不能假设
+ * 字符串里只有字母数字。客户端 `json.loads` 抛 JSONDecodeError 后静默
+ * `return`，于是**每一帧 flight_data 都被丢掉** —— 机型/注册号/台数/
+ * 部件全停在旧值，站点 aircraft 四字段 null。 */
+static void json_escape_field(const char* src, char* out, size_t cap) {
+    size_t i, j = 0;
+    if (!out || cap < 2) return;
+    if (!src) { out[0] = '\0'; return; }
+    for (i = 0; src[i]; i++) {
+        const unsigned char c = (unsigned char)src[i];
+        const char* rep = NULL;
+        char uni[7];
+        size_t n;
+        switch (c) {
+        case '"':  rep = "\\\""; break;
+        case '\\': rep = "\\\\"; break;
+        case '\b': rep = "\\b";  break;
+        case '\f': rep = "\\f";  break;
+        case '\n': rep = "\\n";  break;
+        case '\r': rep = "\\r";  break;
+        case '\t': rep = "\\t";  break;
+        default: break;
+        }
+        if (rep) n = 2;
+        else if (c < 0x20) {
+            snprintf(uni, sizeof(uni), "\\u%04x", c);
+            rep = uni;
+            n = 6;
+        } else {
+            rep = (const char*)&src[i];
+            n = 1;
+        }
+        if (j + n + 1 > cap) break;
+        memcpy(out + j, rep, n);
+        j += n;
+    }
+    out[j] = '\0';
+}
+
 void datadefs_build_flight_json(char* out, int size) {
     int en = g_flight.num_engines;
     /* 位置保真组：冻结判据 + 真实速度向量 + 压力高度基准 */
@@ -1760,6 +1834,17 @@ void datadefs_build_flight_json(char* out, int size) {
     const char* squark;
     const char* reg_src = "";
     const char* reg = effective_registration(&reg_src);
+    /* 所有字符串字段先转义再进 snprintf，任何一处漏掉都会让整帧 JSON
+     * 被客户端丢弃（见 json_escape_field 注释）。 */
+    char j_icao[128], j_title[1104], j_flightid[128], j_reg[80], j_regsrc[80];
+    char j_livery[1104], j_cfg[1104], j_squark[64];
+    json_escape_field(g_flight.icao_type, j_icao, sizeof(j_icao));
+    json_escape_field(g_flight.title, j_title, sizeof(j_title));
+    json_escape_field(g_flight.flight_id, j_flightid, sizeof(j_flightid));
+    json_escape_field(reg, j_reg, sizeof(j_reg));
+    json_escape_field(reg_src, j_regsrc, sizeof(j_regsrc));
+    json_escape_field(g_flight.livery_name, j_livery, sizeof(j_livery));
+    json_escape_field(g_cfg_path, j_cfg, sizeof(j_cfg));
 
     if (en > 4) en = 4;
     /* **JSON 对象**，不是数组！键是发动机编号（1 基），值只含 `{on}`。
@@ -1845,6 +1930,7 @@ void datadefs_build_flight_json(char* out, int size) {
                      (g_flight.xpdr_state == 0 && g_flight.transponder > 0);
         squark = on_air ? "N" : "S";
     }
+    json_escape_field(squark, j_squark, sizeof(j_squark));
 
     /* ---- 位置保真组取值（见文件头的 update_frozen / world_velocity_ms 注释）---- */
     update_frozen(xc_now_sec());
@@ -1932,18 +2018,18 @@ void datadefs_build_flight_json(char* out, int size) {
         "\"spoilers_out\":%d,%s"
         "\"on_ground\":%d}}",
         sc_sim_name(),
-        g_flight.icao_type,
+        j_icao,
         /* aircraft_name 的实参：用 title（"PMDG 737-800 Lufthansa" 这种）。
          * 必须和上面格式串里新增的 %s 位置严格对应，否则后面全部错位。 */
-        g_flight.title,
-        g_flight.flight_id,
+        j_title,
+        j_flightid,
         /* 注册号：LIVERY NAME → ATC ID（形状像尾号才算）
          * → aircraft.cfg 的 atc_id → TITLE 里的尾号 → 空。
          * 2024 中 ATC ID 常被改成标点，见 effective_registration 的来源链说明。 */
-        reg,
-        reg_src,
-        g_flight.livery_name,
-        g_cfg_path,
+        j_reg,
+        j_regsrc,
+        j_livery,
+        j_cfg,
         en,
         g_flight.lat_deg, g_flight.lon_deg,
         g_flight.alt_msl_ft, g_flight.alt_agl_ft,
@@ -1971,7 +2057,7 @@ void datadefs_build_flight_json(char* out, int size) {
         (double)g_flight.com_recv[0], (double)g_flight.com_recv[1],
         (g_flight.pilot_xmit_type >= 0) ? g_flight.pilot_xmit_type + 1 : 0,
         g_flight.com_receive_all, g_flight.audio_panel_on, g_flight.audio_panel_on,
-        g_flight.transponder, g_flight.xpdr_state, squark,
+        g_flight.transponder, g_flight.xpdr_state, j_squark,
         sane(g_flight.gear_ratio, 0.0, 1.0, 0.0),
         g_flight.flaps_ratio, sane(g_flight.throttle_ratio, 0.0, 1.0, 0.0),
         /* 灯光：逐灯 Bool ∨ LIGHT ON STATES 掩码位。

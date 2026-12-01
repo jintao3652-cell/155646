@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 
 from xfly_client.model import NetworkModel
 from xfly_client.registration import norm_registration as _norm_registration
-from xfly_client.registration import tail_from_text
+from xfly_client.registration import looks_like_registration, tail_from_text
 
 
 def _bare_model(callsign: str = "SJX110") -> NetworkModel:
@@ -67,6 +67,13 @@ class TestRegistrationGuard(unittest.TestCase):
             tail_from_text("Lufthansa 'Classic' D-AIKN (2024)"), "D-AIKN")
         self.assertEqual(
             tail_from_text("China Southern CCA N829PL"), "N829PL")
+
+    def test_msfs2024_engine_code_not_registration(self):
+        """TFDi MD-11 涂装名：CF6-80c 是发动机型号，真尾号在括号里。"""
+        self.assertEqual(
+            tail_from_text("CF6-80c EVA Air(B-16101)"), "B-16101")
+        self.assertEqual(_norm_registration("CF6-80C"), "CF6-80C")
+        self.assertFalse(looks_like_registration("CF6-80C"))
 
     def test_punctuation_atc_id_never_becomes_registration(self):
         """用户把 ATC ID 改成 `,`/`.`/`-` 时客户端绝不能上报它。"""

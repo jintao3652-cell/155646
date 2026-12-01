@@ -396,6 +396,32 @@ int main(void) {
         check(a && b && a < b, "aircraft_icao 在 aircraft_name 之前（顺序不乱）", NULL);
     }
 
+    /* --- 4f. 字符串字段 JSON 转义（2026-12-01 MD-11 全字段 null 的根因）---
+     * 真实触发是 cfg_path 的 Windows 反斜杠（`F:\...` → 非法 `\C` 转义）。
+     * 这里再合成一个带反斜杠/单引号的涂装名，确保任何字符串字段都不会
+     * 让客户端 json.loads 静默丢帧（机型/注册号/发动机/部件全部停更）。 */
+    printf("\n[4f] 字符串转义（livery_name / cfg_path）\n");
+    memset(&g_flight, 0, sizeof(g_flight));
+    g_flight.num_engines = 3;
+    snprintf(g_flight.title, sizeof(g_flight.title), "TFDi Design MD-11 GE CF6-80c");
+    snprintf(g_flight.icao_type, sizeof(g_flight.icao_type), "MD11");
+    snprintf(g_flight.livery_name, sizeof(g_flight.livery_name),
+             "Air China \\'Standard\\' B-6236 (2025)");
+    datadefs_on_aircraft_loaded("F:\\Community\\tfdidesign\\aircraft.cfg");
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"livery_name\":\"Air China \\\\'Standard\\\\' B-6236 (2025)\"") != NULL,
+          "涂装名里的反斜杠被转义为 \\\\（合法 JSON）", js);
+    check(strstr(js, "\"cfg_path\":\"F:\\\\Community\\\\tfdidesign\\\\aircraft.cfg\"") != NULL,
+          "Windows 路径里的反斜杠被转义为 \\\\", NULL);
+    check(strstr(js, "\"engine_count\":3") != NULL,
+          "转义后字段未错位（engine_count=3）", NULL);
+    /* 同一帧里的注册号提取：括号尾号优先于发动机型号。 */
+    snprintf(g_flight.livery_name, sizeof(g_flight.livery_name),
+             "CF6-80c EVA Air(B-16101)");
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"registration\":\"B-16101\"") != NULL,
+          "涂装名里括号尾号优先于发动机型号 CF6-80C", js);
+
     printf("\n[5b] 必需字段齐全\n");
     {
         static const char* need[] = {

@@ -414,55 +414,80 @@ static void read_flight_id(char* out, int cap) {
  * 两者都没有则留空（不伪造），对端 CSL 匹配自动退到"同航司同机型"一级。
  * `src` 回填 "livery" / "tailnum" / ""（空串），供客户端区分并写日志。 */
 
-/* 尾号形状判定。两类合法形态：
- *   a) 含数字（`B-1234` / `N829PL` / `VH-OEI`）—— 中美澳等主流格式；
- *   b) 含 '-' 且两侧都是字母（`D-AIKN` / `G-EUUU` / `F-WWBB`）—— 欧陆格式，
- *      注册号里常常一个数字都没有（X-Plane 自带 A330 的尾号就是 `D-AIKN`）。
- * 排除：航司码 `DLH`/`CCA`（纯字母无 '-'）、机型码 `A320`/`B738`（4 位数字+字母
- * 但没有 '-'，靠长度 5 位下限 + 下面的机型码黑名单挡掉）。
- * 之前要求"必须含数字"，导致 D-AIKN 被丢弃、PI 一直不发 LIVERY。 */
+/* 尾号形状判定，与 MConnect `reg_like` / 客户端 `looks_like_registration` 一致。
+ * 合法形态：短横紧跟 1~2 位地区前缀（`B-16101` / `D-AIKN` / `9V-SGA`），
+ * 或不含短横但字母数字混合（`N829PL` / `HL8082`）；长度 5~10。
+ * 2026-12-01 修正：旧规则 `digit && dash` 会把发动机型号 `CF6-80C`、机身
+ * `737-800` 当成尾号（TFDi MD-11 的涂装名 `CF6-80c EVA Air(B-16101)` 就踩中）。 */
 static int tail_like(const char* s) {
-    int n = 0, digit = 0, alpha = 0, dash = 0;
+    int n = 0, digit = 0, alpha = 0, dash = 0, dash_at = -1;
     const char* p = s;
+    if (!s || !*s) return 0;
     for (; *p; p++) {
-        if (isalnum((unsigned char)*p)) { n++; if (isdigit((unsigned char)*p)) digit++; else alpha++; }
-        else if (*p == '-') { n++; dash++; }
-        else return 0;               /* 含其他字符：不是尾号 */
+        const unsigned char c = (unsigned char)*p;
+        if (isalnum(c)) { n++; if (isdigit(c)) digit++; else alpha++; }
+        else if (c == '-') {
+            n++; dash++;
+            if (dash_at < 0) dash_at = (int)(p - s);
+        } else return 0;
     }
     if (n < 5 || n > 10) return 0;
-    if (digit) return alpha || dash;          /* a) 含数字 */
-    /* b) 纯字母：必须带 '-' 且两侧各有字母（D-AIKN），排除 DLH / CCA */
-    return dash > 0 && alpha >= 4;
+    if (dash) {
+        if (dash_at < 1 || dash_at > 2) return 0;
+        return alpha > 0;
+    }
+    return digit > 0 && alpha > 0;
 }
 
-/* 按空格/下划线切 token，返回第一个像尾号的（原地写入 out，已归一化）。 */
-static int tail_from_text(const char* text, char* out, int cap) {
+/* 在 [begin,end) 里按分隔符切 token，返回第一个像尾号的。 */
+static int tail_scan_range(const char* text, int begin, int end,
+                           char* out, int cap) {
     char tok[32];
     int ti = 0;
-    const char* p = text;
-    if (cap < 2) return 0;
-    for (;;) {
-        const char c = *p;
-        const int sep = (c == '\0' || c == ' ' || c == '_' || c == '\t' ||
-                         c == '\r' || c == '\n');
+    int i;
+    if (!text || !out || cap < 2) return 0;
+    out[0] = '\0';
+    for (i = begin; i <= end; i++) {
+        const char c = (i < end) ? text[i] : '\0';
+        const int sep = (c == '\0' || c == ' ' || c == '\t' || c == '_' ||
+                         c == '\r' || c == '\n' || c == ',' || c == '/' ||
+                         c == '\\' || c == '(' || c == ')' ||
+                         c == '[' || c == ']');
         if (sep) {
-            int i;
+            int j;
             tok[ti] = '\0';
-            if (ti >= 5 && tail_like(tok)) {
-                for (i = 0; i < ti && i < cap - 1; i++)
-                    out[i] = (char)toupper((unsigned char)tok[i]);
-                out[i] = '\0';
+            if (tail_like(tok)) {
+                for (j = 0; j < ti && j < cap - 1; j++)
+                    out[j] = (char)toupper((unsigned char)tok[j]);
+                out[j] = '\0';
                 return 1;
             }
             ti = 0;
-            if (c == '\0') break;
         } else if (ti < (int)sizeof(tok) - 1) {
             tok[ti++] = c;
         }
-        p++;
     }
-    out[0] = '\0';
     return 0;
+}
+
+/* 括号里的尾号是涂装作者显式标注的，优先于前面的型号/发动机串。 */
+static int tail_from_text(const char* text, char* out, int cap) {
+    int i, n;
+    if (!text || !out || cap < 2) return 0;
+    out[0] = '\0';
+    n = (int)strlen(text);
+    for (i = 0; i < n; i++) {
+        char open = text[i];
+        char close;
+        int j;
+        if (open == '(') close = ')';
+        else if (open == '[') close = ']';
+        else continue;
+        for (j = i + 1; j < n; j++)
+            if (text[j] == close) break;
+        if (j < n && tail_scan_range(text, i + 1, j, out, cap)) return 1;
+    }
+    return tail_scan_range(text, 0, n, out, cap);
 }
 
 static void read_aircraft_registration(char* out, int cap, const char** src) {
