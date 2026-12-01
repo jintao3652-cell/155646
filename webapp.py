@@ -35,6 +35,7 @@ from xfly_client.logutil import (LEVELS, DailyLogWriter, app_base_dir,
                                  strip_level, tag_level)
 from xfly_client.model import NetworkModel
 from xfly_client.registration import norm_registration
+from xfly_client.report_identity import airline_from_callsign
 from xfly_client.resources import diagnostics_summary as resource_summary
 from xfly_client.simbrief import SimbriefError
 from xfly_client.simbrief import import_plan as simbrief_import_plan
@@ -527,10 +528,11 @@ class Api:
             return {"ok": False, "code": "already_connected"}
         if not self._xconnect.connected:
             return {"ok": False, "code": "plugin_offline"}
-        # 航司由呼号前三位决定（如 CCA1501 → CCA），覆盖手动填写
+        # 航司优先按呼号的合法前缀推导（CCA1501 → CCA）；注册号式呼号
+        # （B16101 / N829PL）推不出航司，必须保留用户手填值，不能截成 B16。
         callsign = callsign.strip().upper()
         aircraft = aircraft.strip().upper()
-        airline = callsign[:3] or airline.strip().upper()
+        airline = airline_from_callsign(callsign) or airline.strip().upper()
         # 手填机型（设置里从机型库候选选定）优先于前端传来的自动识别值。
         manual = self._manual_aircraft()
         if manual:

@@ -28,6 +28,7 @@ class TestAirlineFromCallsign(unittest.TestCase):
     def test_registration_style_callsign_has_no_airline(self):
         # N12345 这类注册号式呼号不能硬凑出航司码
         self.assertEqual(airline_from_callsign("N12345"), "")
+        self.assertEqual(airline_from_callsign("B16101"), "")  # 不能截成 B16
         self.assertEqual(airline_from_callsign(""), "")
         self.assertEqual(airline_from_callsign("SJX"), "")
 
