@@ -177,6 +177,11 @@ static int g_livery_cache_reset = 1;
 /* 上报给客户端的台数：优先 acf_num_engines，缺失时用推断值，
  * 保证 flight_data.engine_count 与 parts.engines 的条目数一致。 */
 static int g_engine_count_out = 0;
+/* 退出飞行检测：X-Plane 的 PLANE_UNLOADED 只在"用户飞机"消息里给出可靠
+ * 信号；再用 ICAO/UI 名同时为空超过 1s 兜底（某些 XP 版本回主菜单不投递
+ * UNLOADED）。状态变化时置脏标记，飞行循环取走并推 flight_status。 */
+static int g_flight_active = 1;
+static int g_flight_active_dirty = 0;
 
 /* ---------------- dataref 安全读取 ---------------- */
 
@@ -393,13 +398,43 @@ void datarefs_on_aircraft_change(const char* icao, const char* ui_name) {
                   icao && icao[0] ? icao : "?", ui_name && ui_name[0] ? ui_name : "?");
 }
 
+void datarefs_set_flight_active(int active) {
+    int v = active ? 1 : 0;
+    if (g_flight_active == v) return;
+    g_flight_active = v;
+    g_flight_active_dirty = 1;
+    xconnect_logf("flight: %s", v ? "进入飞行" : "退出飞行→主菜单");
+}
+
+int datarefs_take_flight_active_change(void) {
+    int d = g_flight_active_dirty;
+    if (!d) return 0;
+    g_flight_active_dirty = 0;
+    return g_flight_active ? 1 : -1;
+}
+
+int datarefs_flight_active(void) {
+    return g_flight_active;
+}
+
 void datarefs_poll_aircraft_change(void) {
     char icao[16], ui_name[128], sig[160];
     static char last_sig[160] = "";
+    static double no_aircraft_since = -1.0;
     read_aircraft_icao(icao, sizeof(icao));
     read_aircraft_ui_name(ui_name, sizeof(ui_name));
-    /* 加载界面/未进飞行时两个都空：不能把"未知"当成换机反复触发重扫。 */
-    if (!icao[0] && !ui_name[0]) return;
+    /* 加载界面/未进飞行时两个都空：不能把"未知"当成换机反复触发重扫。
+     * 但持续为空 1s 以上就是"用户退出飞行回了主菜单"的兜底信号
+     * （有些 XP 版本不投递 PLANE_UNLOADED 事件）。 */
+    if (!icao[0] && !ui_name[0]) {
+        double now = xc_now_sec();
+        if (no_aircraft_since < 0.0) no_aircraft_since = now;
+        else if (now - no_aircraft_since >= 1.0)
+            datarefs_set_flight_active(0);
+        return;
+    }
+    no_aircraft_since = -1.0;
+    datarefs_set_flight_active(1);
     snprintf(sig, sizeof(sig), "%s|%s", icao, ui_name);
     if (strcmp(sig, last_sig) == 0) return;
     memcpy(last_sig, sig, sizeof(last_sig));
@@ -1422,6 +1457,9 @@ void build_flight_data(char* out, int size) {
              * 高度基准、温度修正、暂停判据都随版本不同，没有这一项
              * 现场排查只能靠问。 */
             "\"sim\":\"%s\","
+            /* in_flight：0 = 已退出飞行回主菜单。老插件无此字段时
+             * 客户端按 1 处理，避免误断开。 */
+            "\"in_flight\":%d,"
             "\"aircraft_icao\":\"%s\",\"aircraft_name\":\"%s\",\"flight_id\":\"%s\","
             "\"registration\":\"%s\",\"registration_src\":\"%s\","
             "\"engine_count\":%d,"
@@ -1465,6 +1503,7 @@ void build_flight_data(char* out, int size) {
             "%s"
             "\"on_ground\":%d}}",
             xconnect_platform(),
+            g_flight_active,
             icao, ui_name, flight_id, reg, reg_src, g_engine_count_out,
             dref_double(g_drefs[DR_LAT]), dref_double(g_drefs[DR_LON]),
             elev_m * 3.28084,

@@ -38,6 +38,12 @@
 /* AircraftLoaded 系统事件回包（SC_RECV_ID_EVENT_FILENAME=6）。
  * 事件 ID 用 0x1000 段，避免与 control.c 的 SimEvent 映射 ID 冲突。 */
 #define EVENT_AIRCRAFT_LOADED  0x1001
+/* SimStart / SimStop 系统事件：用户"进入飞行"与"退出飞行回主菜单"的
+ * 即时信号。SimConnect 文档明确 "Sim" 系统状态 1=用户在控制飞机、
+ * 0=用户在 UI 里，这两个事件订阅的就是同一个状态变化。1Hz 的
+ * RequestSystemState("Sim") 是晚启动/漏事件时的兜底。 */
+#define EVENT_SIM_START        0x1002
+#define EVENT_SIM_STOP         0x1003
 /* 辅助遥测（与主遥测分离，**可选**）：flight_id / COM RECEIVE / 扩展灯光。
  * 为什么单独一个定义：AddToDataDefinition 遇到未实现的 SimVar 会整体失败，
  * 混进 DEF_FLIGHT 会连累位置/姿态等核心遥测（旧版模拟器缺变量时全部罢工）。
@@ -300,8 +306,14 @@ void datadefs_fill_ai_pose(AiPoseRaw* pose, double lat, double lon, double alt_f
                            double heading_deg, double pitch_deg, double bank_deg,
                            double gs_kt, int on_ground);
 
-/* 当前模拟是否已进入飞行（RequestSystemState "Sim"）。 */
+/* 当前模拟是否已进入飞行（RequestSystemState "Sim" / SimStart/SimStop）。 */
 int  datadefs_sim_running(void);
+
+/* 设置"是否在飞行中"，由 SimStart/SimStop 事件与 1Hz "Sim" 状态兜底调用。
+ * 只在值真的变化时置脏标记，主循环用 take 取走并推 flight_status 报文。 */
+void datadefs_set_flight_active(int active);
+/* 返回 -1=刚退出飞行、1=刚进入飞行、0=无变化；读取后清脏标记。 */
+int  datadefs_take_flight_active_change(void);
 
 /* 本机机型 ICAO（catelog 反查后填入 g_flight.icao_type 的结果）。 */
 const char* datadefs_icao(void);

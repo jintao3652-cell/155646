@@ -42,6 +42,12 @@ from xfly_client.simbrief import import_plan as simbrief_import_plan
 from xfly_client.version import CLIENT_NAME, CLIENT_VERSION
 from xfly_client.xconnect.client import XConnectClient
 
+# 退出飞行后的确认窗口：换机时 X-Plane 会先 unload 再 load 用户飞机，
+# 若收到 in_flight=0 立刻断开，会把正常换机误判成退出飞行。等待这段时间，
+# 期间收到 in_flight=1 就取消。可用环境变量在测试中缩短。
+EXIT_FLIGHT_GRACE = max(
+    0.0, float(os.environ.get("XFLYSIM_EXIT_FLIGHT_GRACE", "2") or 0))
+
 # 资源根：PyInstaller 打包后在 sys._MEIPASS 临时解包目录（webui/dist 经
 # --add-data 随包附带）；源码运行时为 webapp.py 所在目录。
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -139,6 +145,8 @@ class Api:
         # 最近一次插件上报的机型名 / 引擎数（connect() 兜底推断用）
         self._last_ac_name: str = ""
         self._last_eng: int = 0
+        # 退出飞行自动断开的待确认截止时间（monotonic，0=无待办）
+        self._exit_flight_deadline: float = 0.0
 
         # MConnect 自动启动（无窗口；仅当 exe 存在且未运行时拉起）
         # 用 app_base_dir()（源码=仓库根，打包=exe 同目录），不能对 __file__
@@ -163,6 +171,8 @@ class Api:
         self._xconnect.on_connected = lambda: self._push_bridge_state("connected")
         self._xconnect.on_disconnected = \
             lambda: self._push_bridge_state("disconnected")
+        # 桥报告用户退出飞行（回主菜单）→ 自动断开 FSD
+        self._xconnect.on_flight_status = self._on_flight_status
         # 未连线 FSD 也接收并显示飞行数据（连线后由 NetworkModel 接管上报）
         #
         # ⚠️ **这里必须自己做机型推断**，不能把插件原值直接推给前端。
@@ -524,6 +534,8 @@ class Api:
     # ---------- 连线 / 断开 ----------
 
     def connect(self, callsign: str, aircraft: str, airline: str) -> dict:
+        # 新一轮连线：取消上一次"退出飞行"待办，避免旧计时把新会话断开。
+        self._exit_flight_deadline = 0.0
         if self._model is not None:
             return {"ok": False, "code": "already_connected"}
         if not self._xconnect.connected:
@@ -617,6 +629,7 @@ class Api:
         return {"ok": True}
 
     def disconnect(self) -> dict:
+        self._exit_flight_deadline = 0.0
         model, self._model = self._model, None
         if model is None:
             return {"ok": True}
@@ -643,6 +656,54 @@ class Api:
         threading.Thread(target=worker, daemon=True).start()
         self._push("sys", self._tr("FSD 连接意外断开"))
         self._push("disconnected", None)
+
+    # ---------- 退出飞行自动断开 ----------
+
+    def _on_flight_status(self, doc: dict) -> None:
+        """桥报告 in_flight 变化。
+
+        X-Plane 换机时会先 PLANE_UNLOADED 再 PLANE_LOADED，所以不立刻断开，
+        而是等 EXIT_FLIGHT_GRACE 秒；期间回到在飞就取消。MSFS 退出飞行时
+        SimStop 后不会再有 SimStart，窗口结束后断开。
+        """
+        try:
+            active = int(doc.get("in_flight", 1)) != 0
+        except (TypeError, ValueError):
+            active = True
+        if active:
+            self._exit_flight_deadline = 0.0
+            return
+        if self._exit_flight_deadline > 0 or self._model is None:
+            return
+        self._exit_flight_deadline = time.monotonic() + EXIT_FLIGHT_GRACE
+        reason = str(doc.get("reason") or "unknown")
+        self._push("log", self._tr(
+            f"[i] 检测到已退出飞行（{reason}），"
+            f"{EXIT_FLIGHT_GRACE:g}s 后自动断开 FSD"))
+        threading.Thread(target=self._exit_flight_worker, daemon=True).start()
+
+    def _exit_flight_worker(self) -> None:
+        deadline = self._exit_flight_deadline
+        while deadline > 0.0 and time.monotonic() < deadline:
+            time.sleep(0.1)
+            # 被新 flight_status(1) 或新一轮计时取消
+            if self._exit_flight_deadline != deadline:
+                return
+        if self._exit_flight_deadline != deadline:
+            return
+        self._exit_flight_deadline = 0.0
+        if self._xconnect.in_flight:
+            return
+        model = self._model
+        if model is None:
+            return
+        # 与用户主动断开一致：清 roster（这一局已经结束，不再保留他机模型）。
+        self._model = None
+        self._dropped_model = None
+        model.stop_fsd()
+        self._push("log", self._tr("[i] 已退出飞行，FSD 连接已自动断开"))
+        self._push("disconnected", None)
+        self._push("fsdstate", self.status())
 
     def _on_plugin_message(self, doc: dict) -> None:
         """调试模式开启时，把插件原始报文推给前端。"""

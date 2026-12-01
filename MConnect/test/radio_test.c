@@ -423,10 +423,26 @@ int main(void) {
     check(strstr(js, "\"registration\":\"B-16101\"") != NULL,
           "涂装名里括号尾号优先于发动机型号 CF6-80C", js);
 
+    /* 退出飞行：flight_data 每帧带 in_flight，状态变化只推一次 */
+    datadefs_set_flight_active(0);
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"in_flight\":0") != NULL,
+          "退出飞行时 flight_data.in_flight=0", NULL);
+    check(datadefs_take_flight_active_change() == -1,
+          "退出飞行状态变化只上报一次", NULL);
+    check(datadefs_take_flight_active_change() == 0,
+          "重复取状态不得再触发断开", NULL);
+    datadefs_set_flight_active(1);
+    datadefs_build_flight_json(js, sizeof(js));
+    check(strstr(js, "\"in_flight\":1") != NULL,
+          "重新进入飞行后 in_flight 恢复 1", NULL);
+    check(datadefs_take_flight_active_change() == 1,
+          "进入飞行状态变化只上报一次", NULL);
+
     printf("\n[5b] 必需字段齐全\n");
     {
         static const char* need[] = {
-            "latitude", "longitude", "altitude_msl", "heading",
+            "in_flight", "latitude", "longitude", "altitude_msl", "heading",
             "com1_freq", "com2_freq", "com3_freq",
             "com1_standby", "com2_standby", "com3_standby",
             "com_transmit", "pilot_xmit", "copilot_xmit",

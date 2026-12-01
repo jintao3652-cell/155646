@@ -134,6 +134,14 @@ void load_all_datarefs(void);
 void datarefs_poll_aircraft_change(void);
 void datarefs_on_aircraft_change(const char* icao, const char* ui_name);
 
+/* 是否仍在飞行中（1=在飞，0=已退出飞行/回主菜单）。
+ * X-Plane 用 XPLM_MSG_PLANE_UNLOADED/LOADED 触发，另用
+ * acf_ICAO/acf_ui_name 同时为空超过 1s 做兜底；状态变化置脏标记，
+ * 飞行循环取走后推 flight_status 给客户端自动断开 FSD。 */
+void datarefs_set_flight_active(int active);
+int  datarefs_take_flight_active_change(void);
+int  datarefs_flight_active(void);
+
 /* ---------------- 机型适配（radio.json） ----------------
  *
  * 通用 dataref 对 Laminar 全系机模够用，但 ToLiss/FlightFactor/Fenix 这类把

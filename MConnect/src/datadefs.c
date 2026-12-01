@@ -13,6 +13,7 @@
 
 FlightRaw g_flight;
 static int g_sim_running = 1;
+static int g_flight_active_dirty = 0;   /* 状态刚变化，主循环取走后推 flight_status */
 static char g_icao[16] = "";
 static char g_last_title[256] = "";   /* 上次 TITLE，用于检测换机模并重新识别 ICAO */
 
@@ -1970,6 +1971,9 @@ void datadefs_build_flight_json(char* out, int size) {
     snprintf(out, (size_t)size,
         "{\"type\":\"flight_data\","
         "\"sim\":\"msfs%s\","
+        /* in_flight：1=用户正在控制飞机，0=已退出飞行回主菜单。
+         * 老版插件没有这个字段时客户端按 1 处理，不会被误断开。 */
+        "\"in_flight\":%d,"
         "\"aircraft_icao\":\"%s\","
         /* aircraft_name：与 XConnect 对齐。客户端在 aircraft_icao 为空时
          * 会用机型名去 swift 机型库反查（aircraft_db.guess_designator），
@@ -2038,6 +2042,7 @@ void datadefs_build_flight_json(char* out, int size) {
         "\"spoilers_out\":%d,%s"
         "\"on_ground\":%d}}",
         sc_sim_name(),
+        g_sim_running,
         j_icao,
         /* aircraft_name 的实参：用 title（"PMDG 737-800 Lufthansa" 这种）。
          * 必须和上面格式串里新增的 %s 位置严格对应，否则后面全部错位。 */
@@ -2143,6 +2148,22 @@ int datadefs_sim_running(void) {
     return g_sim_running;
 }
 
+void datadefs_set_flight_active(int active) {
+    int v = active ? 1 : 0;
+    if (g_sim_running == v) return;
+    g_sim_running = v;
+    g_flight_active_dirty = 1;
+    xc_logf("[flight] %s（SimStart/SimStop 或 \"Sim\" 状态）",
+            v ? "进入飞行" : "退出飞行→主菜单");
+}
+
+int datadefs_take_flight_active_change(void) {
+    int d = g_flight_active_dirty;
+    if (!d) return 0;
+    g_flight_active_dirty = 0;
+    return g_sim_running ? 1 : -1;
+}
+
 const char* datadefs_icao(void) {
     return g_flight.icao_type;
 }
@@ -2153,7 +2174,7 @@ void datadefs_on_system_state(const void* pkt) {
     char full[260];
     if (!s) return;
     if (s->dwRequestID == REQ_SYSSTATE) {
-        g_sim_running = s->dwInteger != 0;
+        datadefs_set_flight_active(s->dwInteger != 0);
         return;
     }
     if (s->dwRequestID != REQ_AIRCRAFT_LOADED || !s->szString[0]) return;
@@ -2187,6 +2208,7 @@ void datadefs_session_reset(void) {
     g_combustion_trusted = 0;    /* 本机模是否实现 combustion 需重新证实 */
     g_ini_lt_valid = 0;          /* A350 LVar 包需在新会话重新到达 */
     g_sim_running = 1;
+    g_flight_active_dirty = 1;   /* 新 SimConnect 会话：把状态同步给客户端 */
     g_aux_valid = 0;
     g_last_frame_tick = xc_now_sec();   /* 给重连后的首帧一个宽限期 */
     datadefs_reset_profile_reads();

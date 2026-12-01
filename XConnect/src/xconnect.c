@@ -805,6 +805,20 @@ static void refresh_csl_status(void) {
     }
 }
 
+/* 退出飞行通知：X-Plane 没有 SimConnect "Sim" 状态，改由
+ * XPLM_MSG_PLANE_UNLOADED/LOADED + ICAO/UI 名为空兜底判定。客户端收到
+ * in_flight=0 后会延迟确认（避免换机时的短暂 unload 误断开）。 */
+static void send_flight_status(int active, const char* reason) {
+    char line[192];
+    snprintf(line, sizeof(line),
+             "{\"type\":\"flight_status\",\"in_flight\":%d,\"reason\":\"%s\"}",
+             active ? 1 : 0, reason ? reason : "unknown");
+    LOCK_ENTER(g_sock_lock);
+    if (g_client_sock != NET_INVALID)
+        net_send_line(g_client_sock, line);
+    LOCK_LEAVE(g_sock_lock);
+}
+
 /* ---------------- 主飞行循环 ---------------- */
 
 static float xconnect_flight_loop(float elapsedMe, float elapsedSim,
@@ -835,6 +849,12 @@ static float xconnect_flight_loop(float elapsedMe, float elapsedSim,
          * 重置 radio.json 覆盖与引擎台数记忆。以前只有启动时扫一次，
          * 换机后必须手动 Send:SCAN，站点机型/频率会停在上一架飞机。 */
         datarefs_poll_aircraft_change();
+        {
+            int chg = datarefs_take_flight_active_change();
+            if (chg)
+                send_flight_status(chg > 0,
+                                   chg > 0 ? "plane_loaded" : "plane_unloaded");
+        }
 
         /* 客户端请求重扫（Send:SCAN）：换机模后无需重启 X-Plane */
         if (g_scan_request) {
@@ -1058,6 +1078,16 @@ PLUGIN_API int XPluginDisable(void) {
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID inFrom, int inMsg,
                                       void* inParam) {
     (void)inFrom;
-    (void)inMsg;
-    (void)inParam;
+    /* 只对"用户飞机"（索引 0）的变化感兴趣；AI 飞机卸载不应断开 FSD。 */
+    {
+        int plane = (int)(intptr_t)inParam;
+        if (plane != 0) return;
+        if (inMsg == XPLM_MSG_PLANE_UNLOADED) {
+            xconnect_logf("flight: user plane unloaded -> not in flight");
+            datarefs_set_flight_active(0);
+        } else if (inMsg == XPLM_MSG_PLANE_LOADED) {
+            xconnect_logf("flight: user plane loaded -> in flight");
+            datarefs_set_flight_active(1);
+        }
+    }
 }

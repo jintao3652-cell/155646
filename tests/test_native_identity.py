@@ -78,6 +78,33 @@ class XConnectAircraftChangeTest(unittest.TestCase):
         self.assertIn("g_max_engines_seen = 0", block)
 
 
+class ExitFlightSignalTest(unittest.TestCase):
+    """两侧桥都必须报 in_flight / flight_status，客户端才能自动断开 FSD。"""
+
+    def test_mconnect_uses_sim_start_stop(self):
+        loop = read("MConnect/src/mconnect.c")
+        self.assertIn('"SimStart"', loop)
+        self.assertIn('"SimStop"', loop)
+        self.assertIn('\\"type\\":\\"flight_status\\"', loop)
+        self.assertIn('datadefs_take_flight_active_change()', loop)
+
+    def test_xconnect_uses_plane_unloaded(self):
+        loop = read("XConnect/src/xconnect.c")
+        self.assertIn("XPLM_MSG_PLANE_UNLOADED", loop)
+        self.assertIn('\\"type\\":\\"flight_status\\"', loop)
+        self.assertIn("datarefs_poll_aircraft_change();", loop)
+
+    def test_both_flight_data_carry_in_flight(self):
+        for path in (MC, XC):
+            self.assertIn('\\"in_flight\\":%d', read(path))
+
+    def test_client_auto_disconnects_on_exit(self):
+        app = read("webapp.py")
+        self.assertIn("on_flight_status = self._on_flight_status", app)
+        self.assertIn("def _exit_flight_worker", app)
+        self.assertIn("model.stop_fsd()", app)
+
+
 class LightSourceTest(unittest.TestCase):
     def test_mconnect_reads_light_states_mask(self):
         src = read(MC)

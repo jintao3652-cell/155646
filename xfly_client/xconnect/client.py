@@ -59,6 +59,8 @@ KIND_MCONNECT = "mconnect"
 class FlightData:
     sim: str = ""                 # 平台标识：xp11 / xp12 / msfs2020 / msfs2024
                                   # （日志与诊断都用它，避免"不知道跑的哪个版本"）
+    in_flight: int = 1            # 1=用户正在控制飞机，0=已退出飞行回主菜单。
+                                  # 老插件不带该字段时默认 1，避免误断开。
     aircraft_icao: str = ""        # 模拟器当前机型 ICAO（插件自动识别）
     aircraft_name: str = ""        # 机型 UI 名（acf_ui_name，如 "ToLiss A321"）
                                    # 同 ICAO 不同机模靠它区分，用于机型适配表匹配
@@ -246,9 +248,13 @@ class XConnectClient:
         self.capabilities: set[str] = set()
         self.handshake_ok = False
         self.on_handshake: Optional[Callable[[dict], None]] = None
+        # 当前是否仍在飞行中。每座桥重连后先假定在飞，等插件用
+        # flight_status / flight_data 纠正，避免旧会话的 0 把新会话断开。
+        self.in_flight = 1
 
         self.on_connected: Optional[Callable[[], None]] = None
         self.on_disconnected: Optional[Callable[[], None]] = None
+        self.on_flight_status: Optional[Callable[[dict], None]] = None
         self.on_flight_data: Optional[Callable[[FlightData], None]] = None
         self.on_message: Optional[Callable[[dict], None]] = None
         self.on_csl_status: Optional[Callable[[dict], None]] = None
@@ -396,6 +402,7 @@ class XConnectClient:
             self.active_port = port
             self.bridge_kind = self._classify_port(port)
             self.handshake_ok = False
+            self.in_flight = 1
             self.plugin = ""
             self.plugin_version = ""
             self.sim = ""
@@ -452,6 +459,19 @@ class XConnectClient:
                 scan = 0
                 self._log(f"{self._tag()} 收到超长报文（>{RX_LINE_LIMIT} 字节），已丢弃")
 
+    def _update_flight_active(self, value, doc: dict) -> None:
+        """更新在飞状态；只在变化时回调（老插件没有该字段时默认在飞）。"""
+        try:
+            active = 1 if int(value) else 0
+        except (TypeError, ValueError):
+            active = 1
+        if active == self.in_flight:
+            return
+        self.in_flight = active
+        self._log(f"{self._tag()} {'进入飞行' if active else '已退出飞行（回主菜单）'}")
+        if self.on_flight_status:
+            self.on_flight_status(doc)
+
     def _handle_line(self, line: str) -> None:
         try:
             doc = json.loads(line)
@@ -503,6 +523,9 @@ class XConnectClient:
         if msg_type == "csl_status":
             if self.on_csl_status:
                 self.on_csl_status(doc)
+        if msg_type == "flight_status":
+            self._update_flight_active(doc.get("in_flight", 1), doc)
+            return
         if msg_type == "aircraft_caps":
             # 机型能力：按实际机型给出的可选项（含真实事件名与 hash）
             self.aircraft_caps = doc
@@ -511,6 +534,8 @@ class XConnectClient:
             return
         if msg_type != "flight_data":
             return
+        # 老插件不带 flight_status 时，flight_data.in_flight 是唯一信号。
+        self._update_flight_active(doc.get("in_flight", 1), doc)
         try:
             fd = FlightData(**{k: v for k, v in doc.items() if k in _FD_FIELDS})
         except (TypeError, ValueError):

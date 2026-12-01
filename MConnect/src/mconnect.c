@@ -868,6 +868,18 @@ static void CALLBACK dispatch_proc(SC_RECV* pData, DWORD cbData, void* ctx) {
         datadefs_on_system_state(pData);
         break;
 
+    case SC_RECV_ID_EVENT: {
+        /* SimStart / SimStop：用户进入飞行 / 退出飞行回主菜单的即时信号。
+         * SimConnect 的 "Sim" 系统状态与这两个事件同源；事件比 1Hz 轮询快，
+         * 用户在主菜单停留多久都不会再多上报一秒的假飞行数据。 */
+        const SC_RECV_EVENT* e = (const SC_RECV_EVENT*)pData;
+        if (e->dwEventID == EVENT_SIM_START)
+            datadefs_set_flight_active(1);
+        else if (e->dwEventID == EVENT_SIM_STOP)
+            datadefs_set_flight_active(0);
+        break;
+    }
+
     case SC_RECV_ID_EVENT_FILENAME: {
         /* AircraftLoaded 事件：szFileName 是当前加载的 aircraft.cfg 完整路径。
          * 注册号的 fallback 来源；权威来源是 SimVar LIVERY NAME（2024 里
@@ -948,6 +960,21 @@ static void subscribe_aircraft_loaded(void) {
                 (unsigned long)hr);
 }
 
+/* 订阅 SimStart / SimStop：退出飞行（回主菜单）时立刻通知客户端断开 FSD。
+ * 事件订阅失败不影响 1Hz 的 RequestSystemState("Sim") 兜底。 */
+static void subscribe_flight_events(void) {
+    HRESULT hr;
+    if (!g_sc.SubscribeToSystemEvent) return;
+    hr = g_sc.SubscribeToSystemEvent(g_sc_handle, EVENT_SIM_START, "SimStart");
+    if (FAILED(hr))
+        xc_logf("[flight] SubscribeToSystemEvent(SimStart) failed hr=0x%08lx",
+                (unsigned long)hr);
+    hr = g_sc.SubscribeToSystemEvent(g_sc_handle, EVENT_SIM_STOP, "SimStop");
+    if (FAILED(hr))
+        xc_logf("[flight] SubscribeToSystemEvent(SimStop) failed hr=0x%08lx",
+                (unsigned long)hr);
+}
+
 /* ---------------- SimConnect 断线重连 ----------------
  *
  * 模拟器被重启（退出再开 / 重新载入飞行）时，旧 SimConnect 管道会被
@@ -1023,6 +1050,7 @@ static void reconnect_simconnect(void) {
     inputev_request_enum();
     wasmbridge_init();
     subscribe_aircraft_loaded();
+    subscribe_flight_events();
     datadefs_register_livery_name();
     xc_infof("[mconnect] 重连完成，等待新的飞行数据帧");
 }
@@ -1102,10 +1130,26 @@ static void sim_loop(void) {
             LOCK_LEAVE(g_sock_lock);
         }
 
-        /* 3) 5Hz 发本机飞行数据 */
+        /* 3) 飞行状态变化：推送 flight_status，客户端据此在退出飞行后
+         * 自动断开 FSD。独立于 5Hz flight_data，保证主菜单里也能立刻收到。 */
         LOCK_ENTER(g_sock_lock);
         has_client = (g_client_sock != NET_INVALID);
         LOCK_LEAVE(g_sock_lock);
+        {
+            int chg = datadefs_take_flight_active_change();
+            if (chg && has_client) {
+                char status[160];
+                snprintf(status, sizeof(status),
+                         "{\"type\":\"flight_status\",\"in_flight\":%d,"
+                         "\"reason\":\"%s\"}",
+                         chg > 0 ? 1 : 0,
+                         chg > 0 ? "sim_start" : "sim_stop");
+                LOCK_ENTER(g_sock_lock);
+                if (g_client_sock != NET_INVALID)
+                    net_send_line(g_client_sock, status);
+                LOCK_LEAVE(g_sock_lock);
+            }
+        }
 
         if (has_client && now - g_last_send >= DATA_INTERVAL) {
             char line[4096];
@@ -1414,6 +1458,7 @@ int main(int argc, char** argv) {
 
     /* 4a. 订阅 AircraftLoaded：当前 aircraft.cfg 路径 → 涂装注册号 */
     subscribe_aircraft_loaded();
+    subscribe_flight_events();
     datadefs_register_livery_name();
 
     /* 4b. 反向控制事件映射（应答机/频率设置） */
