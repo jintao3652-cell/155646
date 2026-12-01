@@ -58,6 +58,26 @@ class RegistrationChainTest(unittest.TestCase):
         self.assertIn("sim_reg.upper() == my_cs", model.replace(" ", " "))
 
 
+class XConnectAircraftChangeTest(unittest.TestCase):
+    """X-Plane 侧换机必须自动重置机模相关状态，不再依赖手动 SCAN。"""
+
+    def test_aircraft_change_polled_every_frame(self):
+        loop = read("XConnect/src/xconnect.c")
+        self.assertIn("datarefs_poll_aircraft_change();", loop)
+
+    def test_aircraft_change_resets_model_state(self):
+        src = read(XC)
+        self.assertIn("void datarefs_poll_aircraft_change(void)", src)
+        self.assertIn("void datarefs_on_aircraft_change", src)
+        block = src[src.index("void datarefs_on_aircraft_change"):]
+        block = block[:block.index("\n}\n") + 3]
+        for call in ("load_all_datarefs();", "datarefs_shutdown();",
+                     "discover_matching_datarefs();"):
+            self.assertIn(call, block)
+        self.assertIn("g_livery_cache_reset", src)
+        self.assertIn("g_max_engines_seen = 0", block)
+
+
 class LightSourceTest(unittest.TestCase):
     def test_mconnect_reads_light_states_mask(self):
         src = read(MC)

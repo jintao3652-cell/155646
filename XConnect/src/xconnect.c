@@ -831,6 +831,11 @@ static float xconnect_flight_loop(float elapsedMe, float elapsedSim,
             dref_scanned = 1;
             discover_matching_datarefs();
         }
+        /* 换机自动适配：ICAO/UI 名变化即重解析机模私有 dataref、
+         * 重置 radio.json 覆盖与引擎台数记忆。以前只有启动时扫一次，
+         * 换机后必须手动 Send:SCAN，站点机型/频率会停在上一架飞机。 */
+        datarefs_poll_aircraft_change();
+
         /* 客户端请求重扫（Send:SCAN）：换机模后无需重启 X-Plane */
         if (g_scan_request) {
             g_scan_request = 0;

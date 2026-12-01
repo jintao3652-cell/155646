@@ -129,6 +129,11 @@ int xconnect_version_raw(void);
 /* 解析 kDrefNames 并填充内部 g_drefs（XPluginStart 调用） */
 void load_all_datarefs(void);
 
+/* 换机自动适配：每帧比对 ICAO + UI 名，变化时重解析 dataref、
+ * 重置 radio.json 覆盖/涂装尾号缓存/引擎台数记忆（无需手动 SCAN）。 */
+void datarefs_poll_aircraft_change(void);
+void datarefs_on_aircraft_change(const char* icao, const char* ui_name);
+
 /* ---------------- 机型适配（radio.json） ----------------
  *
  * 通用 dataref 对 Laminar 全系机模够用，但 ToLiss/FlightFactor/Fenix 这类把

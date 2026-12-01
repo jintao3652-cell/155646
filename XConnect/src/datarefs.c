@@ -171,6 +171,9 @@ static int g_num_engines = 0;          /* 本机真实发动机数量（0 = 未�
 /* 本次会话见过的最大台数：acf_num_engines 缺失时用它兜底，避免冷舱的
  * 多发动机机型被推断成 1 台（见 build_flight_data 的 engines 块）。 */
 static int g_max_engines_seen = 0;
+/* 换机后置 1：强制 read_aircraft_registration 立刻重读 acf_livery_path，
+ * 不再等 2s 节流窗口（旧尾号会在这 2s 里继续上报）。 */
+static int g_livery_cache_reset = 1;
 /* 上报给客户端的台数：优先 acf_num_engines，缺失时用推断值，
  * 保证 flight_data.engine_count 与 parts.engines 的条目数一致。 */
 static int g_engine_count_out = 0;
@@ -375,6 +378,35 @@ static void read_aircraft_ui_name(char* out, int cap) {
     }
 }
 
+/* 换机检测：MConnect 有 AircraftLoaded + TITLE 变化触发的重新枚举，
+ * X-Plane 这边以前只在上电时 load_all_datarefs() 一次，换机后机模私有
+ * dataref / radio.json 覆盖 / 引擎台数记忆都还停在上一架飞机。
+ * 这里用 ICAO + UI 名做签名（UI 名区分同 ICAO 的 Laminar/ToLiss/Fenix），
+ * 每帧比对一次，变化即重置全部机模相关状态并重解析 dataref。 */
+void datarefs_on_aircraft_change(const char* icao, const char* ui_name) {
+    g_livery_cache_reset = 1;      /* 涂装目录里的尾号立即重读 */
+    g_max_engines_seen = 0;        /* 台数记忆不跨机型（4 发 → 双发） */
+    datarefs_shutdown();           /* 作废 radio.json 的 dataref 解析缓存 */
+    load_all_datarefs();           /* 机模私有 dataref 只在加载后才存在 */
+    discover_matching_datarefs();  /* 诊断：把新机模可用的私有 dataref 打出来 */
+    xconnect_logf("aircraft: changed -> icao=%s name=\"%s\", re-resolve datarefs",
+                  icao && icao[0] ? icao : "?", ui_name && ui_name[0] ? ui_name : "?");
+}
+
+void datarefs_poll_aircraft_change(void) {
+    char icao[16], ui_name[128], sig[160];
+    static char last_sig[160] = "";
+    read_aircraft_icao(icao, sizeof(icao));
+    read_aircraft_ui_name(ui_name, sizeof(ui_name));
+    /* 加载界面/未进飞行时两个都空：不能把"未知"当成换机反复触发重扫。 */
+    if (!icao[0] && !ui_name[0]) return;
+    snprintf(sig, sizeof(sig), "%s|%s", icao, ui_name);
+    if (strcmp(sig, last_sig) == 0) return;
+    memcpy(last_sig, sig, sizeof(last_sig));
+    last_sig[sizeof(last_sig) - 1] = '\0';
+    datarefs_on_aircraft_change(icao, ui_name);
+}
+
 /* Mode-S 航班标识：sim/cockpit2/radios/actuators/flight_id（byte[8]）。
  *
  * 语义易被误解：它是**应答机 Mode-S 播发的 Flight ID**（最多 7 字符，如
@@ -508,6 +540,15 @@ static void read_aircraft_registration(char* out, int cap, const char** src) {
         static int cached = 0;
         static double last_read = -1.0;
         double now = xc_now_sec();
+
+        /* 换机时立刻作废缓存：旧涂装尾号最多只能多报 2 秒。 */
+        if (g_livery_cache_reset) {
+            cached = 0;
+            cached_ok = 0;
+            cached_tail[0] = '\0';
+            last_read = -1.0;
+            g_livery_cache_reset = 0;
+        }
 
         /* 节流：acf_livery_path 是 slow dataref（官方标注），不按 5Hz 读。
          * 每 2 秒读一次足够 —— 涂装只可能在加载/切换机模时变化。 */
