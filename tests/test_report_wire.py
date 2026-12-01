@@ -80,18 +80,20 @@ class TestPlaneInfoWire(unittest.TestCase):
         # LIVERY 必须是纯 `SWIFT_A<id>`：服务器按严格形状反查机型，
         # 带尾号后缀会让整条 aircraft 段被静默丢弃（四字段全 null）。
         # 尾号只走 REG=，站点 registration 字段照常有值。
-        for key in ("EQUIPMENT=A320", "AIRLINE=SJX", "LIVERY=SWIFT_A672",
-                    "ENGINES=2", "REG=B-8493"):
+        for key in ("EQUIPMENT=A320", "AIRLINE=SJX", "LIVERY=SWIFT_A672"):
             self.assertIn(key, line)
-        self.assertNotIn("LIVERY=SWIFT_A672-B-8493", line)
+        self.assertNotIn("ENGINES=", line)
+        self.assertNotIn("REG=", line)
 
     def test_pi_engines_fall_back_to_aircraft_db(self):
-        """桥给 0 台时靠机型库兜底，PI 里不许缺 ENGINES。"""
+        """桥给 0 台时机型库兜底台数（PI 不带 ENGINES，台数走 ACC）。"""
         s = _session()
         s.aircraft_icao = "B744"
         s.airline_icao = "SJX"
         s.engines = 0
-        self.assertIn("ENGINES=4", s._pi_line("SERVER"))
+        line = s._pi_line("SERVER")
+        self.assertNotIn("ENGINES=", line)
+        self.assertIn("EQUIPMENT=B744", line)
 
     def test_unknown_aircraft_sends_nothing(self):
         s = _session()
@@ -136,7 +138,7 @@ class TestIdentityFallbackWire(unittest.TestCase):
         s.measured_engines = 2
         s.engines = 0
         self.assertEqual(s._ensure_engines(), 2)
-        self.assertIn("ENGINES=2", s._pi_line("SERVER"))
+        self.assertNotIn("ENGINES=", s._pi_line("SERVER"))
 
     def test_audit_flags_zero_engines(self):
         """ENGINES=0 虽然保住槽位，但站点仍是 null，自检必须如实报。"""
@@ -203,9 +205,32 @@ class TestIdentityFallbackWire(unittest.TestCase):
         self.assertIn(":atis_collector:ACC:", accs[0])
         cfg = json.loads(accs[0].split(":ACC:", 1)[1])["config"]
         self.assertEqual(set(cfg), {
-            "is_full_data", "lights", "engines", "gear_down",
+            "lights", "engines", "gear_down",
             "flaps_pct", "on_ground", "spoilers_out"})
-        self.assertTrue(cfg["is_full_data"])
+        self.assertEqual(len(cfg["engines"]), 2)
+
+    def test_collector_pir_gets_acc_before_first_parts_frame(self):
+        """桥还没给部件帧时，PIR 应答也必须带七键全量 ACC（含 engines）。
+
+        pyfsd 的 `#SB`/`$CQ` 都是不透明组播，服务端采集器只能从应答报文本身
+        取 engines；旧实现在 `_acfg_full is None` 时直接 return，于是 PI 应答
+        让前三字段有值、engines 却恒 null（同场 swift 不会，因为它总有 parts）。
+        """
+        s = _session()
+        s.aircraft_icao = "A320"
+        s.airline_icao = "A32"
+        s.engines = 2
+        self.assertIsNone(s._acfg_full)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_acc_on_pir_enabled())
+            s._on_line("#SBatis_collector:SJX110:PIR")
+        accs = [ln for ln in s._link.sent if ":ACC:" in ln]
+        self.assertEqual(len(accs), 1, accs)
+        self.assertIn(":atis_collector:ACC:", accs[0])
+        cfg = json.loads(accs[0].split(":ACC:", 1)[1])["config"]
+        self.assertEqual(set(cfg), {
+            "lights", "engines", "gear_down",
+            "flaps_pct", "on_ground", "spoilers_out"})
         self.assertEqual(len(cfg["engines"]), 2)
 
     def test_non_collector_pir_gets_no_acc(self):
@@ -249,8 +274,7 @@ class TestFullAccWire(unittest.TestCase):
         self.assertEqual(len(flat), 1, "主报文只发一条（嵌套伴随另行统计）")
 
         cfg = json.loads(flat[0].split("ACC:", 1)[1])["config"]
-        self.assertIs(cfg["is_full_data"], True)
-        self.assertEqual(cfg["engines"]["1"], True)
+        self.assertEqual(cfg["engines"]["1"], {"on": True})
         # 严格白名单：主报文里不得出现 aircraft 副本
         self.assertNotIn("aircraft", cfg)
         self.assertLessEqual(set(cfg), set(FsdSession.ACFG_CONFIG_KEYS))
@@ -285,7 +309,7 @@ class TestFullAccWire(unittest.TestCase):
         payloads = {ln.split("ACC:", 1)[1] for ln in flat}
         self.assertEqual(len(payloads), 1, "两份 ACC 的 JSON 必须逐字节相同")
         cfg = json.loads(flat[0].split("ACC:", 1)[1])["config"]
-        self.assertEqual(cfg["engines"]["1"], True)
+        self.assertEqual(cfg["engines"]["1"], {"on": True})
 
     def test_full_broadcast_synthesizes_engines_when_missing(self):
         s = _session()
@@ -293,7 +317,8 @@ class TestFullAccWire(unittest.TestCase):
         s._acfg_full = {"lights": {"beacon_on": True}}   # 桥没给 engines
         s._broadcast_full_aircraft_config()
         cfg = json.loads(s._link.sent[0].split("ACC:", 1)[1])["config"]
-        self.assertEqual(cfg["engines"], {"1": False, "2": False})
+        self.assertEqual(cfg["engines"],
+                         {"1": {"on": True}, "2": {"on": True}})
 
     def test_no_placeholder_skips_empty_full_acc(self):
         """XFLYSIM_ACC_NO_PLACEHOLDER=1：桥无部件帧时不发占位全量。
@@ -332,7 +357,6 @@ class TestFullAccWire(unittest.TestCase):
                 if ln.startswith("$CQ") and f":{ACFG_BROADCAST_TO}:ACC:" in ln]
         self.assertTrue(sent, "必须有一条发往广播的全量 ACC")
         cfg = json.loads(sent[0].split("ACC:", 1)[1])["config"]
-        self.assertTrue(cfg["is_full_data"])
         self.assertEqual(len(cfg["engines"]), 2)
         self.assertNotIn("aircraft", cfg)
 
@@ -415,10 +439,9 @@ class TestFullConfigOnEveryFrame(unittest.TestCase):
         self.assertEqual({to for to, _ in accs}, {"@94836"})
         self.assertEqual(len(accs), 2, "首帧必须伴随一次立即重播")
         cfg = accs[0][1]
-        self.assertIs(cfg["is_full_data"], True)
-        self.assertEqual(len(cfg["lights"]), 6, "六灯必须整组出现，不许缺键")
-        # engines 的值必须是布尔（VATSIM 规范形状），不能是 {"on": true}
-        self.assertIs(cfg["engines"]["1"], True)
+        self.assertEqual(len(cfg["lights"]), 6, "站点只接受 6 灯，多一个键整条 ACC 被丢")
+        # engines 默认对齐 swift：对象形状 + on:true
+        self.assertEqual(cfg["engines"]["1"], {"on": True})
         self.assertNotIn("aircraft", cfg)
 
     def test_nested_companion_optional(self):
@@ -435,8 +458,8 @@ class TestFullConfigOnEveryFrame(unittest.TestCase):
             session_mod.ACC_NEST_ENGINES = old
         nested = self._nested(s)
         self.assertTrue(nested)
-        self.assertEqual(nested[0][1]["aircraft"]["engines"], {"1": True, "2": True})
-        self.assertIs(nested[0][1]["is_full_data"], True)
+        self.assertEqual(nested[0][1]["aircraft"]["engines"],
+                         {"1": {"on": True}, "2": {"on": True}})
         self.assertIn("gear_down", nested[0][1], "伴随报文要带部件，不能只剩 engines")
 
     def test_acc_json_keys_are_sorted_like_swift(self):
@@ -453,8 +476,7 @@ class TestFullConfigOnEveryFrame(unittest.TestCase):
         keys = list(json.loads(payload)["config"])
         self.assertEqual(keys, sorted(keys))
         self.assertEqual(keys, ["engines", "flaps_pct", "gear_down",
-                                "is_full_data", "lights", "on_ground",
-                                "spoilers_out"])
+                                "lights", "on_ground", "spoilers_out"])
 
     def test_later_frames_repeat_unchanged_fields(self):
         """第二帧只变襟翼：全量里仍必须带 lights/engines/gear。"""
@@ -471,7 +493,7 @@ class TestFullConfigOnEveryFrame(unittest.TestCase):
         self.assertEqual(cfg["flaps_pct"], 35)
         self.assertIs(cfg["gear_down"], True)
         self.assertIs(cfg["lights"]["beacon_on"], True)
-        self.assertIs(cfg["engines"]["2"], True)
+        self.assertEqual(cfg["engines"]["2"], {"on": True})
 
     def test_engine_state_survives_engine_less_frame(self):
         """桥某一帧没给引擎状态时，沿用上一次真实状态（不能变全关）。"""
@@ -483,22 +505,29 @@ class TestFullConfigOnEveryFrame(unittest.TestCase):
         s._link.sent.clear()
         self._notify(s, {"lights": {"beacon_on": True}, "flaps_pct": 35})
         cfg = self._accs(s)[0][1]
-        self.assertIs(cfg["engines"]["1"], True)
-        self.assertIs(cfg["engines"]["2"], True)
+        self.assertEqual(cfg["engines"]["1"], {"on": True})
+        self.assertEqual(cfg["engines"]["2"], {"on": True})
 
     def test_engine_change_is_reported(self):
-        s = _session()
-        s.engines = 2
-        self._notify(s, {"lights": {"beacon_on": True},
-                         "engines": {"1": {"on": True}, "2": {"on": True}},
-                         "flaps_pct": 0})
-        s._link.sent.clear()
-        self._notify(s, {"lights": {"beacon_on": True},
-                         "engines": {"1": {"on": True}, "2": {"on": False}},
-                         "flaps_pct": 0})
-        cfg = self._accs(s)[0][1]
-        self.assertIs(cfg["engines"]["2"], False)
-        self.assertNotIn("aircraft", cfg)
+        """引擎状态变化能传到 ACC（关掉 force_on 才看得到 on 翻转）。"""
+        import xfly_client.fsd.session as session_mod
+        old = session_mod.ACC_ENGINE_FORCE_ON
+        session_mod.ACC_ENGINE_FORCE_ON = False
+        try:
+            s = _session()
+            s.engines = 2
+            self._notify(s, {"lights": {"beacon_on": True},
+                             "engines": {"1": {"on": True}, "2": {"on": True}},
+                             "flaps_pct": 0})
+            s._link.sent.clear()
+            self._notify(s, {"lights": {"beacon_on": True},
+                             "engines": {"1": {"on": True}, "2": {"on": False}},
+                             "flaps_pct": 0})
+            cfg = self._accs(s)[0][1]
+            self.assertEqual(cfg["engines"]["2"], {"on": False})
+            self.assertNotIn("aircraft", cfg)
+        finally:
+            session_mod.ACC_ENGINE_FORCE_ON = old
 
 
 if __name__ == "__main__":

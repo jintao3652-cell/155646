@@ -181,8 +181,9 @@ def add_pilot(callsign: str, cid: str, password: str,
               real_name: str = "", omit_real_name: bool = False) -> str:
     """登录包 #AP。
 
-    ``omit_real_name`` 用于逐字节对齐 swift 643：它的包以 simtype 结尾
-    （``#AP643:SERVER:c:pw:1:1:11``），没有空 real_name 那一段冒号。
+    ``omit_real_name`` 用于逐字节对齐 swift 同机客户端：它的包以 simtype
+    结尾（实测 3090TEXT：``#AP3090TEXT:SERVER:c:pw:1:1:16``），没有空
+    real_name 那一段冒号。
     默认关，保持原有 ``:real_name`` 尾字段。
     """
     if omit_real_name:

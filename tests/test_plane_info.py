@@ -140,20 +140,27 @@ class TestCapsResponse(unittest.TestCase):
 
 
 class TestLoginPacketSwiftStyle(unittest.TestCase):
-    """登录包 protocol/simtype/real_name 对齐同账号 swift 643。"""
+    """登录包 protocol/simtype/real_name 对齐同账号 swift。"""
 
     def test_add_pilot_default_matches_ours(self):
         # 我们默认 protocol=9 / simtype=XP12(16) / 带 real_name
         line = packet.add_pilot("SJX110", "3090", "pw", 1, 9, 16, "n")
         self.assertEqual(line, "#APSJX110:SERVER:3090:pw:1:9:16:n")
 
-    def test_add_pilot_swift_style_matches_643(self):
-        # 643: #AP643:SERVER:***:***:1:1:11 —— protocol=1/simtype=11/无尾字段
-        line = packet.add_pilot("643", "3090", "pw", 1, 1, 11, "",
+    def test_add_pilot_swift_style_matches_3090text(self):
+        """2026-12-01 18:33 服务器广播的 swift 3090TEXT 登录包原文。
+
+        `#AP3090TEXT:SERVER:***:***:1:1:16` —— protocol=1 / simtype=16 /
+        无 real_name。旧的 1:1:11 来自另一版 swift 643，在本机被 $ER 004 拒。
+        """
+        from xfly_client.fsd.session import (
+            SWIFT_LOGIN_PROTOCOL, SWIFT_LOGIN_SIMTYPE)
+
+        line = packet.add_pilot("3090TEXT", "3090", "pw", 1,
+                                SWIFT_LOGIN_PROTOCOL, SWIFT_LOGIN_SIMTYPE, "",
                                 omit_real_name=True)
-        self.assertEqual(line, "#AP643:SERVER:3090:pw:1:1:11")
-        # 以 simtype 结尾，无空 real_name 冒号
-        self.assertTrue(line.endswith(":11"))
+        self.assertEqual(line, "#AP3090TEXT:SERVER:3090:pw:1:1:16")
+        self.assertTrue(line.endswith(":16"))
 
 
     def test_plane_info_equipment_only_matches_643(self):

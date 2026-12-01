@@ -32,8 +32,17 @@ LIGHT_KEYS: tuple[str, ...] = (
     "strobe_on", "landing_on", "taxi_on", "beacon_on", "nav_on",
     "logo_on", "recognition_on", "cabin_on", "wing_on",
 )
-# XFlySim FSD 服务器 ACC schema 接受的 6 个灯。多一个未知键整块被丢。
-SERVER_LIGHT_KEYS: tuple[str, ...] = LIGHT_KEYS[:6]
+# 站点采集器只接受 6 个灯键；多出 recognition_on/cabin_on/wing_on 会让
+# 整条 ACC 的 config 被丢弃（与 engines 里的 rpm_pct 同一类问题）。
+# 2026-12-01 19:45 同机 A/B：KNA1123 的 6 灯 ACC 被站点采纳，我方 9 灯
+# ACC 的其余字段也停在旧值。默认 6 键；XFLYSIM_LIGHTS_9=1 可在完整
+# VATSIM 服务器上发 swift 的 9 键形状。
+import os as _os_light
+SERVER_LIGHT_KEYS: tuple[str, ...] = (
+    LIGHT_KEYS if _os_light.environ.get("XFLYSIM_LIGHTS_9") == "1"
+    and _os_light.environ.get("XFLYSIM_LIGHTS_6", "0") == "0"
+    else LIGHT_KEYS[:6]
+)
 
 # 采集端 camelCase（用户 JSON / 部分插件）→ canonical snake_case
 _LIGHT_ALIASES = {
