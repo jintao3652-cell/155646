@@ -15,7 +15,7 @@ export default {
     airline: 'Airline',
     registration: 'Registration',
     aircraftAutoDetected: 'Detected by simulator',
-    airlineFromCallsign: 'Derived from the first 3 letters of callsign',
+    airlineFromCallsign: 'Derived from a valid callsign prefix',
     connecting: 'Connecting',
     connect: 'Connect',
     disconnecting: 'Disconnecting',

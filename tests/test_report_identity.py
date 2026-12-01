@@ -7,12 +7,13 @@
 | 字段 | 顺序 |
 |---|---|
 | equipment | 手填机型 → 桥值（规范化：ATC* 当未知、库外码按机模名重推） |
-| airline   | 配置/界面 → 呼号前三字 |
+| airline   | 配置/界面 → 合法呼号前缀（B16101 这类注册号式呼号不推导） |
 | livery    | swift 机型库 `SWIFT_A<id>`（+ 尾号） |
 | engines   | 桥实测 → swift 机型库台数 |
 """
 
 import unittest
+from pathlib import Path
 
 from xfly_client.report_identity import (
     AircraftIdentity, airline_from_callsign, engine_mask, engines_from_parts,
@@ -118,6 +119,26 @@ class TestEngineHelpers(unittest.TestCase):
         self.assertEqual(engines_from_parts({"engines": [True, False]}), 2)
         self.assertEqual(engines_from_parts({"engine_count": 4}), 4)
         self.assertEqual(engines_from_parts(None), 0)
+
+
+class TestFrontendAirlineRule(unittest.TestCase):
+    """前端与后端必须用同一条航司推导规则。
+
+    曾出现前端无条件 callsign.slice(0,3) → B16101 变 B16 传给后端，
+    把用户手填的 EVA 覆盖掉；只修后端不够。
+    """
+
+    def test_store_matches_backend_rule(self):
+        src = (Path(__file__).resolve().parents[1]
+               / "webui/src/store.js").read_text(encoding="utf-8")
+        self.assertIn(r"/^([A-Z]{2,4})(?=\d)/", src)
+        self.assertNotIn(".slice(0, 3)", src)
+
+    def test_callsign_forms(self):
+        self.assertEqual(airline_from_callsign("CCA1501"), "CCA")
+        self.assertEqual(airline_from_callsign("CSN康神开播了"), "")
+        self.assertEqual(airline_from_callsign("B16101"), "")
+        self.assertEqual(airline_from_callsign("N829PL"), "")
 
 
 if __name__ == "__main__":

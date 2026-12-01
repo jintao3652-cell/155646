@@ -15,7 +15,7 @@ export default {
     airline: '航司',
     registration: '注册号',
     aircraftAutoDetected: '由模拟器自动识别',
-    airlineFromCallsign: '由呼号前三位自动决定',
+    airlineFromCallsign: '由合法呼号前缀自动决定',
     connecting: '连线中',
     connect: '连线',
     disconnecting: '断开中',

@@ -209,9 +209,13 @@ export function toast(data, type = 'success', duration = 2000) {
   })
 }
 
-/** 航司由呼号前三位自动派生（如 CCA1501 → CCA）。 */
+/** 航司只从合法呼号前缀派生（CCA1501 → CCA）。
+ * 必须与后端 airline_from_callsign 的规则一致：2~4 个字母紧跟数字才算。
+ * B16101 / N829PL 这类注册号式呼号推不出航司，必须保留界面手填值，
+ * 否则 B16101 会被截成 B16 覆盖用户填的 EVA。 */
 export function onCallsignInput() {
-  store.airline = (store.callsign || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 3).toUpperCase()
+  const m = /^([A-Z]{2,4})(?=\d)/.exec((store.callsign || '').trim().toUpperCase())
+  if (m) store.airline = m[1]
 }
 
 /* 把后端 get_settings() 结果整份灌入 store.set（供设置弹窗与 LCD 设置页共用）。
