@@ -318,7 +318,7 @@ class TestFullAccWire(unittest.TestCase):
         s._broadcast_full_aircraft_config()
         cfg = json.loads(s._link.sent[0].split("ACC:", 1)[1])["config"]
         self.assertEqual(cfg["engines"],
-                         {"1": {"on": True}, "2": {"on": True}})
+                         {"1": {"on": False}, "2": {"on": False}})
 
     def test_no_placeholder_skips_empty_full_acc(self):
         """XFLYSIM_ACC_NO_PLACEHOLDER=1：桥无部件帧时不发占位全量。

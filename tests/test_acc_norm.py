@@ -56,9 +56,9 @@ class TestAccNorm(unittest.TestCase):
         self.assertLessEqual(set(out), set(FsdSession.ACFG_CONFIG_KEYS))
         self.assertNotIn("aircraft", out)          # 旧副本：会让整条 ACC 被丢
         self.assertNotIn("throttle_ratio", out)
-        # 2026-12-01 默认对齐 swift：对象形状 + on:true
+        # 2026-12-01 默认对齐 swift：对象形状，on 保留真实状态
         self.assertEqual(out["engines"],
-                         {"1": {"on": True}, "2": {"on": True}})
+                         {"1": {"on": True}, "2": {"on": False}})
         self.assertEqual(out["lights"],
                          {"strobe_on": False, "landing_on": False,
                           "taxi_on": False, "beacon_on": True,
@@ -69,7 +69,7 @@ class TestAccNorm(unittest.TestCase):
         self.assertNotIn("aircraft", cfg)
 
     def test_swift_mode_keeps_engine_objects(self):
-        """swift_mode 下 engines 保持对象形状（on 由 force_on 默认统一为 true）。"""
+        """swift_mode 下 engines 保持对象形状，on 保留桥给的真实状态。"""
         cfg = {
             "engines": {"1": {"on": True}, "2": {"on": False}},
             "lights": {"beacon_on": True},
@@ -80,7 +80,7 @@ class TestAccNorm(unittest.TestCase):
         out = FsdSession._acfg_swift_shape(cfg, engine_count=2,
                                            swift_mode=True)
         self.assertEqual(out["engines"],
-                         {"1": {"on": True}, "2": {"on": True}})
+                         {"1": {"on": True}, "2": {"on": False}})
         self.assertEqual(set(out), set(cfg) - {"is_full_data"})
 
     def test_acfg_swift_shape_synthesizes_engines(self):
@@ -95,18 +95,18 @@ class TestAccNorm(unittest.TestCase):
                                              "is_full_data": True},
                                             engine_count=2)
         self.assertEqual(full["engines"],
-                         {"1": {"on": True}, "2": {"on": True}})
+                         {"1": {"on": False}, "2": {"on": False}})
         # 增量也必须带 engines
         for cfg in ({"lights": {"beacon_on": True}, "is_full_data": False},
                     {"lights": {"beacon_on": True}}):
             out = FsdSession._acfg_swift_shape(cfg, engine_count=2)
             self.assertEqual(out["engines"],
-                             {"1": {"on": True}, "2": {"on": True}})
-        # 调用方给了真实状态：值仍由 force_on 默认统一为 on:true
+                             {"1": {"on": False}, "2": {"on": False}})
+        # 调用方给了真实状态：必须原样保留（MSFS2024 关车报 on:false）
         real = {"1": {"on": True}, "2": {"on": False}}
         out = FsdSession._acfg_swift_shape({"engines": real}, engine_count=2)
         self.assertEqual(out["engines"],
-                         {"1": {"on": True}, "2": {"on": True}})
+                         {"1": {"on": True}, "2": {"on": False}})
         # 台数未知（0）时不伪造
         self.assertNotIn("engines",
                          FsdSession._acfg_swift_shape(

@@ -182,14 +182,15 @@ ACC_ENGINE_OBJECT_SHAPE = (
     os.environ.get("XFLYSIM_ACC_ENGINE_OBJ", "1") != "0" or CLONE_643
 ) and not SWIFT_MODE
 
-# ACC 的 engines 值是否统一报 on=true（默认开）。
+# ACC 的 engines 值是否统一报 on=true（默认**关**，上报桥给的真实状态）。
 #
-# 站点里所有 engines 有值的客户端（643 / CCA6582 / 3090TEXT）ACC 都是
-# {"on":true}，即便 groundSpeed=0、onGround=true（地面未开车）也一样 ——
-# swift 的 on 语义是"引擎存在/可用"，不是"正在运转"。我们地面未开车报
-# {"on":false} 时站点始终 null，说明采集器把全 false 掩码当无效引擎。
-# 现默认开以对齐成功样本；XFLYSIM_ACC_ENGINE_ON=0 可回退真实运转状态。
-ACC_ENGINE_FORCE_ON = os.environ.get("XFLYSIM_ACC_ENGINE_ON", "1") != "0"
+# 2026-12-01 20:47 现场纠正：上一轮为了绕过"全 false 掩码疑似无效"而把
+# 默认值改成强制 on，导致 MSFS2024 地面已关车（桥发 on:false）时站点仍显示
+# on:true。站点同场 AXM2376 的 engines 就是 `{"1":{"on":false},...}`，
+# 证明全 false 掩码完全能入库；真正让 engines 变 null 的是 `is_full_data`
+# 键（已默认剥离）与 rpm_pct，而不是 on 值。
+# 默认保留桥的真实状态；XFLYSIM_ACC_ENGINE_ON=1 可恢复旧强制行为（仅 A/B）。
+ACC_ENGINE_FORCE_ON = os.environ.get("XFLYSIM_ACC_ENGINE_ON", "0") == "1"
 
 # 引擎值是否带 rpm_pct（默认关）。
 #
@@ -883,9 +884,9 @@ class FsdSession:
                              for k in SERVER_LIGHT_KEYS}
         eng = out.get("engines")
         if ACC_ENGINE_FORCE_ON and isinstance(eng, dict) and eng:
-            # 严格对齐 swift CAircraftEngine：{"on": true, "rpm_pct": 0}。
-            # m_on 默认 true、m_rpmPct 默认 0（aircraftengine.h:57-61）。
-            # 站点落库只留 on，但线上报文字段要逐字节一致。
+            # A/B 专用（默认关）：把全部引擎强制成 on:true。
+            # 2026-12-01 20:47 证实这会让 MSFS2024 关车仍上报 ON，
+            # 仅保留 XFLYSIM_ACC_ENGINE_ON=1 作旧行为回退，勿默认打开。
             out["engines"] = {
                 str(k): ({"on": True, "rpm_pct": 0}
                          if (ACC_ENGINE_OBJECT_SHAPE or swift_mode)
