@@ -214,6 +214,21 @@ typedef struct {
     char  szString[260];
 } SC_RECV_SYSTEM_STATE;
 
+/* SIMCONNECT_RECV_ID_EVENT_FILENAME（事件 "AircraftLoaded" / "FlightLoaded"）。
+ * 官方布局：dwSize/dwVersion/dwID/dwEventID + szFileName[MAX_PATH=260]；
+ * **没有 dwRequestID**。用它拿当前加载的 aircraft.cfg 完整路径。
+ *
+ * 这是注册号的权威来源：MSFS2024 里用户常把 ATC ID 改成 `,`/`.`/`-` 之类
+ * 来防止它覆盖涂装注册号（机身号是机模自己画的），SimVar ATC ID 读出来是
+ * 标点而不是注册号；而涂装的 atc_id 写在当前加载的 aircraft.cfg 里。 */
+typedef struct {
+    DWORD dwSize;
+    DWORD dwVersion;
+    DWORD dwID;
+    DWORD dwEventID;
+    char  szFileName[260];
+} SC_RECV_EVENT_FILENAME;
+
 /* 列表模板：设施列表与 2024 的 simobject/livery 枚举都以此开头 */
 typedef struct {
     DWORD dwSize;

@@ -122,6 +122,16 @@ void catalog_sanitize_icao(const char* raw, char* out, int cap);
 /* 2024：把 EnumerateSimObjectsAndLiveries 的结果并入目录（由派发回调调用）。 */
 void catalog_add_enumerated(const char* title, const char* livery);
 
+/* 把 SimConnect RequestSystemState("AircraftLoaded") 返回的**部分路径**
+ * （如 `SimObjects\Airplanes\FNX_319_IAE_CCAB6236\aircraft.CFG`）解析成
+ * 本机文件系统里的完整路径。catalog 扫描时记录了每个 aircraft.cfg 的完整
+ * 路径，按末尾目录段 + 文件名做后缀匹配。找到返回 1，找不到返回 0。
+ *
+ * 用途：MConnect 晚于用户进飞行启动时收不到 AircraftLoaded 事件，只能靠
+ * 1Hz 的 RequestSystemState 补问；那条回包只有部分路径，补全后作为注册号
+ * 的 fallback 来源（权威来源仍是 SimVar LIVERY NAME）。 */
+int catalog_resolve_cfg_path(const char* partial, char* out, int cap);
+
 /* 让扫描线程退出（程序结束时调用，最多等待 timeout_ms）。 */
 void catalog_stop(int timeout_ms);
 

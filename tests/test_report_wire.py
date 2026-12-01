@@ -77,10 +77,10 @@ class TestPlaneInfoWire(unittest.TestCase):
         s.registration = "B-8493"
         s.engines = 2
         line = s._pi_line("SERVER")
-        # LIVERY 必须是纯 `SWIFT_A<id>`：服务器按严格形状反查机型，
-        # 带尾号后缀会让整条 aircraft 段被静默丢弃（四字段全 null）。
-        # 尾号只走 REG=，站点 registration 字段照常有值。
-        for key in ("EQUIPMENT=A320", "AIRLINE=SJX", "LIVERY=SWIFT_A672"):
+        # 有涂装注册号时 LIVERY 直接是注册号（站点该字段应该显示 B-8493
+        # 这种飞机注册号，而不是 swift 机型库 id）。A/B 已验证纯注册号
+        # LIVERY 被站点接受；机型反查仍走 EQUIPMENT=A320。
+        for key in ("EQUIPMENT=A320", "AIRLINE=SJX", "LIVERY=B-8493"):
             self.assertIn(key, line)
         self.assertNotIn("ENGINES=", line)
         self.assertNotIn("REG=", line)
@@ -122,11 +122,18 @@ class TestPlaneInfoWire(unittest.TestCase):
 class TestIdentityFallbackWire(unittest.TestCase):
     """四字段兜底链路上线前的最后几道门（历史上每一条都导致过 null）。"""
 
-    def test_livery_never_carries_registration(self):
-        """默认不带尾号后缀：严格服务器对 LIVERY 的 A<id> 反查不容忍。"""
+    def test_livery_is_registration_when_available(self):
+        """有注册号时 LIVERY = 纯注册号（站点 aircraft.livery 显示涂装号）。"""
         s = _session()
         s.aircraft_icao = "A320"
         s.registration = "B-8493"
+        self.assertEqual(s._effective_livery(), "B-8493")
+
+    def test_livery_falls_back_to_swift_id_without_registration(self):
+        """无注册号时退回 swift A<id>，机型反查仍可用。"""
+        s = _session()
+        s.aircraft_icao = "A320"
+        s.registration = ""
         self.assertEqual(s._effective_livery(), "SWIFT_A672")
 
     def test_engines_fallback_uses_name_and_measured(self):

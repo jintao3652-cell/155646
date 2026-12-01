@@ -16,6 +16,8 @@ import unittest
 from unittest.mock import MagicMock
 
 from xfly_client.model import NetworkModel
+from xfly_client.registration import norm_registration as _norm_registration
+from xfly_client.registration import tail_from_text
 
 
 def _bare_model(callsign: str = "SJX110") -> NetworkModel:
@@ -52,6 +54,25 @@ class TestRegistrationGuard(unittest.TestCase):
         m._apply_registration("B-8493", "atc_id", "A320")
         self.assertEqual(m.registration, "B-8493")
         self.assertEqual(m.registration_source, "sim")   # 插件来源 → sim 标签
+
+    def test_msfs2024_livery_name_yields_registration(self):
+        """MSFS2024 涂装名里带注册号（真机实测 Fenix A319 B-6236）。
+        ATC ID 此时是 `-`（用户故意改成标点防覆盖机身号），
+        所以注册号必须从 LIVERY NAME 提取 —— 桥侧已按此实现。"""
+        self.assertEqual(
+            tail_from_text("Air China 'Standard' B-6236 (2025)"), "B-6236")
+
+    def test_msfs2024_livery_name_other_airlines(self):
+        self.assertEqual(
+            tail_from_text("Lufthansa 'Classic' D-AIKN (2024)"), "D-AIKN")
+        self.assertEqual(
+            tail_from_text("China Southern CCA N829PL"), "N829PL")
+
+    def test_punctuation_atc_id_never_becomes_registration(self):
+        """用户把 ATC ID 改成 `,`/`.`/`-` 时客户端绝不能上报它。"""
+        for atc in (",", ".", "-", ",,", ".."):
+            self.assertEqual(tail_from_text(atc), "")
+            self.assertEqual(_norm_registration(atc), "")
 
     def test_manual_still_wins_over_sim(self):
         m = _bare_model()

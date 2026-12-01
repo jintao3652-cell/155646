@@ -287,6 +287,14 @@ LIVERY_INCLUDE_REGISTRATION = False
 # XFLYSIM_LIVERY=SWIFT_L271A2465M69965）做单变量 A/B。
 LIVERY_OVERRIDE = os.environ.get("XFLYSIM_LIVERY", "").strip()
 
+# 2026-12-01：MSFS2024 涂装注册号（写在 aircraft.cfg 的 atc_id 里）必须直接
+# 作为 LIVERY 上报。A/B（AB_LIVERY=B-1234）已证明站点接受纯注册号 LIVERY，
+# 且这正是 swift 等客户端显示涂装号的形态。`SWIFT_A<id>` 只是本项目的机型
+# 库 id，站点把它当作 livery 原样存了 → 显示 SWIFT_A672 而不是 B-6236。
+# 有有效注册号时优先用它；没有时退回 SWIFT_A<id>（老行为，保底不丢机型）。
+# XFLYSIM_LIVERY_REG_ONLY=0 可关掉，回到纯 SWIFT_A<id>。
+LIVERY_REGISTRATION_ONLY = os.environ.get("XFLYSIM_LIVERY_REG_ONLY", "1") != "0"
+
 # 真正的服务器采集器呼号特征。只有这类请求者的 PIR 应答会被服务器采纳为
 # aircraft 字段；普通玩家请求 PIR 时不能覆盖 `_last_pi_requester`，否则
 # 换机型后 PI 会发给普通玩家，站点机型停在登录时的旧值/null。
@@ -515,17 +523,25 @@ class FsdSession:
         self._send(pk.metar_request(self.callsign, station))
 
     def _effective_livery(self) -> str:
-        """swift 格式的 LIVERY（必要时附加实际尾号）。
+        """站点 LIVERY：有涂装注册号时直接用注册号，否则退回 swift A<id>。
 
-        `A<机型库id>` 段是服务器反查机型的唯一依据，必须保留；本项目没有
-        swift 的涂装/模型数据库，真实的 `L<...>`/`M<...>` id 无法生成，
-        因此在 A 段后附加当前尾号（可用 LIVERY_INCLUDE_REGISTRATION 关闭）。
+        2026-12-01 定案：站点 `aircraft.livery` 应该显示飞机注册号（B-6236），
+        而不是本项目的 swift 机型库 id（SWIFT_A672）。A/B 实测纯注册号 LIVERY
+        可被站点正常接受并入库；MConnect 现在从 SimVar LIVERY NAME 提取
+        注册号（2024 的 SimVar ATC ID 常被改成标点，不可信）。
+
+        优先级：
+          1. XFLYSIM_LIVERY 强制覆盖（A/B 用）；
+          2. 有效注册号（LIVERY_REGISTRATION_ONLY，默认开）→ 纯注册号；
+          3. swift 机型库 A<id>（老兜底，机型反查仍走 EQUIPMENT/ICAO）。
         """
         if LIVERY_OVERRIDE:
             return LIVERY_OVERRIDE
+        reg = (self.registration or "").strip()
+        if reg and LIVERY_REGISTRATION_ONLY:
+            return reg
         from .. import aircraft_db
         lv = self.livery_icao or aircraft_db.swift_livery(self.aircraft_icao)
-        reg = (self.registration or "").strip()
         if lv and reg and LIVERY_INCLUDE_REGISTRATION:
             return f"{lv}-{reg}"
         return lv

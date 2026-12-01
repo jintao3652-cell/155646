@@ -25,6 +25,19 @@
                               * 不能占用 4/5：那两个是 REQ_SYSSTATE/REQ_CPU_LOAD */
 #define REQ_SYSSTATE    4
 #define REQ_CPU_LOAD    5
+/* RequestSystemState("AircraftLoaded")：回包 SC_RECV_SYSTEM_STATE 的
+ * szString 是部分路径（SimObjects\Airplanes\<dir>\aircraft.CFG），
+ * 由 catalog_resolve_cfg_path() 补全。 */
+#define REQ_AIRCRAFT_LOADED  20
+/* LIVERY NAME（MSFS2024 涂装名）：注册号的权威来源。
+ * 实测 2024 + Fenix：`LIVERY NAME = "Air China 'Standard' B-6236 (2025)"`，
+ * 而 `ATC ID = "-"`（用户故意改成标点防覆盖机身注册号）。
+ * 独立定义：MSFS2020 不认这个变量时只影响注册号兜底，不连累主遥测。 */
+#define DEF_LIVERY_NAME 21
+#define REQ_LIVERY_NAME 21
+/* AircraftLoaded 系统事件回包（SC_RECV_ID_EVENT_FILENAME=6）。
+ * 事件 ID 用 0x1000 段，避免与 control.c 的 SimEvent 映射 ID 冲突。 */
+#define EVENT_AIRCRAFT_LOADED  0x1001
 /* 辅助遥测（与主遥测分离，**可选**）：flight_id / COM RECEIVE / 扩展灯光。
  * 为什么单独一个定义：AddToDataDefinition 遇到未实现的 SimVar 会整体失败，
  * 混进 DEF_FLIGHT 会连累位置/姿态等核心遥测（旧版模拟器缺变量时全部罢工）。
@@ -185,6 +198,7 @@ typedef struct {
                                   * 活塞机 N1 恒 0 —— 只看 N1 会把活塞机全部
                                   * 上报成发动机关闭。on = combustion || N1>5。 */
     char   title[256];            /* 机型容器标题（TITLE） */
+    char   livery_name[256];      /* LIVERY NAME（2024 涂装名，含注册号 token） */
     char   atc_id[32];            /* 尾号（ATC ID） */
     char   atc_airline[32];       /* 航司（ATC AIRLINE） */
     char   atc_model[32];         /* ATC MODEL（常为机型名而非 ICAO） */
@@ -306,6 +320,16 @@ int datadefs_derive_pilot_xmit(const int com_transmit[3], int raw_enum);
 
 /* 处理 SIMCONNECT_RECV_SYSTEM_STATE（"Sim" 状态）。 */
 void datadefs_on_system_state(const void* pkt);
+
+/* 收到 SimConnect "AircraftLoaded" 事件（SC_RECV_ID_EVENT_FILENAME）：
+ * path 是当前加载的 aircraft.cfg 完整路径（可能是 \ 分隔的 Windows 路径）。
+ * 解析其 [FLTSIM.N] / [GENERAL] 的 atc_id，作为注册号的 fallback ——
+ * 权威来源是 SimVar LIVERY NAME；2024 模块化飞机给的事件路径常是 preset cfg，
+ * 而 SimVar ATC ID 也常被用户改成标点来防覆盖涂装注册号，二者都不可信。 */
+void datadefs_on_aircraft_loaded(const char* cfg_path);
+
+/* 注册 LIVERY NAME 字符串 SimVar 读取（可选，失败不影响主遥测）。 */
+void datadefs_register_livery_name(void);
 
 /* 距上一帧有效 flight_data 的秒数（-1 = 从未收到过）。
  * 主循环据此检测 SimConnect 断线：模拟器重启后管道断开，

@@ -868,6 +868,16 @@ static void CALLBACK dispatch_proc(SC_RECV* pData, DWORD cbData, void* ctx) {
         datadefs_on_system_state(pData);
         break;
 
+    case SC_RECV_ID_EVENT_FILENAME: {
+        /* AircraftLoaded 事件：szFileName 是当前加载的 aircraft.cfg 完整路径。
+         * 注册号的 fallback 来源；权威来源是 SimVar LIVERY NAME（2024 里
+         * SimVar ATC ID 常被改成标点，事件路径常只到 preset cfg）。 */
+        const SC_RECV_EVENT_FILENAME* f = (const SC_RECV_EVENT_FILENAME*)pData;
+        if (f->dwEventID == EVENT_AIRCRAFT_LOADED && f->szFileName[0])
+            datadefs_on_aircraft_loaded(f->szFileName);
+        break;
+    }
+
     case SC_RECV_ID_EXCEPTION: {
         const SC_RECV_EXCEPTION* e = (const SC_RECV_EXCEPTION*)pData;
         /* UNRECOGNIZED_ID 风暴检测：AI 对象被模拟器回收后 50Hz 写全部
@@ -920,6 +930,22 @@ static void CALLBACK dispatch_proc(SC_RECV* pData, DWORD cbData, void* ctx) {
     default:
         break;   /* 2024 新增的其它消息类型：忽略 */
     }
+}
+
+/* 订阅 AircraftLoaded 系统事件：拿到当前 aircraft.cfg 的完整路径，
+ * 从中读涂装注册的 atc_id。必须在 sc_open 之后调用（首次连接 + 每次重连）。
+ *
+ * 关键：只在连接建立后订阅，事件是"下次加载飞机时"才投递 —— 如果 MConnect
+ * 在用户已经进飞行后才启动，就拿不到事件。因此主循环还每秒用
+ * RequestSystemState("AircraftLoaded") 主动补问（见 sim_loop）。两条路互补。 */
+static void subscribe_aircraft_loaded(void) {
+    HRESULT hr;
+    if (!g_sc.SubscribeToSystemEvent) return;
+    hr = g_sc.SubscribeToSystemEvent(g_sc_handle, EVENT_AIRCRAFT_LOADED,
+                                     "AircraftLoaded");
+    if (FAILED(hr))
+        xc_logf("[reg] SubscribeToSystemEvent(AircraftLoaded) failed hr=0x%08lx",
+                (unsigned long)hr);
 }
 
 /* ---------------- SimConnect 断线重连 ----------------
@@ -996,6 +1022,8 @@ static void reconnect_simconnect(void) {
             g_sc_handle, players_next_request_id(), SC_SIMOBJECT_TYPE_AIRCRAFT);
     inputev_request_enum();
     wasmbridge_init();
+    subscribe_aircraft_loaded();
+    datadefs_register_livery_name();
     xc_infof("[mconnect] 重连完成，等待新的飞行数据帧");
 }
 
@@ -1100,10 +1128,15 @@ static void sim_loop(void) {
             refresh_status();
         }
 
-        /* 5) 系统状态轮询（1Hz）：模拟器是否在飞行中 */
+        /* 5) 系统状态轮询（1Hz）：模拟器是否在飞行中 + 当前 aircraft.cfg 路径。
+         * AircraftLoaded 事件只在订阅后"下次加载飞机"时投递；MConnect 晚于
+         * 进飞行启动时收不到，用 RequestSystemState 补问（回包是部分路径，
+         * 由 catalog_resolve_cfg_path 补全后读 atc_id）。 */
         if (now - g_last_sysstate >= 1.0 && g_sc.RequestSystemState) {
             g_last_sysstate = now;
             g_sc.RequestSystemState(g_sc_handle, REQ_SYSSTATE, "Sim");
+            g_sc.RequestSystemState(g_sc_handle, REQ_AIRCRAFT_LOADED,
+                                    "AircraftLoaded");
         }
 
         /* 6) 心跳日志（10s），便于确认线程活着；顺带补异常日志限流的汇总行 */
@@ -1375,6 +1408,10 @@ int main(int argc, char** argv) {
     if (datadefs_register_ai_atcid() != 0) {
         xc_infof("[!] AI 呼号标签（ATC ID）不可用");
     }
+
+    /* 4a. 订阅 AircraftLoaded：当前 aircraft.cfg 路径 → 涂装注册号 */
+    subscribe_aircraft_loaded();
+    datadefs_register_livery_name();
 
     /* 4b. 反向控制事件映射（应答机/频率设置） */
     if (control_init() != 0) {

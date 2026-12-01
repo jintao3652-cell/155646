@@ -709,6 +709,53 @@ static void icao_from_base_container(Ini* ini, const char* cfg_path,
     ini_close(b);
 }
 
+/* 扫描到的 aircraft.cfg 完整路径表（供 RequestSystemState 的部分路径补全）。
+ * 4 万条 × 260B ≈ 10MB，与 catalog 同量级；扫描线程追加、查询线程读，都
+ * 在 g_cat_lock 下，避免与 g_cat 本身的数据竞争。 */
+#define CFG_PATH_MAX 40000
+static char (*g_cfg_paths)[260] = NULL;
+static int  g_cfg_paths_n = 0;
+
+static void remember_cfg_path(const char* cfg_path) {
+    if (!g_cfg_paths || !cfg_path || !cfg_path[0]) return;
+    if (g_cfg_paths_n >= CFG_PATH_MAX) return;
+    snprintf(g_cfg_paths[g_cfg_paths_n++], 260, "%s", cfg_path);
+}
+
+int catalog_resolve_cfg_path(const char* partial, char* out, int cap) {
+    int i, n;
+    char tail[260];
+    size_t tail_len;
+    if (!partial || !partial[0] || !out || cap < 2) return 0;
+    out[0] = '\0';
+
+    /* 部分路径末尾两段：<dir>\aircraft.cfg。用 '/' 与 '\\' 都归一成 '\\'
+     * 再比（SimConnect 回包两种都见过）。 */
+    snprintf(tail, sizeof(tail), "%s", partial);
+    for (n = 0; tail[n]; n++)
+        if (tail[n] == '/') tail[n] = '\\';
+    tail_len = strlen(tail);
+    if (tail_len == 0 || tail_len >= sizeof(tail)) return 0;
+
+    LOCK_ENTER(&g_cat_lock);
+    for (i = 0; i < g_cfg_paths_n; i++) {
+        const char* p = g_cfg_paths[i];
+        size_t plen = strlen(p);
+        if (plen < tail_len) continue;
+        /* 后缀匹配，且要求前面是路径分隔符（防 `b123\\aircraft.cfg`
+         * 误匹配 `FNX_319_IAE_CCAB6236\\aircraft.cfg`）*/
+        if (_stricmp(p + plen - tail_len, tail) != 0) continue;
+        if (plen == tail_len || p[plen - tail_len - 1] == '\\' ||
+            p[plen - tail_len - 1] == '/') {
+            snprintf(out, (size_t)cap, "%s", p);
+            LOCK_LEAVE(&g_cat_lock);
+            return 1;
+        }
+    }
+    LOCK_LEAVE(&g_cat_lock);
+    return 0;
+}
+
 /* 解析一个 aircraft.cfg：
  *   [GENERAL] icao_type_designator / atc_model
  *   [FLTSIM.N] title / atc_id / atc_airline / icao_airline / texture
@@ -718,6 +765,7 @@ static void scan_aircraft_cfg(const char* cfg_path, int source) {
     char icao[16] = "";
     int has_fltsim = 0;
 
+    remember_cfg_path(cfg_path);
     ini = ini_open(cfg_path);
     if (!ini) return;
 
@@ -1031,6 +1079,12 @@ void catalog_start_scan(const char* dir_override) {
             xc_logf("catalog: 分配目录表失败（%d 条），仅内置表可用", CATALOG_MAX);
             return;
         }
+    }
+    if (!g_cfg_paths) {
+        g_cfg_paths = (char (*)[260])calloc(CFG_PATH_MAX, 260);
+        if (!g_cfg_paths)
+            xc_logf("catalog: 分配 cfg 路径表失败（%d 条），部分路径补全不可用",
+                    CFG_PATH_MAX);
     }
     if (g_cat_thread) return;
 

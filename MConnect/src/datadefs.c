@@ -6,6 +6,7 @@
 #include "pmdgbridge.h"
 #include "wasmbridge.h"
 #include "xstr.h"
+#include "ini.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,20 @@ FlightRaw g_flight;
 static int g_sim_running = 1;
 static char g_icao[16] = "";
 static char g_last_title[256] = "";   /* 上次 TITLE，用于检测换机模并重新识别 ICAO */
+
+/* 当前加载的 aircraft.cfg 里的注册号（尾号），仅作 fallback。
+ *
+ * 为什么不用 SimVar `ATC ID`：MSFS2024 里 ATC ID 是"ATC 呼号"语义，很多
+ * 用户（尤其中国/欧陆涂装玩家）会把它改成 `,`/`.`/`-`/`1` 之类的标点，
+ * 防止模拟器用它覆盖涂装画在机身上的注册号。此时 SimVar ATC ID 完全不可信。
+ * 注册号的权威来源是 SimVar `LIVERY NAME`（涂装名，如
+ * "Air China 'Standard' B-6236 (2025)"）；AircraftLoaded 给的 cfg 只作兜底：
+ * 2024 模块化飞机的事件路径常指向 preset cfg（Fenix 默认 G-SMOL），
+ * 并非当前涂装的注册号。
+ *
+ * 只在收到事件时重读；注册表/INI 的 mtime 不追踪（用户不会在飞行中改 cfg）。 */
+static char g_cfg_registration[16] = "";
+static char g_cfg_path[260] = "";
 
 /* 最近一帧有效 flight_data 的单调时刻（-1 = 从未收到）。
  * 用于断线检测：SimConnect 管道被模拟器重启打断后，进程仍在、socket 仍在，
@@ -791,6 +806,50 @@ static int light_or_mask(int per_light, int bit) {
 
 static int g_aux_valid = 0;   /* AUX 注册成功且收到过数据 */
 
+/* LIVERY NAME 读取（注册号权威来源，MSFS2024 涂装名里带注册号 token）。
+ * 独立定义：2020 不认这个 SimVar 时 AddToDataDefinition 只影响本定义，
+ * 主遥测 DEF_FLIGHT 完全不受牵连（与 AUX / INI_LIGHTS 同策略）。 */
+typedef struct {
+    char value[256];
+} LiveryNamePkt;
+
+void datadefs_register_livery_name(void) {
+    HRESULT hr;
+    if (!g_sc_handle) return;
+    hr = add(g_sc_handle, DEF_LIVERY_NAME, "LIVERY NAME", "",
+             SC_DATATYPE_STRING256);
+    if (FAILED(hr)) {
+        xc_logf("[reg] LIVERY NAME 定义失败 hr=0x%08lx（退回 cfg/ATC ID）",
+                (unsigned long)hr);
+        return;
+    }
+    hr = g_sc.RequestDataOnSimObject(g_sc_handle, REQ_LIVERY_NAME,
+                                     DEF_LIVERY_NAME, SC_OBJECT_ID_USER,
+                                     SC_PERIOD_ONCE,
+                                     SC_DATA_REQUEST_FLAG_DEFAULT, 0, 0, 0);
+    if (FAILED(hr))
+        xc_logf("[reg] LIVERY NAME 请求失败 hr=0x%08lx", (unsigned long)hr);
+}
+static void on_livery_name(const void* pkt, DWORD cbData) {
+    const SC_RECV_SIMOBJECT_DATA* d = (const SC_RECV_SIMOBJECT_DATA*)pkt;
+    const LiveryNamePkt* p;
+    char buf[256];
+    if (cbData < sizeof(SC_RECV_SIMOBJECT_DATA) - sizeof(DWORD) +
+                 sizeof(LiveryNamePkt)) return;
+    p = (const LiveryNamePkt*)&d->dwData;
+    {
+        int n = 0;
+        while (n < (int)sizeof(p->value) && n < (int)sizeof(buf) - 1 &&
+               p->value[n]) { buf[n] = p->value[n]; n++; }
+        buf[n] = '\0';
+        while (n > 0 && buf[n - 1] == ' ') buf[--n] = '\0';
+    }
+    if (strcmp(buf, g_flight.livery_name) != 0) {
+        snprintf(g_flight.livery_name, sizeof(g_flight.livery_name), "%s", buf);
+        xc_infof("[reg] LIVERY NAME = \"%s\"", buf);
+    }
+}
+
 int datadefs_register_aux(void) {
     HANDLE h = g_sc_handle;
     HRESULT hr = S_OK;
@@ -1036,6 +1095,10 @@ static void apply_ini_lights(void) {
 
 void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
     const SC_RECV_SIMOBJECT_DATA* d = (const SC_RECV_SIMOBJECT_DATA*)pkt;
+    if (d->dwRequestID == REQ_LIVERY_NAME) {
+        on_livery_name(pkt, cbData);
+        return;
+    }
     const FlightPkt* p;
     DWORD need = (DWORD)sizeof(FlightPkt);
 
@@ -1480,18 +1543,30 @@ static double n1_sane(double v) {
 
 /* ---------------- 注册号（尾号）来源链 ----------------
  *
- * MSFS 侧 `ATC ID` **不是可靠的尾号**：很多机模/涂装把它留空，或者干脆写入
- * 呼号（"SJX110"）。旧代码把 `ATC ID` 直接当 registration 上报 → 站点显示
- * "registration = SJX110"，还会污染 PI 的 `LIVERY=SWIFT_A672-SJX110` 与对端
- * CSL 匹配（把呼号当变体码去匹配涂装，必然匹配不到）。
+ * MSFS 侧 `ATC ID` **不是可靠的尾号**，尤其在 MSFS2024：
+ *   - 2024 的 ATC ID 是"ATC 呼号"语义，很多用户把它改成 `,`/`.`/`-` 之类
+ *     的标点，就是为了防止它覆盖涂装画在机身上的注册号；
+ *   - 另一些机模把它留空，或写入呼号（"SJX110"）。
+ * 旧代码把 `ATC ID` 直接当 registration 上报 → 站点 livery 显示标点/呼号。
  *
- * 现在的顺序（与 XConnect 的 livery→tailnum、客户端四级优先级对齐）：
- *   1) ATC ID —— 形状像尾号才用（src="atc_id"）
- *   2) TITLE 里的尾号 token —— 涂装标题常写 "... D-AIKI"（src="title"）
- *   3) 都不像 → 空串，不伪造
+ * 现在的顺序（权威来源优先）：
+ *   1) LIVERY NAME 里的尾号 token（src="livery"）—— 2024 涂装名的权威来源。
+ *      真机实测：`LIVERY NAME = "Air China 'Standard' B-6236 (2025)"`，
+ *      而同一帧 `ATC ID = "-"`（用户故意改成标点），TITLE 也不含注册号。
+ *      XConnect 也是从涂装名提取尾号（livery→tailnum），两侧一致。
+ *   2) ATC ID —— 形状像尾号才用（src="atc_id"）。2020 里它就是用户输入
+ *      的尾号；2024 里用户常填标点，形状检查会把它挡掉；
+ *   3) 当前加载 aircraft.cfg 的 [FLTSIM.N] atc_id（src="cfg"）—— 兜底。
+ *      ⚠ 2024 的 AircraftLoaded 只给 preset cfg（Fenix 是默认值 G-SMOL），
+ *      不是当前涂装的注册号；所以它必须排在 LIVERY NAME 之后，避免误报。
+ *   4) TITLE 里的尾号 token —— 涂装标题常写 "... D-AIKI"（src="title"）；
+ *   5) 都不像 → 空串，不伪造。
  *
  * 形状判定比较保守：必须含 '-'（B-6419 / D-AIKI）或 N 字头数字（N829PL），
- * 且长度 5~10 —— 这样 "A320NEO"/"B738"/"Lufthansa" 都不会被当成尾号。 */
+ * 且长度 5~10 —— 这样 "A320NEO"/"B738"/"Lufthansa" 都不会被当成尾号。
+ * 注意 cfg 来源**只做归一化**（去引号/空白），不做 reg_like 形状判定 ——
+ * 涂装的 atc_id 就是注册号本身（B-6236 / N829PL / D-AIKN），即便个别
+ * 不合规形状也是涂装作者的有意选择，比标点/呼号的 ATC ID 可信得多。 */
 static int reg_like(const char* s) {
     int n = 0, digit = 0, alpha = 0, dash = 0;
     const char* p = s;
@@ -1540,6 +1615,63 @@ static int reg_from_text(const char* text, char* out, int cap) {
     return 0;
 }
 
+/* 归一化注册号：只留 [A-Z0-9-]，转大写，限长。cfg 的 atc_id 可能带
+ * 引号/前后空白（ini_get 已去引号），这里再清一遍防止 JSON 转义问题。 */
+static int reg_normalize(const char* raw, char* out, int cap) {
+    int i, j = 0;
+    if (!raw || !out || cap < 2) return 0;
+    for (i = 0; raw[i] && j < cap - 1; i++) {
+        const unsigned char c = (unsigned char)raw[i];
+        if (isalnum(c) || c == '-') out[j++] = (char)toupper(c);
+    }
+    out[j] = '\0';
+    return j >= 3 && j < cap;
+}
+
+/* 从 aircraft.cfg 里读涂装注册的 atc_id。
+ * 2024 的 VARIATION 包 base_container 指向基准包，但本涂装自己的
+ * FLTSIM.N 节就在当前 cfg 里（实测 Fenix：title 含 B-6236、atc_id=B-6236）。
+ * 优先取 [FLTSIM.0] 的 atc_id；没有 FLTSIM 节则退回 [GENERAL]。 */
+static int reg_from_cfg(const char* cfg_path, char* out, int cap) {
+    Ini* ini;
+    int found = 0;
+    if (!cfg_path || !cfg_path[0] || !out || cap < 2) return 0;
+    out[0] = '\0';
+    ini = ini_open(cfg_path);
+    if (!ini) return 0;
+
+    ini_rewind(ini);
+    {
+        const char* sec;
+        while (!found && (sec = ini_next_section(ini)) != NULL) {
+            char raw[64];
+            if (_strnicmp(sec, "FLTSIM", 6) != 0) continue;
+            if (ini_get(ini, "atc_id", raw, sizeof(raw)) &&
+                reg_normalize(raw, out, cap)) found = 1;
+        }
+    }
+    if (!found) {
+        char raw[64];
+        if (ini_goto(ini, "GENERAL") &&
+            ini_get(ini, "atc_id", raw, sizeof(raw)))
+            found = reg_normalize(raw, out, cap);
+    }
+    ini_close(ini);
+    if (!found) out[0] = '\0';
+    return found;
+}
+
+void datadefs_on_aircraft_loaded(const char* cfg_path) {
+    char reg[16];
+    if (!cfg_path || !cfg_path[0]) return;
+    /* 1Hz RequestSystemState 会重复回同一路径：路径没变就不重读文件。 */
+    if (_stricmp(g_cfg_path, cfg_path) == 0) return;
+    snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", cfg_path);
+    g_cfg_registration[0] = '\0';
+    if (reg_from_cfg(cfg_path, reg, sizeof(reg)))
+        snprintf(g_cfg_registration, sizeof(g_cfg_registration), "%s", reg);
+}
+
 /* 生效尾号（静态缓冲，供 JSON 直接 %s）。src 回填来源。 */
 static const char* effective_registration(const char** src) {
     static char buf[16];
@@ -1548,7 +1680,14 @@ static const char* effective_registration(const char** src) {
     buf[0] = '\0';
     if (src) *src = "";
 
-    /* 1) ATC ID */
+    /* 1) LIVERY NAME 里的尾号 token —— 2024 涂装注册号的权威来源。
+     *    实测 "Air China 'Standard' B-6236 (2025)" → B-6236；ATC ID 却是 "-"。 */
+    if (reg_from_text(g_flight.livery_name, buf, (int)sizeof(buf))) {
+        if (src) *src = "livery";
+        return buf;
+    }
+
+    /* 2) ATC ID（形状像尾号才用） */
     for (i = 0; g_flight.atc_id[i] && j < (int)sizeof(norm) - 1; i++) {
         const unsigned char c = (unsigned char)g_flight.atc_id[i];
         if (isalnum(c) || c == '-') norm[j++] = (char)toupper(c);
@@ -1560,7 +1699,14 @@ static const char* effective_registration(const char** src) {
         return buf;
     }
 
-    /* 2) TITLE 里的尾号（涂装标题 "... Lufthansa D-AIKI"） */
+    /* 3) 当前加载 aircraft.cfg 的 atc_id（兜底；2024 仅 preset 默认值） */
+    if (g_cfg_registration[0]) {
+        snprintf(buf, sizeof(buf), "%s", g_cfg_registration);
+        if (src) *src = "cfg";
+        return buf;
+    }
+
+    /* 4) TITLE 里的尾号（涂装标题 "... Lufthansa D-AIKI"） */
     if (reg_from_text(g_flight.title, buf, (int)sizeof(buf))) {
         if (src) *src = "title";
         return buf;
@@ -1729,6 +1875,7 @@ void datadefs_build_flight_json(char* out, int size) {
          * AUX 定义失败时为空串 —— 客户端按"未上报"处理。 */
         "\"flight_id\":\"%s\","
         "\"registration\":\"%s\",\"registration_src\":\"%s\","
+        "\"livery_name\":\"%.255s\",\"cfg_path\":\"%.259s\","
         "\"engine_count\":%d,"
         "\"latitude\":%.6f,\"longitude\":%.6f,"
         "\"altitude_msl\":%.1f,\"altitude_agl\":%.1f,\"elevation\":%.1f,"
@@ -1790,10 +1937,13 @@ void datadefs_build_flight_json(char* out, int size) {
          * 必须和上面格式串里新增的 %s 位置严格对应，否则后面全部错位。 */
         g_flight.title,
         g_flight.flight_id,
-        /* 注册号：ATC ID（形状像尾号才算）→ TITLE 里的尾号 → 空。
-         * 绝不再把 ATC ID 里的呼号当尾号上报（见 effective_registration）。 */
+        /* 注册号：LIVERY NAME → ATC ID（形状像尾号才算）
+         * → aircraft.cfg 的 atc_id → TITLE 里的尾号 → 空。
+         * 2024 中 ATC ID 常被改成标点，见 effective_registration 的来源链说明。 */
         reg,
         reg_src,
+        g_flight.livery_name,
+        g_cfg_path,
         en,
         g_flight.lat_deg, g_flight.lon_deg,
         g_flight.alt_msl_ft, g_flight.alt_agl_ft,
@@ -1891,12 +2041,21 @@ const char* datadefs_icao(void) {
     return g_flight.icao_type;
 }
 
-/* 处理 SIMCONNECT_RECV_SYSTEM_STATE（"Sim" 状态） */
+/* 处理 SIMCONNECT_RECV_SYSTEM_STATE（"Sim" 状态 与 "AircraftLoaded" 路径） */
 void datadefs_on_system_state(const void* pkt) {
     const SC_RECV_SYSTEM_STATE* s = (const SC_RECV_SYSTEM_STATE*)pkt;
+    char full[260];
     if (!s) return;
-    if (s->dwRequestID != REQ_SYSSTATE) return;
-    g_sim_running = s->dwInteger != 0;
+    if (s->dwRequestID == REQ_SYSSTATE) {
+        g_sim_running = s->dwInteger != 0;
+        return;
+    }
+    if (s->dwRequestID != REQ_AIRCRAFT_LOADED || !s->szString[0]) return;
+    /* RequestSystemState 给的是部分路径（SimObjects\...\aircraft.CFG），
+     * 补全成本机完整路径再读 atc_id。补全失败时什么都不做 —— 保留
+     * AircraftLoaded 事件（完整路径）已有的结果，不用部分路径覆盖它。 */
+    if (catalog_resolve_cfg_path(s->szString, full, sizeof(full)))
+        datadefs_on_aircraft_loaded(full);
 }
 
 /* 距上一帧有效 flight_data 的秒数（-1 = 从未收到过）。 */
@@ -1912,6 +2071,10 @@ void datadefs_session_reset(void) {
     memset(&g_flight, 0, sizeof(g_flight));
     g_icao[0] = '\0';
     g_last_title[0] = '\0';
+    /* 换会话/重连：旧的 aircraft.cfg 注册号不再属于当前飞机，
+     * 等新的 AircraftLoaded 事件带路径来重新解析。 */
+    g_cfg_registration[0] = '\0';
+    g_cfg_path[0] = '\0';
     g_max_engines_seen = 0;
     engine_memo_reset_stability();
     g_has_good_pos = 0;          /* 新会话不继承上一会话的坐标 */
