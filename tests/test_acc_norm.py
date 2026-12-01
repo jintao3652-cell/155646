@@ -56,13 +56,30 @@ class TestAccNorm(unittest.TestCase):
         self.assertLessEqual(set(out), set(FsdSession.ACFG_CONFIG_KEYS))
         self.assertNotIn("aircraft", out)          # 旧副本：会让整条 ACC 被丢
         self.assertNotIn("throttle_ratio", out)
-        self.assertEqual(out["engines"],
-                         {"1": {"on": True}, "2": {"on": False}})
-        self.assertEqual(out["lights"], {"beacon_on": True})
+        self.assertEqual(out["engines"], {"1": True, "2": False})
+        self.assertEqual(out["lights"],
+                         {"strobe_on": False, "landing_on": False,
+                          "taxi_on": False, "beacon_on": True,
+                          "nav_on": False, "logo_on": False})
 
         # 原字典不被修改（send 端在 diff 之后才做形状变换）
         self.assertIn("throttle_ratio", cfg)
         self.assertNotIn("aircraft", cfg)
+
+    def test_swift_mode_keeps_engine_objects(self):
+        """A/B：与同场 DKH7630/CSN5890 对齐，engines 保留 {"on": bool}。"""
+        cfg = {
+            "engines": {"1": {"on": True}, "2": {"on": False}},
+            "lights": {"beacon_on": True},
+            "flaps_pct": 25,
+            "gear_down": True,
+            "is_full_data": True,
+        }
+        out = FsdSession._acfg_swift_shape(cfg, engine_count=2,
+                                           swift_mode=True)
+        self.assertEqual(out["engines"],
+                         {"1": {"on": True}, "2": {"on": False}})
+        self.assertEqual(set(out), set(cfg))
 
     def test_acfg_swift_shape_synthesizes_engines(self):
         """桥没给 engines 时按台数补占位掩码 —— 全量与增量都要带。
@@ -75,35 +92,90 @@ class TestAccNorm(unittest.TestCase):
         full = FsdSession._acfg_swift_shape({"lights": {"beacon_on": True},
                                              "is_full_data": True},
                                             engine_count=2)
-        self.assertEqual(full["engines"],
-                         {"1": {"on": False}, "2": {"on": False}})
+        self.assertEqual(full["engines"], {"1": False, "2": False})
         # 增量也必须带 engines
         for cfg in ({"lights": {"beacon_on": True}, "is_full_data": False},
                     {"lights": {"beacon_on": True}}):
             out = FsdSession._acfg_swift_shape(cfg, engine_count=2)
-            self.assertEqual(out["engines"],
-                             {"1": {"on": False}, "2": {"on": False}})
-        # 调用方给了真实状态时不覆盖
+            self.assertEqual(out["engines"], {"1": False, "2": False})
+        # 调用方给了真实状态时不覆盖（对象形状会被降成布尔）
         real = {"1": {"on": True}, "2": {"on": False}}
         out = FsdSession._acfg_swift_shape({"engines": real}, engine_count=2)
-        self.assertEqual(out["engines"], real)
+        self.assertEqual(out["engines"], {"1": True, "2": False})
         # 台数未知（0）时不伪造
         self.assertNotIn("engines",
                          FsdSession._acfg_swift_shape(
                              {"lights": {}, "is_full_data": True}))
 
-    def test_acfg_targets_include_server(self):
-        """全量 ACC 必须同时发给服务器本体：站点 engines 的唯一来源。
+    def test_acfg_targets_default_to_broadcast(self):
+        """ACC 默认只发 `@94836`（与同服务器上 engines 有值的客户端一致）。
 
-        PI 里没有 engines（swift 的 PlaneInformation 只发 EQUIPMENT/AIRLINE/
-        LIVERY），而 PI 我们本来就是发给 SERVER 的；ACC 过去只发 @94836。
+        2026-11-30 真机：`$CQ…:SERVER:ACC` 发得完全正确也换不来站点 engines，
+        而 swift/vPilot 系客户端一律只发广播；SERVER 通道留作 A/B
+        （`XFLYSIM_ACC_SERVER=1`），默认关。
         """
         fsd = FsdSession.__new__(FsdSession)
         fsd._acfg_server_ok = True
-        # SERVER 在前：令牌不足时先保住站点 engines 的唯一来源
-        self.assertEqual(fsd._acfg_targets(), ("SERVER", "@94836"))
-        fsd._acfg_server_ok = False          # 服务器拒绝后自动退回
         self.assertEqual(fsd._acfg_targets(), ("@94836",))
+
+        import xfly_client.fsd.session as session_mod
+        old = session_mod.ACC_SEND_TO_SERVER
+        session_mod.ACC_SEND_TO_SERVER = True
+        try:
+            # A/B 打开时 SERVER 在前：令牌不足也要先保住它
+            self.assertEqual(fsd._acfg_targets(), ("SERVER", "@94836"))
+            fsd._acfg_server_ok = False
+            self.assertEqual(fsd._acfg_targets(), ("@94836",))
+        finally:
+            session_mod.ACC_SEND_TO_SERVER = old
+
+    def test_engine_object_shape_ab(self):
+        """XFLYSIM_ACC_ENGINE_OBJ=1 时 engines 保留对象形状（默认布尔）。
+
+        2026-11-30 20:44：站点上呼号 643 的 ACC 与 ours 逐字节同构，
+        唯一差异就是 engines 值对象 vs 布尔；643 的站点 engines 有值。
+        """
+        import xfly_client.fsd.session as session_mod
+        old = session_mod.ACC_ENGINE_OBJECT_SHAPE
+        cfg = {"engines": {"1": {"on": True}, "2": {"on": False}},
+               "is_full_data": True}
+        try:
+            session_mod.ACC_ENGINE_OBJECT_SHAPE = False
+            self.assertEqual(FsdSession._acfg_swift_shape(cfg)["engines"],
+                             {"1": True, "2": False})
+            session_mod.ACC_ENGINE_OBJECT_SHAPE = True
+            self.assertEqual(FsdSession._acfg_swift_shape(cfg)["engines"],
+                             {"1": {"on": True}, "2": {"on": False}})
+        finally:
+            session_mod.ACC_ENGINE_OBJECT_SHAPE = old
+
+    def test_acfg_targets_atis_ab(self):
+        """XFLYSIM_ACC_ATIS=1 时追加采集器本人为 ACC 目标（默认关）。
+
+        2026-11-30 20:28 现场：采集器只发 PIR 问 PI，从不问 ACC；对端
+        engines 有值的客户端把 ACC 发成点对点。这是客户端侧最后一个
+        尚未 A/B 过的变量，打开后同一份 ACC 也投递给采集器本人。
+        """
+        import xfly_client.fsd.session as session_mod
+        fsd = FsdSession.__new__(FsdSession)
+        fsd._acfg_server_ok = True
+        old_atis = session_mod.ACC_SEND_TO_ATIS
+        old_server = session_mod.ACC_SEND_TO_SERVER
+        try:
+            session_mod.ACC_SEND_TO_ATIS = False
+            self.assertEqual(fsd._acfg_targets(), ("@94836",))
+
+            session_mod.ACC_SEND_TO_ATIS = True
+            self.assertEqual(fsd._acfg_targets(),
+                             ("@94836", "atis_collector"))
+
+            # 与 SERVER 通道可叠加，顺序 SERVER → 广播 → 采集器
+            session_mod.ACC_SEND_TO_SERVER = True
+            self.assertEqual(fsd._acfg_targets(),
+                             ("SERVER", "@94836", "atis_collector"))
+        finally:
+            session_mod.ACC_SEND_TO_ATIS = old_atis
+            session_mod.ACC_SEND_TO_SERVER = old_server
 
     def test_flatten_swift_acfg(self):
         """接收侧：swift 客户端的嵌套 engines / flapsDown 归一化为内部形状。"""

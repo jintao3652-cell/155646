@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import time
 from typing import Callable, Optional
@@ -27,6 +28,46 @@ INTERIM_POSITION_INTERVAL = 1.0   # #SB VI 中间位置（swift 1s）
 VISUAL_POSITION_INTERVAL = 0.2    # ^ 视觉位置（swift 200ms）
 KEEPALIVE_INTERVAL = 60.0
 
+# 登录包对齐同账号 swift 客户端 643（默认关）。
+#
+# 2026-11-30 21:13 真机：同一 cid=3090、同一服务器 ol.xflysim.com:6809，
+# 643（swift 0.15.46）的 engines/lights/onGround 全部正确入库，我们 SJX110
+# 这三项恒为 null/false。逐项对齐过 ACC（对象/布尔、点对点/广播/@94836/
+# atis）、PI（有无 ENGINES=）、占位报文时序后仍无效，且两家 lights 报文字节
+# 完全相同却被区别处理 —— 说明服务器按登录客户端类型分支解析 ACC。
+# 唯一未对齐的字节是登录包：
+#   643: #AP643:SERVER:***:***:1:1:11      (protocol=1, simtype=11, 空 real_name)
+#   ours:#APSJX110:SERVER:***:***:1:9:16:n (protocol=9, simtype=16, real_name=n)
+# 站点里 643 的 name=cid(3090) 而 ours name=n，也印证站点读登录包字段。
+# 本开关只替换登录包的 protocol/simtype/real_name，其它一律不动。
+
+# 完整克隆同账号 swift 643（默认关）：登录 proto=1/simtype=11/空名 +
+# PI 只发 EQUIPMENT 单键 + ACC engines 保留对象形状。三项一次对齐，
+# 用于验证"服务器按客户端类型/报文形态分支解析 ACC"这一最后的假设。
+CLONE_643 = os.environ.get("XFLYSIM_CLONE_643") == "1"
+
+LOGIN_SWIFT_STYLE = (
+    os.environ.get("XFLYSIM_LOGIN_SWIFT") == "1" or CLONE_643
+)
+SWIFT_LOGIN_PROTOCOL = 1
+SWIFT_LOGIN_SIMTYPE = 11
+
+# 只改登录包的 simtype 字段，protocol 保持本站要求的 9（1:1:11 会被 $ER 004
+# 拒）。2026-12-01 11:50：ACC 已与 swift 逐字节相同、点对点送达采集器，
+# 站点仍 null；同场 swift 与本机唯一剩下的系统性差异就是 simtype（11 vs 16）。
+# 服务端采集器很可能按客户端类型分支决定是否采纳 ACC。
+LOGIN_SIMTYPE_OVERRIDE = os.environ.get("XFLYSIM_SIMTYPE", "").strip()
+
+# 地面时把 PBH 的 pitch/bank 钳为 0（默认关）。
+#
+# 2026-11-30 21:36 决定性现场：同账号 643（swift）站点坐标有值、
+# pbh=4191914（0x003FF6AA，pitch 字段 0）；我们坐标全 null、
+# pbh=4290774698（0xFFC006AA，pitch 字段 -1 占满 bit22-31，
+# 有符号 int32 = -4192598）。两家 heading/bank/pitch 解码几乎相同，
+# 唯一差异就是 pitch 的 -1 让 PBH 溢出符号位。疑似服务器按有符号解析
+# 位置包 → 判非法 → 连带丢弃整个动态会话（坐标 + ACC 三字段）。
+PBH_FLAT_ON_GROUND = os.environ.get("XFLYSIM_PBH_FLAT", "1") != "0"
+
 # 机模配置 ACC 上报（swift CTokenBucket 同参数）
 ACFG_CAPACITY = 10          # 桶容量（突发上限）
 ACFG_REFILL_INTERVAL = 5.0  # 每 5s 补 1 token（≈1 条/5s）
@@ -42,6 +83,133 @@ ACFG_BROADCAST_TO = "@94836"
 # 只重播全量（登录/60s/对端请求）才走这条，增量仍只发 @94836，流量可忽略；
 # 若服务器不认这个目标（回 004），`_maybe_disable_unsupported` 会自动关掉。
 ACFG_SERVER_TARGET = "SERVER"
+# swift 发送方式 A/B 开关（默认关）。
+#
+# 同场 DKH7630 / CSN5890 的线上报文与我们的唯一差异：
+#   PI 只有 EQUIPMENT/AIRLINE/LIVERY 三对（无 ENGINES=、无 REG=）；
+#   ACC 的 engines 值是对象 `{"1":{"on":true}}`，不是布尔；
+#   ACC 只发 `@94836`，从不直发 SERVER。
+# 打开后三处同时生效，用于一次性排除"私有服务器按槽/按其 schema 取字段"。
+SWIFT_MODE = os.environ.get("XFLYSIM_SWIFT_MODE") == "1"
+# ===== 完全按 swift 3090TEXT 报文行为重构上报（XFLYSIM_SWIFT_EXACT=1）=====
+# 2026-12-01 同 FSD 双开抓包基准：swift 3090TEXT 与本机 SJX110 同 CID 3090、
+# ACC 报文逐字节完全相同，但站点 swift engines 有值、本机 null。唯一系统性
+# 差异在会话层——swift 只发 `@` 位置包 + **应答式** PI/ACC，从不主动广播；
+# 本机每轮主动推 PI 到 SERVER/@94836 + 广播 ACC。该开关一次性对齐：
+#   1. PI/ACC 只在收到请求时点对点应答（不主动广播 SERVER/@94836）
+#   2. 只发 `@` 位置包，不发 ^ / #SB VI
+# ⚠️ 登录包**不**克隆：实测 `#AP…:1:1:11` 后服务器回 $ER 004 Syntax error
+#    （本地状态仍显示 Online，但服务器未建会话 → 站点查不到该呼号）。
+#    原登录包 `1:9:16:<name>` 才能正常上线。
+SWIFT_EXACT = os.environ.get("XFLYSIM_SWIFT_EXACT") == "1"
+
+# 采集器 PIR 应答时，同步把全量 ACC 点对点回给请求者。
+#
+# 2026-12-01 11:35 站点 A321 记录：equipment/airline/livery 有值（PIR→PI 应答
+# 被采纳），但 gearDown=false / onGround=false / lights 全 false —— 全是默认
+# 值，即采集器一条 ACC 都没收到。SWIFT_EXACT 把 ACC 也切成纯应答后，采集器
+# 只发 PIR、从不问 ACC，于是整个部件区（含 engines）永远停在缺省。
+# swift 同场 engines 有值，说明它在 PIR 时应答 PI 的同时把 ACC 一起送了过去
+# （swift→atis_collector 的点对点包在我们这侧看不到）。
+# 默认在 SWIFT_EXACT 下开；XFLYSIM_ACC_ON_PIR=0 可关，=1 可在其它模式强制开。
+_acc_on_pir_env = os.environ.get("XFLYSIM_ACC_ON_PIR")
+ACC_ON_PIR = (SWIFT_EXACT if _acc_on_pir_env is None else _acc_on_pir_env == "1")
+
+# 诊断 A/B：完全关闭 `^` 视觉位置 + `#SB VI` 中间位置，只保留 `@` 位置包。
+# 2026-12-01 抓包：同场 swift 643（engines 有值）从不发 VI/`^`，只发 `@`。
+# 本机每 200ms 一条 `^` + 1s 一条 VI —— 会话级唯一未对齐项。
+NO_VISUAL_POS = (os.environ.get("XFLYSIM_NO_VISUAL") == "1" or SWIFT_EXACT)
+
+# 是否额外把 ACC 直发 SERVER 目标（默认关）。
+#
+# 2026-11-30 真机日志（打包 client-0.0.2，ol.xflysim.com:6809）给的三条硬事实：
+#   1. 本服务器对 `$CQ<cs>:SERVER:ACC:…` 不回执、也不报错，15:25~15:30 我们
+#      连发 6 条形状完全正确的全量，站点 engines 仍是 null；
+#   2. 同一台服务器上 engines 有值的客户端（swift/vPilot 系，如 CSC1123 /
+#      CXA2983 / CKJ4090）一律**只发 `@94836` 广播**，没人发 SERVER；
+#   3. `$ER 004` 只跟 `^` 视觉位置相关（15:32:11 实测归因），与 ACC 无关。
+# 结论：站点采集端吃的是 `@94836` 广播流。SERVER 那条属于"发得对但没人收"，
+# 留着只会让自己的 004 归因变糊。要复现旧行为做 A/B 时置 XFLYSIM_ACC_SERVER=1。
+ACC_SEND_TO_SERVER = os.environ.get("XFLYSIM_ACC_SERVER") == "1" and not SWIFT_MODE
+
+# 是否在每条 ACC 后附带一条「嵌套 engines」形状（`config.aircraft.engines`）。
+#
+# 2026-11-30 18:43 实测：发了伴随报文，站点 engines 仍是 null → 这台服务器
+# **不**从嵌套层取 engines，该实验已否证。默认关，保留开关只用于以后再验。
+ACC_NEST_ENGINES = (
+    os.environ.get("XFLYSIM_ACC_NEST", "0") != "0" and not SWIFT_MODE
+)
+
+# 诊断用：伴随报文把扁平 engines **替换**为 config.aircraft.engines，
+# 而不是额外追加第 8 个键（追加会被白名单整包丢弃，2026-11-30 那次实验无效）。
+ACC_NEST_ONLY = os.environ.get("XFLYSIM_ACC_NEST_ONLY") == "1" and not SWIFT_MODE
+
+# 是否把 ACC 额外投递一份给 atis_collector 本人（默认关）。
+#
+# 2026-11-30 20:28 的最后一个未测变量：同服务器上 engines 有值的
+# DKH7630/CSN5890 把 ACC 发成点对点（`…:SJX110:ACC:…`），而我们只发
+# `@94836` 广播地址。采集器 atis_collector 只向我们发 PIR 问 PI（日志
+# 里 7 次），从不问 ACC —— 我们回了 PI 所以身份字段正常，但它并没收到
+# 我们任何一条 ACC，站点 engines 只能按缺省写 null；flaps/gear 走另一条
+# 通道所以正常。打开后把同一份 ACC 也发给采集器呼号，看它是否采纳。
+# 令牌不足时与 SERVER 同等优先（强制发），保证首帧真值就能到达。
+ACFG_ATIS_TARGET = "atis_collector"
+
+# 诊断 A/B：把全量 ACC 额外点对点发给一个在线真实客户端（如 CES5121）。
+# 2026-12-01 抓包：同场 engines 有值的 643 全靠点对点 ACC（我们请求 full →
+# 它回），从不用 @94836 广播。本机只有广播 → 站点可能只采纳点对点流。
+ACFG_PEER_TARGET = os.environ.get("XFLYSIM_ACC_PEER", "").strip()
+ACC_SEND_TO_ATIS = os.environ.get("XFLYSIM_ACC_ATIS") == "1" and not SWIFT_MODE
+
+# 是否把 ACC 的 engines 值保留为对象形状 `{"1":{"on":true}}`（默认关，
+# 即按 VATSIM 规范压成布尔 `{"1":true}`）。
+#
+# 2026-11-30 20:44 决定性现场：同服务器上呼号 643（swift）的站点 engines
+# 有值，它的 ACC 报文与 ours 逐字节同构（同为全量七键、发到点对点目标），
+# 唯一差异就是 engines 值形状：643 发 `{"1":{"on":true}}` 对象，我们默认
+# 发 `{"1":true}` 布尔。DKH7630/CSN5890 同样都是对象形状且 engines 有值。
+# 之前的对象形状测试混在 swift_mode 里（同时去了 PI 的 ENGINES= 槽），
+# 变量不干净；本开关只改形状这一项，用于做严格单变量 A/B。
+ACC_ENGINE_OBJECT_SHAPE = (
+    os.environ.get("XFLYSIM_ACC_ENGINE_OBJ") == "1" or CLONE_643
+) and not SWIFT_MODE
+
+# 2026-12-01 决定性实验：把 ACC 的 engines 全部强制为 on=true（默认关）。
+# 现场：站点里所有 engines 有值的客户端（643 / CCA6582）ACC 都是 {"on":true}；
+# 我们地面未开车报 {"on":false}，站点始终 null。若打开后站点写入 2，即证明
+# 服务器把"全 false 掩码"当作无效引擎（而非形状/通道问题）。仅用于 A/B。
+ACC_ENGINE_FORCE_ON = os.environ.get("XFLYSIM_ACC_ENGINE_ON") == "1"
+
+# 是否让 PI:GEN 省略 ENGINES= 与 REG= 两个键（默认关，即发 ENGINES=<n>）。
+#
+# 2026-11-30 20:49 决定性现场：站点 engines 有值的三家客户端，PI 原文全部
+# 不带 ENGINES= 键 —— 643 只有 `EQUIPMENT=A320`（单键）；CSN5890 三键；
+# DKH7630 三键。而 engines 恒 null 的三家（SJX110/CPA841/CES5121，都是
+# 自研客户端）PI 都带 `ENGINES=2` 占第 4 槽。相关性 3:3 完全吻合，且
+# 643 单键 EQUIPMENT 就能让站点写入 equipment 与完整 engines，说明站点
+# 对 engines 的入库来自 ACC，PI 里的 ENGINES=<n> 反而会覆盖/干扰它。
+#
+# 与 SWIFT_MODE 的区别：后者同时改 ACC 形状/目标/PI，变量不干净且上次
+# PI 只发一轮就被停、站点查得太早；本开关**只动 PI 的这两个键**，
+# ACC 仍按默认布尔形状、目标仍 @94836、其它一律不动。
+PI_OMIT_ENGINES = (
+    os.environ.get("XFLYSIM_PI_NO_ENGINES") == "1" and not SWIFT_MODE
+)
+
+# 是否在桥还没送来真实部件数据时跳过「最小全量占位 ACC」（默认关，即发）。
+#
+# 2026-11-30 21:00 现场：上线瞬间先发两条
+#   `{"config":{"engines":{"1":false,"2":false},"is_full_data":true}}`
+# （只有 engines + is_full_data 两键，lights/onGround 全无），随后同一秒才发
+# 带齐七键的真值全量。但站点最终存下的是**占位值**：engines/lights/onGround
+# 三个字段全停在初值，只有 flapsPct/gearDown 被后续真值覆盖。即占位那条
+# 把站点字段钉死了，真值的对象形状 engines 覆盖不上去。
+# 对照 643（swift，站点三个字段全对）：它从不发占位，第一条就是真值全量。
+# 打开后：没有真实部件帧时一条 ACC 都不发（PI 照常），等桥的真值到达再发，
+# 让站点第一次写入的就是正确值。仅用于 A/B 诊断，默认关闭。
+ACC_NO_PLACEHOLDER = (
+    os.environ.get("XFLYSIM_ACC_NO_PLACEHOLDER") == "1" and not SWIFT_MODE
+)
 
 # 我们声明的客户端能力（CAPS 应答）。ACCONFIG 是 ACC 的前提：
 # swift/vPilot 系只有在对方声明 ACCONFIG=1 时才给它发机模配置。
@@ -130,8 +298,8 @@ class FsdSession:
 
         # 服务器不一定支持 ^ / #SB VI；收到 004 Syntax error 时按最近发送的
         # 报文类型自动关闭，避免 5Hz 错误刷屏。
-        self._visual_pos_disabled = False
-        self._interim_pos_disabled = False
+        self._visual_pos_disabled = NO_VISUAL_POS
+        self._interim_pos_disabled = NO_VISUAL_POS
         self._last_visual_sent = 0.0
         self._last_interim_sent = 0.0
         self._last_syntax_log_at = 0.0
@@ -215,14 +383,27 @@ class FsdSession:
         self._last_pi_sent = 0.0
         self._last_pi_audit = ""
         # 新连接重新探测（服务器可能不同）
-        self._visual_pos_disabled = False
-        self._interim_pos_disabled = False
+        self._visual_pos_disabled = NO_VISUAL_POS
+        self._interim_pos_disabled = NO_VISUAL_POS
         self._last_visual_sent = 0.0
         self._last_interim_sent = 0.0
         self._last_syntax_log_at = 0.0
-        self._send(pk.add_pilot(self.callsign, self.cid, self.credential,
-                                pk.NETWORK_RATING, pk.PROTOCOL_REVISION,
-                                self.simulator_type, self.real_name))
+        if LOGIN_SWIFT_STYLE:
+            # 对齐同账号 swift 643 的登录包（protocol=1/simtype=11/空名）。
+            # 只影响登录包本身，位置/PI/ACC 仍按原逻辑上报。
+            self._log("[fsd] login swift-style proto=1 simtype=11")
+            self._send(pk.add_pilot(self.callsign, self.cid, self.credential,
+                                    pk.NETWORK_RATING, SWIFT_LOGIN_PROTOCOL,
+                                    SWIFT_LOGIN_SIMTYPE, "",
+                                    omit_real_name=True))
+        else:
+            simtype = (int(LOGIN_SIMTYPE_OVERRIDE) if LOGIN_SIMTYPE_OVERRIDE.isdigit()
+                       else self.simulator_type)
+            if simtype != self.simulator_type:
+                self._log(f"[fsd] login simtype override {self.simulator_type} -> {simtype}")
+            self._send(pk.add_pilot(self.callsign, self.cid, self.credential,
+                                    pk.NETWORK_RATING, pk.PROTOCOL_REVISION,
+                                    simtype, self.real_name))
 
     def start_reporting(self) -> None:
         self._set_state(STATE_ONLINE)
@@ -230,8 +411,11 @@ class FsdSession:
         # 与 PI/ACC 的首包调度相互独立；重连路径必须走这里。
         if self.on_online:
             self.on_online()
-        # 2 秒后再发首轮 PI/ACC（此时服务器多半已完成登录），随后按退避重发
-        self._info_next_at = time.monotonic() + ACFG_INFO_RETRY_DELAYS[0]
+        # 2 秒后再发首轮 PI/ACC（此时服务器多半已完成登录），随后按退避重发。
+        # SWIFT_EXACT：swift 不主动推 PI/ACC，设为极大值让循环不再触发，
+        # 只保留对 PIR / {"request":"full"} 的应答。
+        self._info_next_at = (time.monotonic() + 1e9 if SWIFT_EXACT
+                              else time.monotonic() + ACFG_INFO_RETRY_DELAYS[0])
         self._reporter = threading.Thread(
             target=self._report_loop, name="fsd-reporter", daemon=True)
         self._reporter.start()
@@ -333,7 +517,10 @@ class FsdSession:
             airline = airline_from_callsign(self.callsign)
         line = pk.plane_info(self.callsign, to, self.aircraft_icao,
                              airline, self._effective_livery(),
-                             self.registration, self.engines)
+                             self.registration, self.engines,
+                             swift_mode=SWIFT_MODE,
+                             omit_engines=PI_OMIT_ENGINES,
+                             equipment_only=CLONE_643)
         self._audit_pi(line)
         return line
 
@@ -348,7 +535,9 @@ class FsdSession:
             return
         self._last_pi_audit = body
         pairs = [kv for kv in body.split(":") if "=" in kv]
-        missing = [k for k in ("EQUIPMENT", "AIRLINE", "LIVERY", "ENGINES")
+        expected = ("EQUIPMENT", "AIRLINE", "LIVERY") if SWIFT_MODE else (
+            "EQUIPMENT", "AIRLINE", "LIVERY", "ENGINES")
+        missing = [k for k in expected
                    if not any(p.startswith(k + "=") for p in pairs)]
         # `ENGINES=0` 虽然保住了槽位，但站点仍按 null/0 显示 —— 自检必须
         # 如实报出来，否则日志看着"四字段齐全"，问题被掩盖。
@@ -412,6 +601,10 @@ class FsdSession:
         `@94836` 广播地址——切换机模后才能让服务器把 equipment 更新过来
         （否则会一直停在登录时的旧机型）。
         """
+        if SWIFT_EXACT:
+            # swift 从不主动推 PI；equipment 靠对采集器 PIR 的应答
+            # （send_plane_info）写入，那条路径不受影响。
+            return
         self._send(self._pi_line(to))
         if to.upper() == "SERVER":
             self._send(self._pi_line(ACFG_BROADCAST_TO))
@@ -470,7 +663,8 @@ class FsdSession:
         self._lon = lon
         self._alt_ft = alt_true_ft
         self._gs_kt = gs_kt
-        self._pbh = pk.encode_pbh(pitch_deg, bank_deg, heading_deg, on_ground)
+        self._pbh = pk.encode_pbh(pitch_deg, bank_deg, heading_deg, on_ground,
+                                  flat_on_ground=PBH_FLAT_ON_GROUND)
         self._corr_ft = corr_ft
         self._xpdr_mode = xpdr_mode
         self._squawk = squawk
@@ -597,7 +791,8 @@ class FsdSession:
     )
 
     @staticmethod
-    def _acfg_swift_shape(cfg: dict, engine_count: int = 0) -> dict:
+    def _acfg_swift_shape(cfg: dict, engine_count: int = 0,
+                          swift_mode: bool = False) -> dict:
         """ACC 的线上形状：服务器严格白名单里的七个顶层键。
 
         权威格式就是 VATSIM ACC 文档那七个键，swift 与 vPilot 都只发这些；
@@ -622,8 +817,31 @@ class FsdSession:
                 out["engines"] = engine_mask(n)
         lights = out.get("lights")
         if isinstance(lights, dict):
-            out["lights"] = {k: v for k, v in lights.items()
-                             if k in SERVER_LIGHT_KEYS}
+            # 六灯**整组**输出（缺的补 False）。swift 的 toJson() 永远带全六灯，
+            # 严格解析的服务端见到缺灯的 config 会整块不采纳 —— 表现就是
+            # "engines 也一起 null、flapsPct 一直是 0"，比多报一个 False 糟得多。
+            out["lights"] = {k: bool(lights.get(k, False))
+                             for k in SERVER_LIGHT_KEYS}
+        eng = out.get("engines")
+        if ACC_ENGINE_FORCE_ON and isinstance(eng, dict) and eng:
+            # A/B：服务器疑似把"全 false 掩码"当无效引擎 → 站点写 null。
+            # 对齐站点上所有 engines 有值客户端的 {"on":true} 形状。
+            out["engines"] = {
+                str(k): ({"on": True} if ACC_ENGINE_OBJECT_SHAPE or swift_mode
+                         else True)
+                for k in eng
+            }
+        elif (isinstance(eng, dict) and eng and not swift_mode
+                and not ACC_ENGINE_OBJECT_SHAPE):
+            # 默认按 VATSIM ACC 规范把值压成布尔（`{"1": true}`）。
+            # swift_mode / XFLYSIM_ACC_ENGINE_OBJ=1 时保留对象形状
+            # `{"1": {"on": true}}` —— 与同场 643 / DKH7630 / CSN5890 的
+            # 线上报文一致（它们的站点 engines 都有值），仅用于 A/B 诊断。
+            out["engines"] = {
+                str(k): bool(v.get("on", v.get("running", False))
+                             if isinstance(v, dict) else v)
+                for k, v in eng.items()
+            }
         return out
 
     @staticmethod
@@ -643,47 +861,59 @@ class FsdSession:
         return out
 
     def notify_aircraft_parts(self, parts: Optional[dict]) -> None:
-        """飞行数据中的机模部件变化 → 增量 ACC 上报（$CQ:@94836）。
+        """飞行数据中的机模部件变化 → 全量 ACC 上报（$CQ:@94836）。
 
-        与 swift sendIncrementalAircraftConfig() 对应：先比较、再令牌桶限速、
-        只发变化字段，末次值作为增量基准。规范化后比较/发送，NaN 帧不产生上报。"""
+        与 swift 的**观测行为**对齐（2026-11-30 从同一服务器抓到的对端报文）：
+        engines 能被站点读到的客户端，每帧发的都是 `is_full_data:true` 的
+        **完整七键** config，而不是"只带变化字段"的差分。
+
+        原因是服务端按白名单严格解析，**缺键和多键一样会让整块 aircraft
+        部件区停在旧值**：差分报文一旦少 `lights` / `flaps_pct`，站点那块就
+        永远不更新（历史表现正是"engines 恒 null，flapsPct 一直是 0"）。
+
+        变更检测仍按原始 parts 做（没变化不发），但发出去的一定是全量：
+        状态由 `_acfg_full` 累积，任何一帧都不会把已知字段冲成缺省。
+        """
         if not parts or not self._link.connected or self.state != STATE_ONLINE:
+            return
+        if SWIFT_EXACT:
+            # 只更新内部最新状态供应答使用，不主动广播 ACC。
+            norm = self._norm_parts(parts)
+            if norm and norm != self._acfg_last_sent:
+                state = dict(self._acfg_full or {})
+                state.update(norm)
+                self._acfg_last_sent = norm
+                self._acfg_full = state
             return
         norm = self._norm_parts(parts)
         if not norm or norm == self._acfg_last_sent:
             return
         if not self._acfg_take_token():
             return
-        prev = self._acfg_last_sent or {}
-        diff = {k: v for k, v in norm.items() if prev.get(k) != v}
-        # 增量 ACC 也必须带 engines（站点只认这个键）。但"引擎状态没变"
-        # 不能变成"全关"：把上次已发的真实状态填进来，既让站点持续看到
-        # engines，又不会把对端 AI 的引擎错画成关车。
-        if not isinstance(diff.get("engines"), dict) or not diff["engines"]:
-            last_eng = prev.get("engines")
+        state = dict(self._acfg_full or {})
+        state.update(norm)
+        # 引擎状态没变时沿用上一次的**真实**状态：既保证全量里 engines
+        # 永远存在，又不会把对端 AI 的引擎错画成关车。
+        eng = state.get("engines")
+        if not isinstance(eng, dict) or not eng:
+            last_eng = (self._acfg_full or {}).get("engines")
             if isinstance(last_eng, dict) and last_eng:
-                diff["engines"] = dict(last_eng)
-        if not diff:
-            return
+                state["engines"] = dict(last_eng)
+        first_parts_frame = self._acfg_last_sent is None
+        self._acfg_last_sent = norm
+        self._acfg_full = state
+        full = dict(state)
+        full["is_full_data"] = True
         payload = self._acfg_dump(
-            {"config": self._acfg_swift_shape(diff, self._ensure_engines())})
+            {"config": self._acfg_swift_shape(full, self._ensure_engines(), SWIFT_MODE)})
         if payload is None:
             return
         # 第 ② 级诊断：组装后的 ACC JSON（与插件 raw/anim 日志对照）
-        self._log(f"[parts] acc json: {payload} is_full_data=false")
-        first_parts_frame = self._acfg_last_sent is None
-        self._acfg_last_sent = norm
-        self._acfg_full = norm
-        # 增量也发给 SERVER（原来只发 @94836 广播）。站点 `aircraft` 的几个
-        # 部件字段是**活数据**（实测 CSC2494 的 flapsPct 几分钟内 20→80），
-        # 说明采集端吃的是增量流；我们过去把 SERVER 通道只留给 60s 一次的全量，
-        # 一旦服务端只把增量并进玩家记录，站点就永远看不到任何变化。
+        self._log(f"[parts] acc json: {payload} is_full_data=true")
         self._send_acc(payload, granted=True)   # 令牌已在上面扣过
         if first_parts_frame:
-            # 首帧部件到达：立即向 SERVER 补一条全量（站点 aircraft.engines
-            # 的唯一来源，见 ACFG_SERVER_TARGET）。否则要等重发调度走到下一
-            # 个点（最长 60s），期间站点 engines 一直是 null —— 正是
-            # "engines 显示 null" 的最后一条残余路径。
+            # 首帧部件到达：站点此时还没有任何 engines，立即再补一条同形状的
+            # 全量，不等下一次 60s 重播。
             self._broadcast_full_aircraft_config()
 
     def _send_acc(self, payload: str, granted: Optional[bool] = None) -> None:
@@ -698,37 +928,108 @@ class FsdSession:
         """
         granted = self._acfg_take_token() if granted is None else granted
         for target in self._acfg_targets():
+            # SERVER / atis_collector 是站点字段的两个候选通道，令牌不足也发；
+            # 广播地址那条错过还能靠下一条增量补。
+            priority = target == ACFG_SERVER_TARGET or (
+                ACC_SEND_TO_ATIS and target == ACFG_ATIS_TARGET)
             if target == ACFG_SERVER_TARGET:
-                # SERVER 那条令牌不足也发：它是站点四个部件字段的唯一通道。
                 self._last_acc_server_sent = time.monotonic()
                 self._last_acc_payload = payload
-            elif not granted:
+            if not granted and not priority:
                 continue
             self._send(pk.aircraft_config(self.callsign, target, payload))
 
+        # 伴随一条「嵌套 engines」形状（A/B，默认开，`XFLYSIM_ACC_NEST=0` 关）。
+        #
+        # 2026-11-30 18:12 现场：站点在**同一秒**吃到了我们的 ACC ——
+        # `flapsPct=25`、`gearDown=true` 与我们发的完全一致，但 `engines` 仍是
+        # null。同一个 config 里两个键被采纳、一个不被采纳，说明不是整条被丢，
+        # 而是服务器**按自己的 schema 取 engines**；而本站服务端实现
+        # （`pyfsd/define/aircraft_config.py` 的模块注释）把线上形状写成
+        # `{"config": {"aircraft": {"engines": …}}}` —— 嵌套那一层才是它找的位置。
+        #
+        # 为什么单独发一条而不是塞进主报文：主报文（七个扁平键）已经被证明能
+        # 落到站点（flaps/gear 有值）。如果服务器对白名单外的键是"整条丢弃"，
+        # 只丢这条伴随报文，主报文的部件不受影响；如果它忽略未知键，这条就
+        # 顺手把 engines 补上。两种情况都不会把已经好的部件弄坏。
+        nested = self._acfg_nested_payload(payload)
+        if nested:
+            for target in self._acfg_targets():
+                self._send(pk.aircraft_config(self.callsign, target, nested))
+
+    @staticmethod
+    def _acfg_nested_payload(payload: str) -> Optional[str]:
+        """把扁平 config 复制成「嵌套 engines」形状，作为伴随报文。
+
+        `{"config":{"engines":…}}` → `{"config":{…,"aircraft":{"engines":…}}}`，
+        其余键原样保留（这样即便服务器只认这一条，部件也不会丢）。关闭方式：
+        `XFLYSIM_ACC_NEST=0`。
+        """
+        if not ACC_NEST_ENGINES:
+            return None
+        try:
+            obj = json.loads(payload)
+        except (TypeError, ValueError):
+            return None
+        cfg = obj.get("config") if isinstance(obj, dict) else None
+        if not isinstance(cfg, dict):
+            return None
+        eng = cfg.get("engines")
+        if not isinstance(eng, dict) or not eng:
+            return None
+        probe = dict(cfg)
+        if ACC_NEST_ONLY:
+            # 保持键数仍为 7：用嵌套键取代扁平键，而不是追加白名单外的键。
+            probe.pop("engines", None)
+        probe["aircraft"] = {"engines": eng}
+        nested = FsdSession._acfg_dump({"config": probe})
+        return nested if nested and nested != payload else None
+
     def _send_full_aircraft_config(self, to: str) -> None:
-        """对端请求全量（{"request":"full"}）→ 应答完整配置（is_full_data=true）。"""
+        """对端请求全量（{"request":"full"}）→ 应答完整配置（is_full_data=true）。
+
+        七键一律补齐：swift 的 `toJson()` 永远带全七键（含六灯整组），服务端
+        见到缺键 config 会整块不采纳 —— 缺 `lights` 会让 engines 一起变 null。
+        """
         if not self._acfg_full:
             return
         full = dict(self._acfg_full)
+        for key in self.ACFG_CONFIG_KEYS:
+            if key not in full or full[key] is None:
+                if key == "lights":
+                    full[key] = {k: False for k in SERVER_LIGHT_KEYS}
+                elif key == "engines":
+                    continue                    # 交给 engine_count 掩码兜底
+                elif key == "flaps_pct":
+                    full[key] = 0
+                elif key != "is_full_data":
+                    full[key] = False
         full["is_full_data"] = True
         payload = self._acfg_dump(
-            {"config": self._acfg_swift_shape(full, self._ensure_engines())})
+            {"config": self._acfg_swift_shape(full, self._ensure_engines(), SWIFT_MODE)})
         if payload is None:
             return
         self._send(pk.aircraft_config(self.callsign, to, payload))
 
     def _acfg_targets(self) -> tuple[str, ...]:
-        """全量 ACC 的发送目标：广播地址 + 服务器本体。
+        """全量 ACC 的发送目标：广播地址 + 可选 SERVER + 可选采集器本人。
 
-        服务器本体那条是站点 `aircraft.engines` 的关键（见 `ACFG_SERVER_TARGET`
-        的说明）；被服务器拒绝（004）后自动剔除，只留广播。
+        默认只有 `@94836` 广播；`XFLYSIM_ACC_SERVER=1` 时前置 SERVER（被
+        004 拒绝后自动剔除）；`XFLYSIM_ACC_ATIS=1` 时追加 `atis_collector`
+        本人，用于验证站点是否只采纳发给采集器的点对点 ACC。
         """
-        if self._acfg_server_ok:
+        targets = [ACFG_BROADCAST_TO]
+        if ACC_SEND_TO_SERVER and self._acfg_server_ok:
             # SERVER 放前面：令牌桶被增量 ACC 吃紧时，先保证站点 engines
             # 的唯一来源发出去；广播地址那条错过还能靠下一条增量补。
-            return (ACFG_SERVER_TARGET, ACFG_BROADCAST_TO)
-        return (ACFG_BROADCAST_TO,)
+            targets.insert(0, ACFG_SERVER_TARGET)
+        if ACC_SEND_TO_ATIS:
+            # 采集器本人：A/B 验证它是否只采纳发给自己的点对点 ACC。
+            targets.append(ACFG_ATIS_TARGET)
+        if ACFG_PEER_TARGET:
+            # 点对点真实客户端：A/B 验证站点是否只采纳客户端间 ACC 流。
+            targets.append(ACFG_PEER_TARGET)
+        return tuple(targets)
 
     # ---------- 接收 ----------
 
@@ -741,7 +1042,8 @@ class FsdSession:
         if (self.state == STATE_ONLINE and not self._info_acked
                 and p.kind in ("#TM", "#SB", "#DL", "#AP", "#DA")):
             self._info_acked = True
-            self._info_next_at = 0.0
+            if not SWIFT_EXACT:
+                self._info_next_at = 0.0
             self._info_retries = len(ACFG_INFO_RETRY_DELAYS)
 
         if p.kind == "$ZC":
@@ -808,6 +1110,13 @@ class FsdSession:
                     # 服务器采集器无法据此更新 aircraft 段 —— 补一条
                     # PI:GEN 到同一目标，四字段才不会停在 null。
                     self._send(self._pi_line(p.from_))
+                if (ACC_ON_PIR and p.type == "PIR" and p.from_
+                        and is_pi_collector(p.from_)):
+                    # 采集器来问身份 → 顺手把全量部件（含 engines）点对点
+                    # 回给它。它只发 PIR、从不问 ACC，这是它拿到部件的唯一
+                    # 机会；swift 同场 engines 有值就是这么送到的。
+                    self._send_full_aircraft_config(p.from_)
+                    self._log(f"[parts] ACC -> collector {p.from_} on PIR")
             elif p.type in ("PI", "FSIPI"):
                 if self.on_plane_info_received:
                     self.on_plane_info_received(p.from_, p.type, p.flds, p.raw)
@@ -973,6 +1282,9 @@ class FsdSession:
         登录（#AP）与首条 PI/ACC 几乎同时发出，服务器在会话就绪前可能丢弃；
         位置 @ 每 5s 有包所以正常，但 equipment/gear/lights 会一直是 null。
         """
+        if SWIFT_EXACT:
+            # swift 从不主动推 PI/ACC，只应答请求。跳过整段主动重播。
+            return
         self.send_aircraft_info()
         # 004 降级后的自愈重探：到点重新打开 SERVER 通道再试一次。
         # 若服务器真的不支持，下一轮 004 会再次降级（约 1 次/分钟），
@@ -1005,6 +1317,11 @@ class FsdSession:
         # 站点 engines 自然恒 null。没有部件帧时也要发一条最小全量
         # （至少含 engines 掩码），真值等下一帧部件到达再覆盖。
         full = dict(self._acfg_full or {})
+        if ACC_NO_PLACEHOLDER and not full:
+            # 桥还没给真实部件数据：跳过占位全量（它会把站点的
+            # engines/lights/onGround 钉死成初值，真值反而覆盖不上去）。
+            # PI 已在 _resend_aircraft_info 里照常发出，身份字段不受影响。
+            return
         full["is_full_data"] = True       # 重播必须整块覆盖，不能当增量
         if not full.get("engines"):
             mask = self._engine_mask_or_none()
@@ -1015,7 +1332,7 @@ class FsdSession:
                 #（服务器照抄进站点，反而把已存的引擎状态冲成 null）。
                 full.pop("engines", None)
         payload = self._acfg_dump(
-            {"config": self._acfg_swift_shape(full, self._ensure_engines())})
+            {"config": self._acfg_swift_shape(full, self._ensure_engines(), SWIFT_MODE)})
         if payload is None:
             return
         self._send_acc(payload)

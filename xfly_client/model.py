@@ -195,6 +195,10 @@ class NetworkModel:
         self._pl_first_seen: dict[str, float] = {}  # 玩家首次出现（在线时长）
         self._model_req_at: dict[str, float] = {}   # 远程机型 PIR 请求节流
         self._parts_req_at: dict[str, float] = {}   # 远端全量 ACC 请求节流
+        # $ER 文案去重表（同文案 20s 内只显示一次）。曾经漏初始化：任何一次
+        # 服务器错误都会抛 `'NetworkModel' object has no attribute '_err_dedupe'`，
+        # 把真正的错误文案吞掉（2026-11-30 日志 15:49:54 实测）。
+        self._err_dedupe: dict[str, float] = {}
 
         self.fsd: Optional[FsdSession] = None
         # 插件客户端可注入共享实例（应用级监听插件上线，生命周期由调用方管理）

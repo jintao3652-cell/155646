@@ -101,7 +101,7 @@ def _qfloor(v: float) -> int:
 
 
 def encode_pbh(pitch_deg: float, bank_deg: float, heading_deg: float,
-               on_ground: bool = False) -> int:
+               on_ground: bool = False, flat_on_ground: bool = False) -> int:
     """PBH 编码（逐项对齐 swift `core/fsd/pbh.h::packPBH`）。
 
     - pitch = qFloor(pitch * -256/90)    （10bit 有符号，乘 -1 反转）
@@ -122,6 +122,14 @@ def encode_pbh(pitch_deg: float, bank_deg: float, heading_deg: float,
     swift 注释也说明了为什么用 `*-1` 而不是按位取反 `~`：
     用 `~` 会让 0 变成 -1（地面上出现过大量 -1 的 PB 值），vPilot 同样用 `*-1`。
     """
+    if flat_on_ground and on_ground:
+        # A/B 诊断：地面时强制 pitch/bank=0，对齐同账号 swift 643 的
+        # PBH=0x003FF6AA（pitch 字段=0，高位全 0）。我们的桥在地面仍报
+        # pitch=0.4°，编码成 p=-1 → 占满 bit22-31 → PBH=0xFFC006AA
+        # 作为有符号 int32 为负（-4192598），疑似被服务器判非法位置包、
+        # 连带丢弃整个动态会话（坐标 null + ACC 的 engines/lights/onGround）。
+        pitch_deg = 0.0
+        bank_deg = 0.0
     p = _qfloor(pitch_deg * -256.0 / 90.0)
     b = _qfloor(bank_deg * -512.0 / 180.0)
     h = int(heading_deg * 1024.0 / 360.0)
@@ -170,7 +178,16 @@ def add_pilot(callsign: str, cid: str, password: str,
               network_rating: int = NETWORK_RATING,
               protocol_revision: int = PROTOCOL_REVISION,
               simulator_type: int = SIM_TYPE_XP11,
-              real_name: str = "") -> str:
+              real_name: str = "", omit_real_name: bool = False) -> str:
+    """登录包 #AP。
+
+    ``omit_real_name`` 用于逐字节对齐 swift 643：它的包以 simtype 结尾
+    （``#AP643:SERVER:c:pw:1:1:11``），没有空 real_name 那一段冒号。
+    默认关，保持原有 ``:real_name`` 尾字段。
+    """
+    if omit_real_name:
+        return (f"#AP{callsign}:SERVER:{cid}:{password}:{network_rating}:"
+                f"{protocol_revision}:{simulator_type}")
     return (f"#AP{callsign}:SERVER:{cid}:{password}:{network_rating}:"
             f"{protocol_revision}:{simulator_type}:{real_name}")
 
@@ -231,7 +248,9 @@ def plane_info_request_fsi(callsign: str, to: str) -> str:
 
 def plane_info(callsign: str, to: str, equipment: str, airline: str = "",
                livery: str = "", registration: str = "",
-               engines: int = 0) -> str:
+               engines: int = 0, swift_mode: bool = False,
+               omit_engines: bool = False,
+               equipment_only: bool = False) -> str:
     """机型信息（PI:GEN）。
 
 ## `LIVERY` 必须用 swift 格式，不能塞尾号
@@ -294,7 +313,8 @@ LIVERY 槽、REG 顶到第 4 槽 → engines 恒 null。缺 EQUIPMENT 的残缺 
     lv0 = (livery or "").strip()
     # 返回空串 → FsdSession._send 会跳过，不产生任何报文；
     # 保留站点上一条正确记录，比发一条残缺 PI 覆盖它安全得多。
-    if not eq0 or not lv0:
+    # equipment_only 模式例外：严格克隆 643 的单键 PI 本就没有 LIVERY。
+    if not eq0 or (not lv0 and not equipment_only):
         return ""
     tail = registration or ""
     parts = ["#SB" + callsign + ":" + to + ":PI:GEN"]
@@ -305,6 +325,12 @@ LIVERY 槽、REG 顶到第 4 槽 → engines 恒 null。缺 EQUIPMENT 的残缺 
     eq = (equipment or "").strip()
     if eq:
         parts.append(f"EQUIPMENT={eq}")
+    if equipment_only:
+        # 严格单键 PI：只有 EQUIPMENT，与同账号 swift 643 的
+        # `PI:GEN:EQUIPMENT=A320` 逐字节一致。用于完整克隆诊断（默认关）。
+        # 643 站点 airline/livery 为 null 但 engines 有值 —— 用它验证
+        # "登录类型 + PI 形态"是否就是服务器分支解析 ACC 的开关。
+        return ":".join(parts)
     if airline:
         parts.append(f"AIRLINE={airline}")
     # LIVERY **只放 swift 格式的 A<id>**，绝不放尾号（见上方说明）。
@@ -313,6 +339,13 @@ LIVERY 槽、REG 顶到第 4 槽 → engines 恒 null。缺 EQUIPMENT 的残缺 
     lv = (livery or "").strip()
     if lv:
         parts.append(f"LIVERY={lv}")
+    if swift_mode or omit_engines:
+        # 与同场 643 / CSN5890 / DKH7630 的 PI 逐字节对齐：只发
+        # EQUIPMENT/AIRLINE/LIVERY，没有 ENGINES=、也没有 REG=。
+        # 2026-11-30 20:49 决定性证据：这三家站点 engines 都有值，
+        # 而它们 PI 都不带 ENGINES=；带 ENGINES=2 的自研客户端 engines 恒 null。
+        # 仅用于 A/B 诊断，默认关闭。
+        return ":".join(parts)
     # ENGINES 必须在 REG 之前（见上，服务器按位置取第 4 项）。
     # ⚠️ **台数未知时也要发 `ENGINES=0`，不能整键省略**：省略会让 REG
     # 顶进第 4 槽，站点 engines 恒 null。0 在本协议里就是"未知"的约定值，

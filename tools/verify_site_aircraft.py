@@ -63,9 +63,14 @@ RE_REPORT = re.compile(r"\[report\] (?P<cs>\S+) PI (?P<rest>.+)$")
 # 没有 `[report]` 摘要行。只认摘要行会把「本机发了」误判成「本机没发」。
 RE_PI_RAW = re.compile(
     r">\s*#SB(?P<cs>[A-Za-z0-9_]+):[^:]*:PI:GEN:(?P<rest>.+)$")
-# engines 的唯一来源是发往 SERVER 的全量 ACC，不是 PI 的 ENGINES= 占位。
-RE_ACC_RAW = re.compile(r":SERVER:ACC:(\{.*\})\s*$")
-RE_ACC_SENT = re.compile(r"\[parts\] full ACC -> SERVER（engines=(\d+)")
+# engines 的唯一来源是 ACC（`$CQ…:ACC`），不是 PI 的 ENGINES= 占位。
+#
+# 目标要看三种：`SERVER`（旧实现）、`@94836`（swift 同构的默认目标）、
+# 以及对端呼号（`{"request":"full"}` 那种不是 config，下面会跳过）。
+# 旧正则写死 `:SERVER:ACF`，2026-11-30 客户端改成只发广播后，本工具立刻把
+# "本机已发" 误判成 "本机没发" —— engines 明明在日志里。
+RE_ACC_RAW = re.compile(r"([A-Za-z0-9_@]+):([A-Za-z0-9_@]+):ACC:(\{.*\})\s*$")
+RE_ACC_SENT = re.compile(r"\[parts\].*?engines=(\d+)")
 FIELDS = ("equipment", "airline", "livery", "engines")
 
 # 服务器对 ACC 的 config 按白名单严格解析：多一个未知键整条丢弃、且不回 $ER
@@ -141,17 +146,31 @@ def _log_dirs() -> list[str]:
         dirs.append(env)
     dirs.append(os.path.join(ROOT, "logs"))
     # 脚本可能在仓库里跑（<repo>/tools/…），也可能被随包发到
-    # <包根>/tools/…，所以兄弟目录都扫一遍，最后按 mtime 取最新。
-    for pat in (os.path.join(ROOT, "*", "logs"),
-                os.path.join(os.path.dirname(ROOT), "*", "logs")):
-        dirs.extend(sorted(glob.glob(pat)))
+    # <包根>/tools/…。发布包在 `G:\XFlySim-Client\打包\client-<ver>\logs\`
+    # —— 比仓库深一层，`<dir>/*/logs` 这种单层 glob 扫不到，于是会退回
+    # 仓库里几天前的旧日志（2026-11-30 现场就这么又踩了一次）。
+    # 改成限深递归，确保 `打包\client-0.0.2\logs` 这种两层目录被覆盖。
+    seen: set[str] = set()
+    for base in (ROOT, os.path.dirname(ROOT)):
+        for depth in (1, 2, 3):
+            pat = os.path.join(base, *(["*"] * depth), "logs")
+            for d in sorted(glob.glob(pat)):
+                if d not in seen:
+                    seen.add(d)
+                    dirs.append(d)
     return dirs
 
 
 def latest_log() -> str:
-    """按修改时间取最新的一份客户端日志（不是按文件名排序）。"""
+    """按修改时间取最新的一份客户端日志（不是按文件名排序）。
+
+    `XFLYSIM_LOG_DIR` 一旦设置就**只**用该目录 —— 它是"人工指定取证对象"，
+    不能被仓库/发布包的自动发现盖掉（测试与复盘都靠它）。
+    """
+    env = os.environ.get("XFLYSIM_LOG_DIR")
+    dirs = [env] if env else _log_dirs()
     cands: list[tuple[float, str]] = []
-    for d in _log_dirs():
+    for d in dirs:
         if not os.path.isdir(d):
             continue
         for p in glob.glob(os.path.join(d, "xflysim-*.log")):
@@ -176,11 +195,17 @@ def read_local(path: str, callsign: str = "") -> dict:
             # ACC 通道（engines 真值）—— 与呼号无关，两类日志都记录一遍
             rm = RE_ACC_RAW.search(stripped)
             if rm:
-                n = engines_from_acc_json(rm.group(1))
-                if n > 0 or "acc_engines" not in out:
-                    out["acc_engines"] = n
+                payload = rm.group(3)
+                # `{"request":"full"}` 是我们向对端要配置的请求，不是 config
+                if '"config"' in payload:
+                    n = engines_from_acc_json(payload)
+                    out["acc_target"] = rm.group(2)
+                    # 以最后一条为界面展示依据；engines 台数保留最近一次非零，
+                    # 免得末尾一条"最小全量"（只有台数占位）把结论打回未知。
+                    if n > 0 or "acc_engines" not in out:
+                        out["acc_engines"] = n
                     out["acc_raw"] = stripped
-                    out["acc_cfg_keys"] = acc_cfg_audit(rm.group(1))
+                    out["acc_cfg_keys"] = acc_cfg_audit(payload)
             sm = RE_ACC_SENT.search(stripped)
             if sm:
                 out["acc_sent_server"] = True
@@ -345,7 +370,8 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
     elif local.get("acc_audit_raw"):
         print(f"[ACC ] {local['acc_audit_raw']}")
     elif acc_n <= 0:
-        print("[ACC ] 日志里没有 `> $CQ…:SERVER:ACC:{…}` —— engines 的唯一通道未发出")
+        print("[ACC ] 日志里没有 `> $CQ…:ACC:{\"config\":…}`（含 @94836 广播）"
+              " —— engines 的唯一通道未发出")
     audit = local.get("acc_cfg_keys") or {}
     extra = list(audit.get("extra") or [])
     extra += [f"lights.{k}" for k in (audit.get("extra_lights") or [])]
@@ -364,10 +390,10 @@ def print_table(local: dict, site: dict | None, callsign: str) -> int:
               "整块覆盖，必须杜绝。")
     elif sa.get("engines") in (None, "", {}):
         if acc_n <= 0:
-            print("结论：本机没有把全量 ACC 发到 SERVER —— engines 的唯一通道"
-                  "缺席。检查 `[parts] full ACC -> SERVER` 与 "
-                  "`服务器不接受直发 SERVER 的 ACC`；PI 的 ENGINES= 只是占位，"
-                  "服务器忽略它。")
+            print("结论：本机没有把带 config 的 ACC 发出去（默认目标 @94836，"
+                  "`XFLYSIM_ACC_SERVER=1` 时才额外发 SERVER）—— engines 的唯一"
+                  "通道缺席。看日志有没有 `[parts] acc json:` 与 "
+                  "`客户端尚未进入 STATE_ONLINE`；PI 的 ENGINES= 只是占位。")
         elif extra:
             print(f"结论：ACC 的 config 里有白名单外的键（{', '.join(extra)}）——"
                   "服务器严格解析、整条丢弃，所以 engines 恒 null，"

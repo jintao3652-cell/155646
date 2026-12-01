@@ -596,7 +596,11 @@ class Api:
                             cfg.real_name, sim_type, keep_roster=keep_roster)
             self._push("log", self._tr(f"[i] 已发送登录请求，呼号 {cfg.callsign}"))
             # 存在已保存的飞行计划 → 连线后自动提交
+            # 诊断开关：XFLYSIM_NO_FLIGHT_PLAN=1 时只发必要登录/身份/部件报文，
+            # 不提交 $FP，用于验证飞行计划是否干扰服务端 aircraft.engines 入库。
             fp = cfg.flight_plan
+            if os.environ.get("XFLYSIM_NO_FLIGHT_PLAN") == "1":
+                fp = None
             if fp and fp.get("dest") and model.fsd:
                 try:
                     time.sleep(1.0)  # 等待服务器完成 #AP 认证

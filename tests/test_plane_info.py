@@ -84,6 +84,47 @@ class TestPlaneInfoEnginesSlot(unittest.TestCase):
             "")
 
 
+class TestSwiftMode(unittest.TestCase):
+    """A/B：逐字节克隆同场 swift/vPilot 客户端的三键 PI。"""
+
+    def test_swift_mode_pi_has_only_three_keys(self):
+        line = packet.plane_info(
+            "SJX110", "atis_collector", "A320", "SJX", "SWIFT_A672",
+            "B-8493", 2, swift_mode=True)
+        self.assertEqual(
+            line,
+            "#SBSJX110:atis_collector:PI:GEN:"
+            "EQUIPMENT=A320:AIRLINE=SJX:LIVERY=SWIFT_A672")
+        self.assertNotIn("ENGINES=", line)
+        self.assertNotIn("REG=", line)
+
+
+class TestOmitEnginesAB(unittest.TestCase):
+    """XFLYSIM_PI_NO_ENGINES=1：PI 只发 EQUIPMENT/AIRLINE/LIVERY。
+
+    2026-11-30 20:49 决定性现场：站点 engines 有值的三家客户端，PI 原文
+    全部不带 ENGINES=；带 ENGINES=2 的自研客户端 engines 恒 null。
+    omit_engines 只改 PI 两键，不动 ACC 形状与目标（与 swift_mode 区别）。
+    """
+
+    def test_omit_engines_drops_both_slots(self):
+        line = packet.plane_info("SJX110", "atis_collector", "A320", "SJX",
+                                 "SWIFT_A672", "B-8493", 2,
+                                 omit_engines=True)
+        self.assertEqual(
+            line,
+            "#SBSJX110:atis_collector:PI:GEN:"
+            "EQUIPMENT=A320:AIRLINE=SJX:LIVERY=SWIFT_A672")
+        self.assertNotIn("ENGINES=", line)
+        self.assertNotIn("REG=", line)
+
+    def test_default_still_carries_engines_slot(self):
+        line = packet.plane_info("SJX110", "SERVER", "A320", "SJX",
+                                 "SWIFT_A672", "B-8493", 2)
+        self.assertIn("ENGINES=2", line)
+        self.assertIn("REG=B-8493", line)
+
+
 class TestCapsResponse(unittest.TestCase):
     def test_caps_declares_acconfig(self):
         """CAPS 必须声明 ACCONFIG=1 —— 不声明对方就不发机模配置，
@@ -96,6 +137,55 @@ class TestCapsResponse(unittest.TestCase):
     def test_caps_accepts_custom_list(self):
         line = packet.caps_response("A1", "B2", ("ACCONFIG=1",))
         self.assertEqual(line, "$CRA1:B2:CAPS:ACCONFIG=1")
+
+
+class TestLoginPacketSwiftStyle(unittest.TestCase):
+    """登录包 protocol/simtype/real_name 对齐同账号 swift 643。"""
+
+    def test_add_pilot_default_matches_ours(self):
+        # 我们默认 protocol=9 / simtype=XP12(16) / 带 real_name
+        line = packet.add_pilot("SJX110", "3090", "pw", 1, 9, 16, "n")
+        self.assertEqual(line, "#APSJX110:SERVER:3090:pw:1:9:16:n")
+
+    def test_add_pilot_swift_style_matches_643(self):
+        # 643: #AP643:SERVER:***:***:1:1:11 —— protocol=1/simtype=11/无尾字段
+        line = packet.add_pilot("643", "3090", "pw", 1, 1, 11, "",
+                                omit_real_name=True)
+        self.assertEqual(line, "#AP643:SERVER:3090:pw:1:1:11")
+        # 以 simtype 结尾，无空 real_name 冒号
+        self.assertTrue(line.endswith(":11"))
+
+
+    def test_plane_info_equipment_only_matches_643(self):
+        # 643 的 PI 原文: PI:GEN:EQUIPMENT=A320 （单键，无 AIRLINE/LIVERY/ENGINES/REG）
+        line = packet.plane_info("643", "SJX110", "A320", "SJX", "SWIFT_A672",
+                                 "B-1234", 2, equipment_only=True)
+        self.assertEqual(line, "#SB643:SJX110:PI:GEN:EQUIPMENT=A320")
+
+    def test_plane_info_equipment_only_no_livery_guard(self):
+        # 单键模式允许 livery 为空（643 就没有 LIVERY）
+        line = packet.plane_info("643", "SJX110", "A320", "", "", "", 0,
+                                 equipment_only=True)
+        self.assertEqual(line, "#SB643:SJX110:PI:GEN:EQUIPMENT=A320")
+
+
+class TestPbhFlatOnGround(unittest.TestCase):
+    """地面 PBH 钳制：pitch/bank 归零 → 高位不溢出符号位。"""
+
+    def test_flat_on_ground_matches_643_pbh(self):
+        # 桥报 pitch=0.4°/bank=0°，地面 on_ground=true，heading=149.8°
+        # 默认编码会因 pitch=-1 占 bit22-31 → 0xFFC006AA（有符号为负）
+        raw = packet.encode_pbh(0.4, 0.0, 149.8, True)
+        self.assertGreater(raw, 2**31)  # 溢出（复现 bug）
+        flat = packet.encode_pbh(0.4, 0.0, 149.8, True, flat_on_ground=True)
+        self.assertLess(flat, 2**31)    # 修复后为正常正数
+        # 与 643 同 heading 的 PBH 高位一致（pitch 字段 0）
+        self.assertEqual((flat >> 22) & 0x3FF, 0)
+
+    def test_flat_does_not_affect_airborne(self):
+        air = packet.encode_pbh(5.0, 2.0, 90.0, False, flat_on_ground=True)
+        plain = packet.encode_pbh(5.0, 2.0, 90.0, False)
+        self.assertEqual(air, plain)  # 空中不受影响
 
 
 if __name__ == "__main__":

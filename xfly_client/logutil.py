@@ -23,11 +23,19 @@ _AP_RE = re.compile(
 )
 # #DP<呼号>:<CID> —— 退出登录也带 CID。
 _DP_RE = re.compile(r"(#DP[^:\r\n]*:)([^:\r\n]+)", re.IGNORECASE)
+# $ZR<呼号>:<目标>:<challenge-response> —— 口令派生值，等同于可重放的凭据。
+_ZR_RE = re.compile(r"(\$ZR[^:\r\n]*:[^:\r\n]*:)([^:\r\n]+)", re.IGNORECASE)
 # 通用 key=value / JSON 键值：cid=12345、"password": "xxx" 等。
 _KV_RE = re.compile(
     r"(?i)(\b(?:cid|clientid|password|passwd|pwd|secret|token|api[_-]?key|"
     r"credential|authorization|auth|cookie)\b[\"']?\s*[:=]\s*)([^\s,;}\]\r\n]+)"
 )
+
+# 单行日志正文上限：超过就截断。远端一条 `#SB`/`#TM` 可以被伪造得极长，
+# 不设上限等于把"日志膨胀/撑爆磁盘"变成可远程触发的动作。
+MAX_LINE_CHARS = 4000
+# 需要转义的控制字符（保留可读性，不用直接删除，便于取证看到原始字节）。
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def redact(text: str) -> str:
@@ -36,7 +44,28 @@ def redact(text: str) -> str:
         return text
     text = _AP_RE.sub(r"\1***\3***\5", text)
     text = _DP_RE.sub(r"\1***", text)
+    text = _ZR_RE.sub(r"\1***", text)
     return _KV_RE.sub(r"\1***", text)
+
+
+def sanitize(text: str, max_chars: int = MAX_LINE_CHARS) -> str:
+    """把任意文本压成**单行、定长**的可落盘内容。
+
+    两个攻击面都在这里堵：
+
+    * **日志注入/伪造**：远程报文（`#TM` 文案、对端呼号、异常消息）里只要带
+      ``\\r\\n``，就能在日志里"凭空多出一行"——伪造时间戳、级别和事件，
+      足以把真实攻击掩盖掉或栽赃。这里把 CR/LF 变成字面 ``\\\\r`` / ``\\\\n``，
+      其余控制字符转成 ``\\\\xNN``，一条消息永远只占一行。
+    * **日志膨胀**：单行超长时截断并标注原长度，避免被一条超长报文撑爆磁盘。
+    """
+    if not text:
+        return text
+    s = str(text).replace("\r\n", "\\n").replace("\r", "\\r").replace("\n", "\\n")
+    s = _CTRL_RE.sub(lambda m: "\\x%02x" % ord(m.group(0)), s)
+    if len(s) > max_chars:
+        s = f"{s[:max_chars]}…(截断，原长 {len(s)} 字符)"
+    return s
 
 
 class RotatingFileWriter:
@@ -262,6 +291,6 @@ def strip_level(text: str) -> tuple[str, str]:
 
 
 def format_log_line(level: str, text: str, ts: str = "") -> str:
-    """落盘/诊断用的一行日志：时间戳 + 级别 + 已脱敏正文。"""
+    """落盘/诊断用的一行日志：时间戳 + 级别 + 已脱敏、已压成单行的正文。"""
     stamp = ts or beijing_clock()
-    return f"{stamp} {tag_level(level, redact(str(text or '')))}"
+    return f"{stamp} {tag_level(level, sanitize(redact(str(text or ''))))}"

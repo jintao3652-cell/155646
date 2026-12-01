@@ -2,9 +2,9 @@ import os
 import tempfile
 import unittest
 
-from xfly_client.logutil import (RotatingFileWriter, classify_level,
-                                 format_log_line, redact, strip_level,
-                                 tag_level)
+from xfly_client.logutil import (MAX_LINE_CHARS, RotatingFileWriter,
+                                 classify_level, format_log_line, redact,
+                                 sanitize, strip_level, tag_level)
 
 
 class TestRedact(unittest.TestCase):
@@ -32,6 +32,37 @@ class TestRedact(unittest.TestCase):
 
     def test_empty_safe(self):
         self.assertEqual(redact(""), "")
+
+    def test_zr_challenge_response_masked(self):
+        """$ZR 是口令派生值，等于可重放的凭据，绝不能落盘。"""
+        out = redact("$ZRSJX110:SERVER:9f2c1d7a4b6e8f0a1b2c3d4e5f607182")
+        self.assertNotIn("9f2c1d7a4b6e8f0a1b2c3d4e5f607182", out)
+        self.assertIn("$ZRSJX110:SERVER:***", out)
+
+
+class TestSanitize(unittest.TestCase):
+    """日志注入 / 日志膨胀：远程报文不能伪造出"新的一行"。"""
+
+    def test_crlf_is_neutralized(self):
+        evil = "< #TMserver:SJX110:hi\r\n19:00:00 [ERROR] [fsd] 账号被管理员锁定"
+        out = sanitize(evil)
+        self.assertNotIn("\r", out)
+        self.assertNotIn("\n", out)
+        self.assertIn("\\n19:00:00 [ERROR]", out)   # 原字节可见，但只有一行
+        self.assertEqual(len(format_log_line("DEBUG", evil, "19:14:37").splitlines()), 1)
+
+    def test_control_chars_escaped(self):
+        self.assertEqual(sanitize("a\x00b\x1bc"), "a\\x00b\\x1bc")
+        # 制表符和中文、emoji 不受影响
+        self.assertEqual(sanitize("正常\t文本 ✅"), "正常\t文本 ✅")
+
+    def test_overlong_line_truncated(self):
+        out = sanitize("A" * (MAX_LINE_CHARS + 500))
+        self.assertLess(len(out), MAX_LINE_CHARS + 40)
+        self.assertIn("截断", out)
+
+    def test_empty_safe(self):
+        self.assertEqual(sanitize(""), "")
 
 
 class TestLogLevels(unittest.TestCase):

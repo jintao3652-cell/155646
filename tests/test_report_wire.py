@@ -1,17 +1,53 @@
-"""上报线序回归：PI 四字段齐全、全量 ACC 同时进服务器、被拒自动降级。
+"""上报线序回归：PI 四字段齐全、ACC 与 swift 同构（全量七键 + 广播）、降级自愈。
 
 这是"站点 JSON 某字段恒 null"这类问题的**线级**防线：不验证服务器怎么想，
-只验证我们真的把四个字段按契约发出去了、并且 ACC 走的是两条通道。
+只验证我们真的把四个字段按契约发出去了、并且 ACC 的字节形状与同一台服务器上
+engines 能被读到的客户端（swift/vPilot 系）一致。
 """
 
+import contextlib
 import json
 import time
 import unittest
 
 from xfly_client.fsd import packet as pk
+from xfly_client.fsd import session as session_mod
 from xfly_client.fsd.session import (
     ACFG_BROADCAST_TO, ACFG_SERVER_TARGET, STATE_ONLINE, FsdSession,
 )
+
+
+@contextlib.contextmanager
+def server_target_enabled():
+    """临时打开 ACC 直发 SERVER 的 A/B 开关（默认关，见 ACC_SEND_TO_SERVER）。"""
+    old = session_mod.ACC_SEND_TO_SERVER
+    session_mod.ACC_SEND_TO_SERVER = True
+    try:
+        yield
+    finally:
+        session_mod.ACC_SEND_TO_SERVER = old
+
+
+@contextlib.contextmanager
+def _acc_on_pir_enabled():
+    """临时打开 PIR 应答附带全量 ACC 的开关。"""
+    old = session_mod.ACC_ON_PIR
+    session_mod.ACC_ON_PIR = True
+    try:
+        yield
+    finally:
+        session_mod.ACC_ON_PIR = old
+
+
+@contextlib.contextmanager
+def atis_target_enabled():
+    """临时打开 ACC 投递给 atis_collector 的 A/B 开关（默认关）。"""
+    old = session_mod.ACC_SEND_TO_ATIS
+    session_mod.ACC_SEND_TO_ATIS = True
+    try:
+        yield
+    finally:
+        session_mod.ACC_SEND_TO_ATIS = old
 
 
 class _FakeLink:
@@ -126,12 +162,13 @@ class TestIdentityFallbackWire(unittest.TestCase):
         self.assertTrue(s._acfg_server_ok, "PI 的 004 不得误伤 ACC 通道")
 
     def test_full_acc_reaches_server_when_tokens_exhausted(self):
-        """令牌桶空时 SERVER 那条也必须发出去（engines 唯一来源）。"""
+        """A/B 下令牌桶空时 SERVER 那条也必须发出去。"""
         s = _session()
         s.engines = 2
         s._acfg_full = {"engines": {"1": {"on": True}}}
         s._acfg_tokens = 0
-        s._broadcast_full_aircraft_config()
+        with server_target_enabled():
+            s._broadcast_full_aircraft_config()
         targets = [ln.split(":")[1] for ln in s._link.sent]
         self.assertIn(ACFG_SERVER_TARGET, targets)
 
@@ -144,6 +181,42 @@ class TestIdentityFallbackWire(unittest.TestCase):
         s._on_line("#SBatis_collector:SJX110:FSIPIR:0")
         self.assertTrue(any(":PI:GEN:" in ln and "EQUIPMENT=A320" in ln
                             for ln in s._link.sent))
+
+    def test_collector_pir_gets_full_acc(self):
+        """采集器 PIR → 除 PI 外必须点对点回一条全量 ACC（含 engines）。
+
+        站点 A321 2026-12-01 11:35：PIR→PI 应答让前三字段有值，但采集器
+        从不问 ACC，部件区全停在默认值。swift 同场 engines 有值说明它在
+        PIR 时把 ACC 一起送了过去。这是这个开关的回归防线。
+        """
+        s = _session()
+        s.aircraft_icao = "A320"
+        s.airline_icao = "A32"
+        s.engines = 2
+        s._acfg_full = {"engines": {"1": {"on": True}, "2": {"on": False}},
+                        "gear_down": True, "on_ground": True, "flaps_pct": 0}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_acc_on_pir_enabled())
+            s._on_line("#SBatis_collector:SJX110:PIR")
+        accs = [ln for ln in s._link.sent if ":ACC:" in ln]
+        self.assertEqual(len(accs), 1, accs)
+        self.assertIn(":atis_collector:ACC:", accs[0])
+        cfg = json.loads(accs[0].split(":ACC:", 1)[1])["config"]
+        self.assertEqual(set(cfg), {
+            "is_full_data", "lights", "engines", "gear_down",
+            "flaps_pct", "on_ground", "spoilers_out"})
+        self.assertTrue(cfg["is_full_data"])
+        self.assertEqual(len(cfg["engines"]), 2)
+
+    def test_non_collector_pir_gets_no_acc(self):
+        """普通玩家问 PIR 不应收到我们的 ACC（只对采集器开放）。"""
+        s = _session()
+        s.engines = 2
+        s._acfg_full = {"engines": {"1": {"on": True}}}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_acc_on_pir_enabled())
+            s._on_line("#SBSJX110:SJX110:PIR")
+        self.assertFalse([ln for ln in s._link.sent if ":ACC:" in ln])
 
     def test_only_collector_pir_is_remembered(self):
         """普通玩家的 PIR 不能顶掉采集器，否则换机型后 PI 发错目标。"""
@@ -165,20 +238,54 @@ class TestFullAccWire(unittest.TestCase):
                         "engines": {"1": {"on": True}, "2": {"on": True}},
                         "gear_down": True}
 
-    def test_full_broadcast_targets_server_and_broadcast(self):
+    def test_full_broadcast_goes_to_broadcast_only_by_default(self):
+        """默认只发 `@94836`：同服务器上 engines 有值的客户端全部如此。"""
         s = _session()
         self._prime(s)
         s._broadcast_full_aircraft_config()
         targets = [line.split(":")[1] for line in s._link.sent]
-        # SERVER 必须在前：令牌桶被增量吃紧时优先保住 engines 的唯一通道
-        self.assertEqual(targets, [ACFG_SERVER_TARGET, ACFG_BROADCAST_TO])
+        self.assertEqual(set(targets), {ACFG_BROADCAST_TO})
+        flat = [ln for ln in s._link.sent if '"aircraft"' not in ln]
+        self.assertEqual(len(flat), 1, "主报文只发一条（嵌套伴随另行统计）")
 
-        cfg = json.loads(s._link.sent[0].split("ACC:", 1)[1])["config"]
+        cfg = json.loads(flat[0].split("ACC:", 1)[1])["config"]
         self.assertIs(cfg["is_full_data"], True)
-        self.assertEqual(cfg["engines"]["1"]["on"], True)
-        # 严格白名单：不得出现 aircraft 副本（服务器会整条丢弃）
+        self.assertEqual(cfg["engines"]["1"], True)
+        # 严格白名单：主报文里不得出现 aircraft 副本
         self.assertNotIn("aircraft", cfg)
         self.assertLessEqual(set(cfg), set(FsdSession.ACFG_CONFIG_KEYS))
+
+    def test_full_broadcast_hits_server_first_when_ab_enabled(self):
+        """A/B：XFLYSIM_ACC_SERVER=1 时 SERVER 在前（令牌吃紧先保 SERVER）。"""
+        s = _session()
+        self._prime(s)
+        with server_target_enabled():
+            s._broadcast_full_aircraft_config()
+        targets = [line.split(":")[1] for line in s._link.sent]
+        # 主报文 + 嵌套 accompany，各自 [SERVER, @94836]
+        self.assertEqual(targets, [ACFG_SERVER_TARGET, ACFG_BROADCAST_TO])
+
+    def test_full_broadcast_reaches_atis_collector_when_ab_enabled(self):
+        """A/B：XFLYSIM_ACC_ATIS=1 时同一份 ACC 也投递给采集器本人。
+
+        站点只对我们回 PI，采集器从没收到过我们的 ACC；对端 engines 有值
+       的报文是点对点发的。打开开关后应同时覆盖广播和采集器两条路，
+       且两份报文的 JSON 字节完全相同（只有收件人不同）。
+        """
+        s = _session()
+        self._prime(s)
+        with atis_target_enabled():
+            s._broadcast_full_aircraft_config()
+        targets = [line.split(":")[1] for line in s._link.sent]
+        self.assertIn(ACFG_BROADCAST_TO, targets)
+        self.assertIn("atis_collector", targets)
+
+        flat = [ln for ln in s._link.sent if '"aircraft"' not in ln]
+        self.assertEqual(len(flat), 2)
+        payloads = {ln.split("ACC:", 1)[1] for ln in flat}
+        self.assertEqual(len(payloads), 1, "两份 ACC 的 JSON 必须逐字节相同")
+        cfg = json.loads(flat[0].split("ACC:", 1)[1])["config"]
+        self.assertEqual(cfg["engines"]["1"], True)
 
     def test_full_broadcast_synthesizes_engines_when_missing(self):
         s = _session()
@@ -186,12 +293,33 @@ class TestFullAccWire(unittest.TestCase):
         s._acfg_full = {"lights": {"beacon_on": True}}   # 桥没给 engines
         s._broadcast_full_aircraft_config()
         cfg = json.loads(s._link.sent[0].split("ACC:", 1)[1])["config"]
-        self.assertEqual(cfg["engines"], {"1": {"on": False}, "2": {"on": False}})
+        self.assertEqual(cfg["engines"], {"1": False, "2": False})
+
+    def test_no_placeholder_skips_empty_full_acc(self):
+        """XFLYSIM_ACC_NO_PLACEHOLDER=1：桥无部件帧时不发占位全量。
+
+        占位报文（只有 engines 全关 + is_full_data）会把站点的
+        engines/lights/onGround 钉死成初值，真值全量随后覆盖不上去。
+        """
+        s = _session()
+        s.engines = 2
+        self.assertIsNone(s._acfg_full)
+        old = session_mod.ACC_NO_PLACEHOLDER
+        try:
+            session_mod.ACC_NO_PLACEHOLDER = True
+            s._broadcast_full_aircraft_config()
+            self.assertEqual(s._link.sent, [], "无部件帧时不应发占位 ACC")
+            # 有真实部件数据时照常发
+            self._prime(s)
+            s._broadcast_full_aircraft_config()
+            self.assertTrue(any(":ACC:" in ln for ln in s._link.sent))
+        finally:
+            session_mod.ACC_NO_PLACEHOLDER = old
 
     def test_full_broadcast_without_parts_frame_still_sends_engines(self):
-        """重连后 `_acfg_full=None`（部件帧还没到）也必须发 SERVER 全量。
+        """重连后 `_acfg_full=None`（部件帧还没到）也必须发一条全量。
 
-        旧实现在这里直接 return：登录后只有 PI 上线、一条 SERVER ACC 都没发，
+        旧实现在这里直接 return：登录后只有 PI 上线、一条 ACC 都没发，
         站点 engines 会一直 null 到下一次 60s 重播（或永远）。
         """
         s = _session()
@@ -200,10 +328,10 @@ class TestFullAccWire(unittest.TestCase):
         s.livery_icao = "SWIFT_A672"
         self.assertIsNone(s._acfg_full)
         s.send_full_aircraft_config()
-        server = [ln for ln in s._link.sent
-                  if ln.startswith("$CQ") and f":{ACFG_SERVER_TARGET}:ACC:" in ln]
-        self.assertTrue(server, "必须有一条发往 SERVER 的全量 ACC")
-        cfg = json.loads(server[0].split("ACC:", 1)[1])["config"]
+        sent = [ln for ln in s._link.sent
+                if ln.startswith("$CQ") and f":{ACFG_BROADCAST_TO}:ACC:" in ln]
+        self.assertTrue(sent, "必须有一条发往广播的全量 ACC")
+        cfg = json.loads(sent[0].split("ACC:", 1)[1])["config"]
         self.assertTrue(cfg["is_full_data"])
         self.assertEqual(len(cfg["engines"]), 2)
         self.assertNotIn("aircraft", cfg)
@@ -212,27 +340,29 @@ class TestFullAccWire(unittest.TestCase):
         """004 误归因关闭 SERVER 通道后必须在重探时恢复，不能整会话失效。"""
         s = _session()
         self._prime(s)
-        s._broadcast_full_aircraft_config()
-        self.assertTrue(s._maybe_disable_unsupported(pk.ERR_SYNTAX))
-        self.assertFalse(s._acfg_server_ok)
-        s._acfg_server_retry_at = time.monotonic() - 1.0
-        s._link.sent.clear()
-        s._resend_aircraft_info()
-        self.assertTrue(s._acfg_server_ok, "到点必须重新探测 SERVER 通道")
-        self.assertTrue(any(f":{ACFG_SERVER_TARGET}:ACC:" in ln
-                            for ln in s._link.sent))
+        with server_target_enabled():
+            s._broadcast_full_aircraft_config()
+            self.assertTrue(s._maybe_disable_unsupported(pk.ERR_SYNTAX))
+            self.assertFalse(s._acfg_server_ok)
+            s._acfg_server_retry_at = time.monotonic() - 1.0
+            s._link.sent.clear()
+            s._resend_aircraft_info()
+            self.assertTrue(s._acfg_server_ok, "到点必须重新探测 SERVER 通道")
+            self.assertTrue(any(f":{ACFG_SERVER_TARGET}:ACC:" in ln
+                                for ln in s._link.sent))
 
     def test_syntax_error_disables_server_target_only(self):
         s = _session()
         self._prime(s)
-        s._broadcast_full_aircraft_config()
-        self.assertEqual(len(s._link.sent), 2)
-        self.assertTrue(s._maybe_disable_unsupported(pk.ERR_SYNTAX))
-        self.assertFalse(s._acfg_server_ok)
-        s._link.sent.clear()
-        s._broadcast_full_aircraft_config()
-        self.assertEqual([ln.split(":")[1] for ln in s._link.sent],
-                         [ACFG_BROADCAST_TO])
+        with server_target_enabled():
+            s._broadcast_full_aircraft_config()
+            self.assertEqual(len(s._link.sent), 2)   # 主报文两条目标
+            self.assertTrue(s._maybe_disable_unsupported(pk.ERR_SYNTAX))
+            self.assertFalse(s._acfg_server_ok)
+            s._link.sent.clear()
+            s._broadcast_full_aircraft_config()
+            self.assertEqual({ln.split(":")[1] for ln in s._link.sent},
+                             {ACFG_BROADCAST_TO})
         # 位置类降级不受影响
         self.assertFalse(s._visual_pos_disabled)
 
@@ -243,13 +373,12 @@ class TestFullAccWire(unittest.TestCase):
                             for ln in s._link.sent))
 
 
-class TestIncrementalAccWire(unittest.TestCase):
-    """增量 ACC 的独立性：非引擎字段的变化不得携带 engines。
+class TestFullConfigOnEveryFrame(unittest.TestCase):
+    """每次部件变化都发**完整七键** config（swift 同构），不是差分。
 
-    swift/vPilot 与自家客户端都按字段合并增量（is_full_data=false）；
-    注入全关 engines 掩码会把对端引擎错画成关车 —— 任何灯光/襟翼/
-    起落架变化都会殃及引擎上报。站点 engines 只来自全量（直发 SERVER），
-    与增量无关。
+    2026-11-30 从同一台服务器抓到的对端 ACC（IFA310 / CSN6393 / CES5121）
+    全是 `is_full_data:true` 的全量报文；而我们的差分一旦缺键，站点整块
+    aircraft 部件区就停在旧值 —— 表现正是"engines 恒 null、flapsPct 恒 0"。
     """
 
     def _notify(self, s: FsdSession, parts: dict) -> None:
@@ -257,34 +386,61 @@ class TestIncrementalAccWire(unittest.TestCase):
 
     @staticmethod
     def _accs(s: FsdSession) -> list:
-        """[(目标, config)]：增量现在同时发 SERVER 与广播，要按目标看。"""
+        """[(目标, config)]：只取扁平 config 的主报文，跳过嵌套 engines 伴随报文。"""
         out = []
         for ln in s._link.sent:
-            if ":ACC:" in ln:
-                to = ln.split(":", 2)[1]
-                out.append((to, json.loads(ln.split("ACC:", 1)[1])["config"]))
+            if ":ACC:" in ln and '"config"' in ln and '"aircraft"' not in ln:
+                out.append((ln.split(":", 2)[1],
+                            json.loads(ln.split("ACC:", 1)[1])["config"]))
         return out
 
-    def test_first_frame_also_sends_full_to_server(self):
+    @staticmethod
+    def _nested(s: FsdSession) -> list:
+        """[(目标, config)]：嵌套 engines 的伴随报文（A/B 形状）。"""
+        out = []
+        for ln in s._link.sent:
+            if ":ACC:" in ln and '"aircraft"' in ln:
+                out.append((ln.split(":", 2)[1],
+                            json.loads(ln.split("ACC:", 1)[1])["config"]))
+        return out
+
+    def test_one_full_acc_to_broadcast_per_change(self):
         s = _session()
         s.engines = 2
         self._notify(s, {"lights": {"beacon_on": True},
                          "engines": {"1": {"on": True}, "2": {"on": True}},
                          "gear_down": True})
-        cfgs = [c for _, c in self._accs(s)]
-        self.assertTrue(cfgs)
-        full = [c for c in cfgs if c.get("is_full_data")]
-        self.assertTrue(full, "首帧部件必须伴随一条全量 ACC（SERVER 端 engines 来源）")
-        # 全量里的 engines 是真实状态，不是全关掩码
-        self.assertIs(full[0]["engines"]["1"]["on"], True)
+        accs = self._accs(s)
+        # 首帧：一条本帧全量 + 一条立即补发的全量重播，都只发广播
+        self.assertEqual({to for to, _ in accs}, {"@94836"})
+        self.assertEqual(len(accs), 2, "首帧必须伴随一次立即重播")
+        cfg = accs[0][1]
+        self.assertIs(cfg["is_full_data"], True)
+        self.assertEqual(len(cfg["lights"]), 6, "六灯必须整组出现，不许缺键")
+        # engines 的值必须是布尔（VATSIM 规范形状），不能是 {"on": true}
+        self.assertIs(cfg["engines"]["1"], True)
+        self.assertNotIn("aircraft", cfg)
+
+    def test_nested_companion_optional(self):
+        """嵌套 engines 伴随报文是可选实验（默认关）：18:43 实测站点不读它。"""
+        s = _session()
+        s.engines = 2
+        old = session_mod.ACC_NEST_ENGINES
+        session_mod.ACC_NEST_ENGINES = True
+        try:
+            self._notify(s, {"lights": {"beacon_on": True},
+                             "engines": {"1": {"on": True}, "2": {"on": True}},
+                             "gear_down": True})
+        finally:
+            session_mod.ACC_NEST_ENGINES = old
+        nested = self._nested(s)
+        self.assertTrue(nested)
+        self.assertEqual(nested[0][1]["aircraft"]["engines"], {"1": True, "2": True})
+        self.assertIs(nested[0][1]["is_full_data"], True)
+        self.assertIn("gear_down", nested[0][1], "伴随报文要带部件，不能只剩 engines")
 
     def test_acc_json_keys_are_sorted_like_swift(self):
-        """ACC 的 JSON 键必须按字母序（与 swift 的 QJsonObject 逐字节同构）。
-
-        服务器是私有实现；2026-11-30 真机里我们与参考客户端唯一的剩余差异
-        就是这个键序（我们原来是插入序，`is_full_data` 打头）。JSON 语义等价，
-        但若服务端用前缀/字符串匹配取字段，插入序就取不到 engines。
-        """
+        """ACC 的 JSON 键必须按字母序（与 swift 的 QJsonObject 逐字节同构）。"""
         s = _session()
         s.engines = 2
         self._notify(s, {"lights": {"beacon_on": True},
@@ -300,29 +456,37 @@ class TestIncrementalAccWire(unittest.TestCase):
                                 "is_full_data", "lights", "on_ground",
                                 "spoilers_out"])
 
-    def test_flaps_increment_keeps_last_engine_state(self):
+    def test_later_frames_repeat_unchanged_fields(self):
+        """第二帧只变襟翼：全量里仍必须带 lights/engines/gear。"""
+        s = _session()
+        s.engines = 2
+        self._notify(s, {"lights": {"beacon_on": True},
+                         "engines": {"1": {"on": True}, "2": {"on": True}},
+                         "gear_down": True, "flaps_pct": 0})
+        s._link.sent.clear()
+        self._notify(s, {"lights": {"beacon_on": True},
+                         "engines": {"1": {"on": True}, "2": {"on": True}},
+                         "gear_down": True, "flaps_pct": 35})
+        cfg = self._accs(s)[0][1]
+        self.assertEqual(cfg["flaps_pct"], 35)
+        self.assertIs(cfg["gear_down"], True)
+        self.assertIs(cfg["lights"]["beacon_on"], True)
+        self.assertIs(cfg["engines"]["2"], True)
+
+    def test_engine_state_survives_engine_less_frame(self):
+        """桥某一帧没给引擎状态时，沿用上一次真实状态（不能变全关）。"""
         s = _session()
         s.engines = 2
         self._notify(s, {"lights": {"beacon_on": True},
                          "engines": {"1": {"on": True}, "2": {"on": True}},
                          "flaps_pct": 0})
         s._link.sent.clear()
-        # 襟翼变化（引擎状态不变）→ 增量必须沿用上次真实引擎状态：
-        # 站点只认 ACC 的 engines，缺键会冲掉已存值；注入全关又会误画对端 AI。
-        self._notify(s, {"lights": {"beacon_on": True},
-                         "engines": {"1": {"on": True}, "2": {"on": True}},
-                         "flaps_pct": 35})
-        accs = self._accs(s)
-        # 增量也直发 SERVER（站点 aircraft 的部件字段是活数据，只吃增量流）
-        self.assertEqual([to for to, _ in accs], ["SERVER", "@94836"])
-        self.assertEqual(accs[0][1], accs[1][1])
-        cfg = accs[0][1]
-        self.assertEqual(cfg.get("flaps_pct"), 35)
-        self.assertIs(cfg["engines"]["1"]["on"], True)
-        self.assertIs(cfg["engines"]["2"]["on"], True)
-        self.assertNotIn("aircraft", cfg)
+        self._notify(s, {"lights": {"beacon_on": True}, "flaps_pct": 35})
+        cfg = self._accs(s)[0][1]
+        self.assertIs(cfg["engines"]["1"], True)
+        self.assertIs(cfg["engines"]["2"], True)
 
-    def test_engine_change_increment_carries_true_state(self):
+    def test_engine_change_is_reported(self):
         s = _session()
         s.engines = 2
         self._notify(s, {"lights": {"beacon_on": True},
@@ -332,11 +496,9 @@ class TestIncrementalAccWire(unittest.TestCase):
         self._notify(s, {"lights": {"beacon_on": True},
                          "engines": {"1": {"on": True}, "2": {"on": False}},
                          "flaps_pct": 0})
-        accs = self._accs(s)
-        self.assertEqual([to for to, _ in accs], ["SERVER", "@94836"])
-        self.assertIs(accs[0][1]["engines"]["2"]["on"], False)
-        # 严格白名单：不得出现 aircraft 副本
-        self.assertNotIn("aircraft", accs[0][1])
+        cfg = self._accs(s)[0][1]
+        self.assertIs(cfg["engines"]["2"], False)
+        self.assertNotIn("aircraft", cfg)
 
 
 if __name__ == "__main__":
