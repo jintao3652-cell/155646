@@ -405,9 +405,10 @@ int main(void) {
     g_flight.num_engines = 3;
     snprintf(g_flight.title, sizeof(g_flight.title), "TFDi Design MD-11 GE CF6-80c");
     snprintf(g_flight.icao_type, sizeof(g_flight.icao_type), "MD11");
+    /* 真实顺序：AircraftLoaded 先到（会清空旧涂装名），LIVERY NAME 回包后到。 */
+    datadefs_on_aircraft_loaded("F:\\Community\\tfdidesign\\aircraft.cfg");
     snprintf(g_flight.livery_name, sizeof(g_flight.livery_name),
              "Air China \\'Standard\\' B-6236 (2025)");
-    datadefs_on_aircraft_loaded("F:\\Community\\tfdidesign\\aircraft.cfg");
     datadefs_build_flight_json(js, sizeof(js));
     check(strstr(js, "\"livery_name\":\"Air China \\\\'Standard\\\\' B-6236 (2025)\"") != NULL,
           "涂装名里的反斜杠被转义为 \\\\（合法 JSON）", js);

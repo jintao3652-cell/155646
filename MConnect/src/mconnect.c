@@ -1137,6 +1137,9 @@ static void sim_loop(void) {
             g_sc.RequestSystemState(g_sc_handle, REQ_SYSSTATE, "Sim");
             g_sc.RequestSystemState(g_sc_handle, REQ_AIRCRAFT_LOADED,
                                     "AircraftLoaded");
+            /* LIVERY NAME 是 ONCE 请求：换机/换涂装时事件可能收不到，
+             * 1Hz 补问一次，避免注册号一直停在上一架飞机。 */
+            datadefs_refresh_livery_name();
         }
 
         /* 6) 心跳日志（10s），便于确认线程活着；顺带补异常日志限流的汇总行 */

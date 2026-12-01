@@ -44,6 +44,15 @@ class RegistrationChainTest(unittest.TestCase):
         self.assertIn("dash_at", block)  # CF6-80C 这类发动机型号必须挡掉
         self.assertIn("n < 5", block)    # 长度下限挡 B738
 
+    def test_livery_name_refreshed_on_aircraft_change(self):
+        """LIVERY NAME 是 ONCE 请求，换机后必须重问并清掉旧涂装尾号。"""
+        src = read(MC)
+        self.assertIn("void datadefs_refresh_livery_name(void)", src)
+        self.assertIn("g_flight.livery_name[0] = '\\0'", src)
+        self.assertGreaterEqual(src.count("datadefs_refresh_livery_name();"), 3)
+        loop = read("MConnect/src/mconnect.c")
+        self.assertIn("datadefs_refresh_livery_name();", loop)
+
     def test_client_guard_against_own_callsign(self):
         model = read("xfly_client/model.py")
         self.assertIn("sim_reg.upper() == my_cs", model.replace(" ", " "))

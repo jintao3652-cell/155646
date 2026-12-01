@@ -805,6 +805,7 @@ static int light_or_mask(int per_light, int bit) {
 }
 
 static int g_aux_valid = 0;   /* AUX 注册成功且收到过数据 */
+static int g_livery_def_ok = 0; /* LIVERY NAME 定义是否注册成功 */
 
 /* LIVERY NAME 读取（注册号权威来源，MSFS2024 涂装名里带注册号 token）。
  * 独立定义：2020 不认这个 SimVar 时 AddToDataDefinition 只影响本定义，
@@ -813,22 +814,34 @@ typedef struct {
     char value[256];
 } LiveryNamePkt;
 
-void datadefs_register_livery_name(void) {
+/* 只发一次"读取当前 LIVERY NAME"请求；定义本身不能重复 Add（会追加字段）。
+ * 换机模、AircraftLoaded 以及 1Hz 兜底都调它，否则 SC_PERIOD_ONCE 只在
+ * 连接时读一次，换机后 g_flight.livery_name 会一直挂着上一架飞机的尾号。 */
+void datadefs_refresh_livery_name(void) {
     HRESULT hr;
-    if (!g_sc_handle) return;
-    hr = add(g_sc_handle, DEF_LIVERY_NAME, "LIVERY NAME", "",
-             SC_DATATYPE_STRING256);
-    if (FAILED(hr)) {
-        xc_logf("[reg] LIVERY NAME 定义失败 hr=0x%08lx（退回 cfg/ATC ID）",
-                (unsigned long)hr);
+    if (!g_sc_handle || !g_livery_def_ok || !g_sc.RequestDataOnSimObject)
         return;
-    }
     hr = g_sc.RequestDataOnSimObject(g_sc_handle, REQ_LIVERY_NAME,
                                      DEF_LIVERY_NAME, SC_OBJECT_ID_USER,
                                      SC_PERIOD_ONCE,
                                      SC_DATA_REQUEST_FLAG_DEFAULT, 0, 0, 0);
     if (FAILED(hr))
         xc_logf("[reg] LIVERY NAME 请求失败 hr=0x%08lx", (unsigned long)hr);
+}
+
+void datadefs_register_livery_name(void) {
+    HRESULT hr;
+    if (!g_sc_handle) return;
+    hr = add(g_sc_handle, DEF_LIVERY_NAME, "LIVERY NAME", "",
+             SC_DATATYPE_STRING256);
+    if (FAILED(hr)) {
+        g_livery_def_ok = 0;
+        xc_logf("[reg] LIVERY NAME 定义失败 hr=0x%08lx（退回 cfg/ATC ID）",
+                (unsigned long)hr);
+        return;
+    }
+    g_livery_def_ok = 1;
+    datadefs_refresh_livery_name();
 }
 static void on_livery_name(const void* pkt, DWORD cbData) {
     const SC_RECV_SIMOBJECT_DATA* d = (const SC_RECV_SIMOBJECT_DATA*)pkt;
@@ -1332,6 +1345,10 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
         g_flight.icao_type[0] = '\0';
         g_max_engines_seen = 0;   /* 换机模：台数记忆不能跨机型复用 */
         engine_memo_reset_stability();
+        /* LIVERY NAME 是 SC_PERIOD_ONCE，换机后旧值会挂着上一架的注册号。
+         * 先清空（宁可暂时无尾号，也不能把旧尾号报给新机），再重新请求。 */
+        g_flight.livery_name[0] = '\0';
+        datadefs_refresh_livery_name();
         xc_logf("datadefs: aircraft changed -> \"%s\", re-detect ICAO",
                 g_flight.title);
     }
@@ -1699,6 +1716,9 @@ void datadefs_on_aircraft_loaded(const char* cfg_path) {
     if (_stricmp(g_cfg_path, cfg_path) == 0) return;
     snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", cfg_path);
     g_cfg_registration[0] = '\0';
+    /* 换涂装/换机：LIVERY NAME 也跟着换，旧注册号必须立刻作废并重读。 */
+    g_flight.livery_name[0] = '\0';
+    datadefs_refresh_livery_name();
     if (reg_from_cfg(cfg_path, reg, sizeof(reg)))
         snprintf(g_cfg_registration, sizeof(g_cfg_registration), "%s", reg);
 }

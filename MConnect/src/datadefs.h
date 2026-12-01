@@ -330,6 +330,9 @@ void datadefs_on_aircraft_loaded(const char* cfg_path);
 
 /* 注册 LIVERY NAME 字符串 SimVar 读取（可选，失败不影响主遥测）。 */
 void datadefs_register_livery_name(void);
+/* 换机模 / 换涂装 / 1Hz 兜底：重新请求一次 LIVERY NAME。
+ * 不能重复调注册函数（AddToDataDefinition 是追加语义）。 */
+void datadefs_refresh_livery_name(void);
 
 /* 距上一帧有效 flight_data 的秒数（-1 = 从未收到过）。
  * 主循环据此检测 SimConnect 断线：模拟器重启后管道断开，
