@@ -199,6 +199,10 @@ class PlayerEntry:
     # 对端自报的模型锚点高度（米）：对应 vPilot 的 static_cg_height。
     # 0 = 未知，插件回退默认值。
     cg_height: float = 0.0
+    # swift Ref T297：该呼号最近一次位置 fix 的预估时间偏移
+    # （@ ≈6000ms；对端发 1s VI / 200ms ^ 时 ≈1500ms）。会话侧动态估算，
+    # 插件暂未消费，留作后续按"包龄"外推的输入。
+    time_offset_ms: int = 0
     # 远端 ACC 机模部件（lights/flaps_pct/gear_down/spoilers_out 等），供 CSL 渲染
     parts: dict = field(default_factory=dict)
 

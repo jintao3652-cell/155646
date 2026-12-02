@@ -889,6 +889,7 @@ class NetworkModel:
             atc_callsigns = {a.callsign.lower() for a in atc_list}
 
             player_list: list[PlayerEntry] = []
+            fsd = self.fsd
             pseen = {}
             for tr in self._players.values():
                 pseen.setdefault(tr.callsign.lower(), tr)
@@ -959,6 +960,9 @@ class NetworkModel:
                     # 一直外推，飞机在它屏幕上匀速飞走。
                     has_vel=(tr.has_vel and
                              (time.monotonic() - tr.vel_ts) < 2.0),
+                    # swift Ref T297：远端位置 fix 的预估时间偏移
+                    time_offset_ms=(fsd.time_offset_ms(tr.callsign)
+                                    if fsd is not None else 0),
                     parts=parts,
                 ))
 

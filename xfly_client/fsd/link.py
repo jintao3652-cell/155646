@@ -6,10 +6,16 @@ from __future__ import annotations
 import codecs
 import socket
 import threading
+import time
 from typing import Callable, Optional
 
 DEFAULT_PORT = 6809
 SERVER_CALLSIGN = "SERVER"
+
+# swift readDataFromSocketMaxLines：单次最多解析 MaxLines=75-1=74 行，
+# 超过就延时 DelayMs=10ms 再继续，并按 1.2× 放宽上限（突发防洪）。
+MAX_LINES_PER_BATCH = 74
+READ_AGAIN_DELAY = 0.010
 
 # 单行上限。FSD 报文里最长的是 `$CQ…:ACC:{json}`（roster/部件），实测 < 2 KB；
 # PI/位置包只有几十字节。留 8 KB 余量。
@@ -146,12 +152,7 @@ class FsdLink:
                     self._emit_error(RuntimeError(
                         f"对端发送超长报文（>{MAX_LINE_BYTES} 字节无换行），"
                         "已丢弃，等待重新同步"))
-                for line in lines:
-                    try:
-                        if self.on_line:
-                            self.on_line(line)
-                    except Exception as exc:  # 回调异常不得杀死接收线程
-                        self._emit_error(exc)
+                self._dispatch_lines(lines)
         except Exception as exc:
             if not self._stop.is_set():
                 self._emit_error(exc)
@@ -162,6 +163,26 @@ class FsdLink:
                     self.on_disconnected()
                 except Exception:
                     pass
+
+    def _dispatch_lines(self, lines: list[str]) -> list[str]:
+        """按 swift 节奏回调行：单批最多 74 行，超限延时 10ms 继续读。
+
+        返回未消费的行（正常情况下为空）。回调异常不得杀死接收线程。
+        """
+        pending = list(lines)
+        cap = MAX_LINES_PER_BATCH
+        while pending:
+            batch, pending = pending[:cap], pending[cap:]
+            for line in batch:
+                try:
+                    if self.on_line:
+                        self.on_line(line)
+                except Exception as exc:
+                    self._emit_error(exc)
+            if pending:
+                time.sleep(READ_AGAIN_DELAY)
+                cap = max(cap, round(1.2 * len(batch)))
+        return pending
 
     def _emit_error(self, exc: Exception) -> None:
         if self.on_error:

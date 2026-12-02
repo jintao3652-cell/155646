@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import os
@@ -27,6 +28,13 @@ POSITION_INTERVAL = 5.0
 INTERIM_POSITION_INTERVAL = 1.0   # #SB VI 中间位置（swift 1s）
 VISUAL_POSITION_INTERVAL = 0.2    # ^ 视觉位置（swift 200ms）
 KEEPALIVE_INTERVAL = 60.0
+
+# —— swift fsdclient.h 定时器/速率参数（docs/FSD_PROTOCOL.md §13）——
+SEND_QUEUE_INTERVAL = 0.010             # c_sendFsdMsgIntervalMsec：发送队列处理周期
+PENDING_CONNECTION_TIMEOUT = 7.5        # PendingConnectionTimeoutMs：登录挂起超时
+POSITION_TIME_OFFSET_MS = 6000          # c_positionTimeOffsetMsec：@ 位置预估时间偏移
+INTERIM_POSITION_TIME_OFFSET_MS = 1500  # c_interimPositionTimeOffsetMsec：高频流偏移
+MAX_OFFSET_TIMES = 6                    # c_maxOffsetTimes：每呼号保留的间隔样本数
 
 # 登录包对齐同账号 swift 客户端 643（默认关）。
 #
@@ -365,6 +373,19 @@ class FsdSession:
         self._last_syntax_log_at = 0.0
 
         self._send_lock = threading.Lock()
+        # swift：所有出站报文先入队，由独立发送线程按 10ms 周期批量出队
+        # （sendQueuedMessage / c_sendFsdMsgIntervalMsec）。发送线程未运行时
+        # （单测、connect 之前的直发）退回同步路径，保持可观察行为不变。
+        self._send_queue: "collections.deque[str]" = collections.deque()
+        self._send_qlock = threading.Lock()
+        self._send_gen = 0            # 会话代数：防旧发送线程摸到新连接
+        self._sender_thread: Optional[threading.Thread] = None
+        self._login_since = 0.0
+        # Ref T297 位置时间偏移：每呼号最近 6 次位置包到达间隔（@6000/高频1500）
+        self._offset_times: dict = {}
+        self._last_position_fix: dict = {}
+        self._time_offset_ms: dict = {}
+        self._offset_lock = threading.Lock()
         self._stop = threading.Event()
         self._reporter: Optional[threading.Thread] = None
 
@@ -427,6 +448,20 @@ class FsdSession:
         self._link.connect(timeout)
         self._log(f"[fsd] connected {self._link.host}:{self._link.port}")
         self._set_state(STATE_WAIT_LOGIN)
+        self._login_since = time.monotonic()
+        # swift：连接时清空发送队列并启动 10ms 发送线程；登录挂起超时用
+        # PendingConnectionTimeoutMs×1.25 的单次定时检查（pendingTimeoutCheck）
+        with self._send_qlock:
+            self._send_queue.clear()
+        self._send_gen += 1
+        gen = self._send_gen
+        if self._sender_thread is None or not self._sender_thread.is_alive():
+            self._sender_thread = threading.Thread(
+                target=self._send_queue_loop, args=(gen,),
+                name="fsd-sender", daemon=True)
+            self._sender_thread.start()
+        threading.Thread(target=self._pending_timeout_check,
+                         name="fsd-pending-check", daemon=True).start()
         # 复位机模配置上报状态（新会话重新累计）
         self._acfg_last_sent = None
         self._acfg_full = None
@@ -486,6 +521,9 @@ class FsdSession:
             if self._link.connected:
                 self._send(pk.delete_pilot(self.callsign, self.cid))
                 time.sleep(wait)
+                # 发送线程可能已随连接状态停摆，close 前把队列全部排空，
+                # 确保 $DP（及存量报文）真正上线。
+                self._flush_send_queue()
         except Exception:
             pass
         self._stop.set()
@@ -506,12 +544,81 @@ class FsdSession:
             # 也会回 004，旧实现把它误判成"ACC 直发 SERVER 不支持"，
             # 永久关掉 ACC 的 SERVER 通道 → engines 从此恒 null。
             self._last_pi_sent = time.monotonic()
+        # swift：报文一律入队，发送线程按 10ms 周期出队；线程不在时同步直发
+        with self._send_qlock:
+            self._send_queue.append(line)
+        if self._sender_thread is None or not self._sender_thread.is_alive():
+            self._drain_send_queue()
+
+    def _send_direct(self, line: str) -> None:
         with self._send_lock:
             try:
                 self._link.send(line)
                 self._log(f"> {redact(line)}")
             except Exception as exc:
                 self._log(f"[fsd] send failed: {exc}")
+
+    def _drain_send_queue(self) -> None:
+        """swift sendQueuedMessage() 的出队节奏：
+
+        每次 1 条起步；队列 >5/10/20/30 条时逐级多出 1 条；
+        >50 条按积压严重度批量再出 10/20/30 条。
+        """
+        with self._send_qlock:
+            size = len(self._send_queue)
+            batch = 1
+            if size > 5:
+                batch += 1
+            if size > 10:
+                batch += 1
+            if size > 20:
+                batch += 1
+            if size > 30:
+                batch += 1
+            if size > 50:
+                batch += 10 if size <= 75 else (20 if size <= 100 else 30)
+            for _ in range(batch):
+                if not self._send_queue:
+                    break
+                self._send_direct(self._send_queue.popleft())
+
+    def _flush_send_queue(self) -> None:
+        """反复按 swift 节奏出队直到排空（断线前确保 $DP 上线）。"""
+        for _ in range(1000):
+            with self._send_qlock:
+                if not self._send_queue:
+                    return
+            self._drain_send_queue()
+
+    def _send_queue_loop(self, gen: int) -> None:
+        while (gen == self._send_gen and not self._stop.is_set()
+               and self._link.connected):
+            time.sleep(SEND_QUEUE_INTERVAL)
+            try:
+                self._drain_send_queue()
+            except Exception as exc:
+                self._log(f"[fsd] send queue: {exc}")
+
+    def _pending_timeout_check(self) -> None:
+        """swift pendingTimeoutCheck()：登录挂起（未收到 #AP 应答）超过
+        PendingConnectionTimeoutMs(7.5s) → 断开。swift 在 7.5s×1.25 处单次
+        定时触发检查，这里对齐同一节奏。"""
+        time.sleep(PENDING_CONNECTION_TIMEOUT * 1.25)
+        self._pending_timeout_check_now()
+
+    def _pending_timeout_check_now(self) -> None:
+        if self._stop.is_set() or not self._link.connected:
+            return
+        if self.state != STATE_WAIT_LOGIN:
+            return
+        age = time.monotonic() - self._login_since
+        if age < PENDING_CONNECTION_TIMEOUT:
+            return
+        self._log("[fsd] timeout on pending connection")
+        if self.on_error_text:
+            self.on_error_text(
+                f"登录挂起超时（{PENDING_CONNECTION_TIMEOUT:g}s 无登录应答），已断开")
+        self.disconnect()
 
     def send_text(self, to: str, message: str) -> None:
         self._send(pk.text_message(self.callsign, to, message))
@@ -1239,8 +1346,54 @@ class FsdSession:
             if p.from_:
                 self.send_capabilities(p.from_)
 
+        # swift Ref T297：远端位置 fix 到达时更新动态时间偏移（@6000/高频1500）
+        if (p.from_ and p.from_ != self.callsign
+                and (p.kind in ("@", "^", "#SL", "#ST")
+                     or (p.kind == "#SB" and p.type == "VI"))):
+            self._received_position_fix(p.from_)
+
         if self.on_position_packet:
             self.on_position_packet(p)
+
+    def _received_position_fix(self, callsign: str,
+                               now: Optional[float] = None) -> int:
+        """swift receivedPositionFixTsAndGetOffsetTime()（Ref T297 动态偏移）。
+
+        记录该呼号位置包的到达间隔（保留最近 MAX_OFFSET_TIMES=6 次），
+        返回此 fix 的预估时间偏移：默认 6000ms（@ 5s 周期）；最近样本平均
+        间隔 < 1500ms 且样本 ≥3（对端在发 1s VI / 200ms ^）时改用 1500ms。
+        消费端：PlayerEntry.time_offset_ms（插件暂未使用，留作按包龄外推）。
+        """
+        now_ms = int((now if now is not None else time.monotonic()) * 1000)
+        with self._offset_lock:
+            last = self._last_position_fix.get(callsign)
+            self._last_position_fix[callsign] = now_ms
+            if last is None:
+                offset = POSITION_TIME_OFFSET_MS
+            else:
+                offsets = self._offset_times.setdefault(
+                    callsign, collections.deque(maxlen=MAX_OFFSET_TIMES))
+                offsets.appendleft(abs(now_ms - last))
+                # swift averageOffsetTimeMs(cs, count, 3)：逐项累加直到
+                # count>3 才 break —— 实际最多平均 4 个样本（保留其原行为）。
+                count = 0
+                total = 0
+                for v in offsets:
+                    count += 1
+                    total += v
+                    if count > 3:
+                        break
+                avg = round(total / count) if count else -1
+                offset = POSITION_TIME_OFFSET_MS
+                if (avg >= 0 and avg < INTERIM_POSITION_TIME_OFFSET_MS
+                        and count >= 3):
+                    offset = INTERIM_POSITION_TIME_OFFSET_MS
+            self._time_offset_ms[callsign] = offset
+            return offset
+
+    def time_offset_ms(self, callsign: str) -> int:
+        """该呼号最近一次位置 fix 的预估时间偏移（未知呼号默认 6000）。"""
+        return self._time_offset_ms.get(callsign, POSITION_TIME_OFFSET_MS)
 
     def _on_aircraft_config_query(self, sender: str, raw_json: str) -> None:
         try:

@@ -520,6 +520,21 @@ RatingTooLow、InvalidClient、AuthTimeout。
 | 单次最多读取 | 74 行 | 超过则延时 10ms 继续 |
 | 位置时间偏移 | 6000ms / 1500ms | 收到 `@`/中间位置的预估时间戳 |
 
+> XFlySim-Client 已按上表实现（2026-12-02）：
+>
+> - **发送队列 10ms**：`session._send()` 一律入队，独立发送线程按
+>   `c_sendFsdMsgIntervalMsec` 周期出队，节奏与 swift `sendQueuedMessage()`
+>   一致（1 条起步，队列 >5/10/20/30 条逐级多出 1 条，>50 条批量 10/20/30）；
+>   断线前排空队列确保 `#DP` 上线。发送线程未运行时（单测）退回同步直发。
+> - **登录挂起超时**：连接后 7.5s×1.25 仍未收到登录应答（state 停在
+>   WaitLogin）→ 断开（`pendingTimeoutCheck` 同节奏）。
+> - **接收限流**：`link._dispatch_lines()` 单批最多 74 行，超限延时 10ms
+>   继续并按 1.2× 放宽上限（`readDataFromSocketMaxLines` 同款）。
+> - **位置时间偏移**：`session._received_position_fix()` 按每呼号记录最近
+>   6 次位置包到达间隔（Ref T297），默认 6000ms；最近样本平均 < 1500ms 且
+>   样本 ≥3（对端发 1s VI / 200ms `^`）时改用 1500ms。roster 的
+>   `PlayerEntry.time_offset_ms` 已携带该值，插件暂未消费，留作按包龄外推。
+
 ## 14. 编码表汇总
 
 ### 14.1 SimType（`serializer.cpp`，Legacy）
@@ -575,8 +590,8 @@ RatingTooLow、InvalidClient、AuthTimeout。
 | `vatsim_auth` 库 | `xfly_client/fsd/auth.py` | `$ZC`→`$ZR` challenge/response |
 | Legacy 登录 `#AP`（rev 9） | `packet.add_pilot(...)` | 一致 |
 | 位置 `@`（5s） | `packet.pilot_position(...)` | 一致 |
-| 中间位置 `#SB VI`（1s） | 未实现（只读不报） | 私有网一般不启用 |
-| 视觉位置 `^`/`#SL`/`#ST`/`$SF` | 解析支持、不发送 | XFlySim 服务器未见启用 |
+| 中间位置 `#SB VI`（1s） | `packet.interim_position(...)` + `session` 1s 定时发送 | 已实现；`XFLYSIM_NO_VISUAL=1` 关闭（旧表"未实现"已过时） |
+| 视觉位置 `^`/`#SL`/`#ST`/`$SF` | `packet.visual_position(...)` 每 200ms 发送 `^`；`#SL`/`#ST`/`$SF` 解析支持 | `^` 已实现（swift 同周期）；其余三种仍只解析、不发送 |
 | `#TM` 私聊/频率 | `send_text` / `send_frequency_text` | 一致（`@%05d` 频率偏移） |
 | `$CQ`/`$CR` | 解析支持；**`ACC` 机模配置已实现**（`packet.aircraft_config` + `session.notify_aircraft_parts`） | 增量/全量/`@94836` 广播 |
 | `$FP` 飞行计划 | `send_flight_plan`/webapp 自动补交 | 一致 |
