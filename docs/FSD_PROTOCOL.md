@@ -568,7 +568,10 @@ RatingTooLow、InvalidClient、AuthTimeout。
 | 10 | MSFS 2020 | | |
 | 11 | MSFS 2024 | | |
 
-> XFlySim-Client 使用 **15=XP11、16=XP12**（xPilot C# 习惯）。
+> XFlySim-Client 使用 **15=XP11、16=XP12**（xPilot C# 习惯，与服务器约定一致）。
+> **MSFS 2020/2024 按桥自动判定**（2026-12-02 起）：MConnect 握手
+> `sim=msfs2020/msfs2024` → 登录 simtype **10/11**，不再误报 X-Plane 的 15/16；
+> 旧版插件握手不带 sim 时保留现值。
 >
 > ⚠️ **同一个编号在 swift 里含义不同**（`fsd/serializer.cpp::toQString(SimType)`）：
 >

@@ -23,6 +23,9 @@ PROTOCOL_REVISION = 9
 #   必须先确认该服务器的约定（xPilot/SquawkBox 系多用 15/16 表 XP11/XP12）。
 SIM_TYPE_XP11 = 15
 SIM_TYPE_XP12 = 16
+# swift serializer.cpp Legacy SimType（文档 §14.1）：MSFS 2020/2024
+SIM_TYPE_MSFS2020 = 10
+SIM_TYPE_MSFS2024 = 11
 
 CLIENT_ID = 55538          # xPilot-assigned id（非官方，参照 C# 版）
 AUTH_KEY = "ImuL1WbbhVuD8d3MuKpWn2rrLZRa9iVP"

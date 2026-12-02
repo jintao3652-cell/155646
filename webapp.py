@@ -131,6 +131,17 @@ def _validate(cfg: AppConfig) -> list[str]:
     return missing
 
 
+# 桥握手（connected/hello_ack）的 (bridge_kind, sim) → FSD 登录 simtype。
+# swift serializer.cpp Legacy SimType：10=MSFS 2020、11=MSFS 2024；
+# X-Plane 用 xPilot 习惯值 15/16（与服务器约定一致，见文档 §14.1）。
+_SIM_TYPE_BY_BRIDGE = {
+    ("mconnect", "msfs2020"): pk.SIM_TYPE_MSFS2020,
+    ("mconnect", "msfs2024"): pk.SIM_TYPE_MSFS2024,
+    ("xconnect", "xp11"): pk.SIM_TYPE_XP11,
+    ("xconnect", "xp12"): pk.SIM_TYPE_XP12,
+}
+
+
 class Api:
     def __init__(self) -> None:
         # 注意：所有状态均为私有属性（下划线开头）。pywebview 会递归遍历
@@ -265,6 +276,10 @@ class Api:
         """按当前桥的分类推送状态事件：XConnect→"xconnect"、MConnect→"mconnect"。"""
         kind = getattr(self._xconnect, "bridge_kind", "")
         self._push("mconnect" if kind == "mconnect" else "xconnect", state)
+        if state == "connected":
+            # on_connected 在握手解析（sim/bridge_kind 已就位）之后触发，
+            # 此时按桥身份刷新 FSD 登录 simtype（MSFS→10/11）。
+            self._refresh_sim_type()
 
     # ---------- 诊断 ----------
 
@@ -429,6 +444,30 @@ class Api:
 
     def set_sim(self, version: str) -> None:
         self._sim_type = pk.SIM_TYPE_XP12 if version == "xp12" else pk.SIM_TYPE_XP11
+
+    def _refresh_sim_type(self) -> None:
+        """按当前桥身份刷新 FSD 登录 simtype（文档 §14.1 SimType）。
+
+        swift 约定 10=MSFS 2020、11=MSFS 2024；X-Plane 仍用 xPilot 习惯值
+        15/16（服务器认可）。XP 以前端 set_sim 的选择为准；MSFS 由 MConnect
+        握手的 sim 字段自动判定，不再一律报 X-Plane 的 15/16。
+        旧版插件握手不带 sim（或字段未知）时保留现值不动。
+        """
+        xc = self._xconnect
+        key = (str(getattr(xc, "bridge_kind", "") or ""),
+               str(getattr(xc, "sim", "") or "").lower())
+        st = _SIM_TYPE_BY_BRIDGE.get(key)
+        if st is None or st == self._sim_type:
+            return
+        self._sim_type = st
+        self._push("log", self._tr(
+            f"[i] 登录 simtype 按桥自动判定: {st} "
+            f"({key[0]}/{key[1] or '未知版本'})"))
+        model = self._model
+        if model is not None and getattr(model, "fsd", None) is not None:
+            # 断线重连走 start_fsd 新建会话；这里同步存量会话，保证
+            # 桥切换（XP↔MSFS）后的下一次登录立即用对值。
+            model.fsd.simulator_type = st
 
     def set_debug(self, enabled: bool) -> None:
         """调试模式：开启后前端可查看插件原始报文。"""
@@ -601,6 +640,9 @@ class Api:
         model.on_fsd_state_changed = lambda _: self._push("fsdstate", self.status())
         model._apply_registration("", "", model.aircraft_icao)
 
+        # 连接前按当前桥身份再刷一次（桥已在线而 FSD 未连的常规路径），
+        # 避免"桥是 MSFS、登录包仍报 X-Plane simtype"的错配。
+        self._refresh_sim_type()
         sim_type = self._sim_type
         cfg = self._cfg
         self._model = model
