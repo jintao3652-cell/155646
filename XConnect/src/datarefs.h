@@ -10,7 +10,7 @@ typedef enum {
     DR_MAG_HEAD, DR_GS, DR_IAS, DR_VSI,
     DR_COM1, DR_COM2, DR_COM3,
     DR_COM1_STBY, DR_COM2_STBY, DR_COM3_STBY,
-    DR_XPDR_CODE, DR_XPDR_MODE,
+    DR_XPDR_CODE, DR_XPDR_MODE, DR_XPDR_IDENT,
     DR_TCAS_FILTER, DR_TCAS_ALERT, DR_TCAS_ADVISORY,
     /* 机型自定义（ToLiss A321 / AirbusFBW）：应答机 1/2 号、电源、TCAS 模式、
      * TCAS 高度选择；ckpt/.../anim 为面板旋钮动画值（仅校准日志用） */

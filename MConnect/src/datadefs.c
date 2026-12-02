@@ -268,6 +268,7 @@ typedef struct {
     double com3s_bcd;
     DWORD  xpdr_code;
     DWORD  xpdr_state;
+    DWORD  xpdr_ident;          /* TRANSPONDER IDENT:1（Bool，瞬时脉冲） */
     DWORD  com_xmit_1;
     DWORD  com_xmit_2;
     DWORD  com_xmit_3;
@@ -357,6 +358,9 @@ int datadefs_init(void) {
     hr |= add(h, DEF_FLIGHT, "COM STANDBY FREQUENCY:3", "MHz", SC_DATATYPE_FLOAT64);
     hr |= add(h, DEF_FLIGHT, "TRANSPONDER CODE:1", "BCO16", SC_DATATYPE_INT32);
     hr |= add(h, DEF_FLIGHT, "TRANSPONDER STATE:1", "Enum", SC_DATATYPE_INT32);
+    /* IDENT 脉冲标志（SDK ModelBehaviorDefs 实证：(A:TRANSPONDER IDENT:1, Bool)）。
+     * 按下 IDENT 期间为 1，模拟器自动回落（约 18s）；用于 squark 报 "Y"。 */
+    hr |= add(h, DEF_FLIGHT, "TRANSPONDER IDENT:1", "Bool", SC_DATATYPE_INT32);
 
     /* 发射/接收选择：语音通讯必需。XVoice 靠这三组判断"飞行员在哪个频率讲话"：
      *   COM TRANSMIT:n            各台是否处于发射状态（Bool，按 1/2/3 索引）
@@ -1228,6 +1232,7 @@ void datadefs_on_simobject_data(const void* pkt, DWORD cbData) {
      * 因此若机型档案给了读取表达式，用 WASM 桥读到的原生档位覆盖。
      * 详见 datadefs_apply_profile_xpdr。 */
     g_flight.xpdr_state = (int)p->xpdr_state;
+    g_flight.xpdr_ident = (int)p->xpdr_ident != 0;
     datadefs_apply_profile_xpdr();
     g_flight.com_transmit[0] = p->com_xmit_1 != 0;
     g_flight.com_transmit[1] = p->com_xmit_2 != 0;
@@ -1931,15 +1936,18 @@ void datadefs_build_flight_json(char* out, int size) {
     /* squark：FSD `@` 报文的模式字母，**只认三个值**：
      *   S = Standby（待机，不发射）
      *   N = Normal（Mode A/C/S 正常发射）—— "N" 是 normal，不是 "no"
-     *   Y = Ident（瞬时脉冲，本插件不发）
+     *   Y = Ident（瞬时脉冲，TRANSPONDER IDENT:1 为真且在发射时报 Y）
      *
      * swift 侧由两段决定（与 XConnect 完全一致）：
      *   ① `simulatorxplane.cpp::xpdrMode()`：mode 0/1 → StateStandby，其余 → ModeC
-     *   ② `fsd/serializer.cpp::toQString()`：Standby → "S"，ModeA/C/S → "N"
+     *   ② `fsd/serializer.cpp::toQString()`：Standby → "S"，ModeA/C/S → "N"，
+     *      StateIdent → "Y"
      *
      * MSFS 的 TRANSPONDER STATE 枚举在 2020/2024 都是
      *   0=Off 1=Stby 2=Test 3=On 4=Alt 5=Ground
      * 所以 **state <= 1 才是 S**，state >= 2 全部是 N。
+     * IDENT 期间（TRANSPONDER IDENT:1 = 1，模拟器约 18s 后自动回落）
+     * 且在发射 → "Y"；待机时保持 "S"（不发射就没有脉冲）。
      *
      * ⚠️ 之前写反了：`state >= 2 ? "S" : "N"` —— 与 XConnect 犯的是同一个错，
      * 8 个类别的模式全部报反（在发射被说成待机、待机被说成在发射），
@@ -1949,7 +1957,8 @@ void datadefs_build_flight_json(char* out, int size) {
     {
         int on_air = (g_flight.xpdr_state >= 2) ||
                      (g_flight.xpdr_state == 0 && g_flight.transponder > 0);
-        squark = on_air ? "N" : "S";
+        squark = g_flight.xpdr_ident && on_air ? "Y"
+               : on_air ? "N" : "S";
     }
     json_escape_field(squark, j_squark, sizeof(j_squark));
 

@@ -32,6 +32,7 @@ static const char* kDrefNames[DR_COUNT] = {
     "sim/cockpit2/radios/actuators/com3_standby_frequency_hz_833",
     "sim/cockpit2/radios/actuators/transponder_code",
     "sim/cockpit2/radios/actuators/transponder_mode",
+    "sim/cockpit2/radios/actuators/transponder_ident",
     "sim/cockpit2/radios/actuators/tcas_filter",
     "sim/cockpit2/tcas/indicators/tcas_alert",
     "sim/cockpit2/tcas/indicators/tcas_active_advisory",
@@ -1197,14 +1198,19 @@ void build_flight_data(char* out, int size) {
      *        ModeA/C/S、Mil1..5 → "N"        ← 正常发射（"N" = normal）
      *        StateIdent   → "Y"
      *
-     * 所以正确映射是 **mode <= 1 → "S"，mode >= 2 → "N"**。
+     * 所以正确映射是 **mode <= 1 → "S"，mode >= 2 → "N"**，IDENT 脉冲期间
+     * （`transponder_ident` = 1）且在发射 → "Y"。待机时 IDENT 无意义
+     * （不发射就没有脉冲），保持 "S"。
      * 之前写成 `xpdr_mode >= 2 ? "S" : "N"` —— 方向完全反了，8 个模式全部
      * 报错：待机被报成"在发射"，正常发射被报成"待机"，对端与管制员看到
      * 的应答机状态永远是错的。（注意 `modeAsShortString()` 返回的是
      * "S"/"C"/"I"，那是 UI 显示用，不是 FSD 报文，别拿错了。）
      *
-     * IDENT 是瞬时脉冲，`transponder_id` 只读、报文也不单独发，这里不处理。 */
-    const char* squark = xpdr_mode <= 1 ? "S" : "N";
+     * `transponder_ident` 是 XP11.41+/XP12 标准只读 dataref（瞬时脉冲，
+     * 松开即回落）；旧版本/机型不存在时该 dataref 查不到 → NULL → 恒 "N"。 */
+    const char* squark = xpdr_mode <= 1 ? "S"
+                       : (g_drefs[DR_XPDR_IDENT] &&
+                          dref_int(g_drefs[DR_XPDR_IDENT])) ? "Y" : "N";
 
     /* 机模部件（机模配置 ACC 上报，与 swift CAircraftParts JSON 键一致） */
     {

@@ -208,26 +208,31 @@ int main(void) {
     check(json_int(js, "audio_panel_on", &got) && got == 0,
           "audio_panel_on = 0（无线电不可用）", NULL);
 
-    /* --- 4d. 应答机 S/N 方向 ---
+    /* --- 4d. 应答机 S/N/Y 方向 ---
      *
      * FSD `@` 报文第 0 字段只认 S/N/Y：
      *   S = Standby（待机不发射）
      *   N = Normal（正常发射）—— "N" 是 normal，不是 "no"
+     *   Y = Ident（TRANSPONDER IDENT:1 脉冲期间且在发射）
      * MSFS 的 TRANSPONDER STATE：0=Off 1=Stby 2=Test 3=On 4=Alt 5=Ground
-     * 所以 state<=1 → S，state>=2 → N。
+     * 所以 state<=1 → S，state>=2 → N，ident && 在发射 → Y。
      *
      * 曾写反成 `state >= 2 ? "S" : "N"`，与 XConnect 犯同一个错，
      * 对端与管制员看到的应答机状态永远是反的。 */
-    printf("\n[4d] 应答机 S/N 方向\n");
+    printf("\n[4d] 应答机 S/N/Y 方向\n");
     {
-        struct { int state; int code; const char* want; const char* why; } c[] = {
-            { 0, 7000, "N", "Off 但码非零 → 兜底视为发射" },
-            { 0,    0, "S", "Off 且码零 → 待机" },
-            { 1, 7000, "S", "Stby → 待机" },
-            { 2, 7000, "N", "Test → 发射" },
-            { 3, 7000, "N", "On → 发射" },
-            { 4, 7000, "N", "Alt → 发射" },
-            { 5, 7000, "N", "Ground → 发射" },
+        struct { int state; int code; int ident; const char* want; const char* why; } c[] = {
+            { 0, 7000, 0, "N", "Off 但码非零 → 兜底视为发射" },
+            { 0,    0, 0, "S", "Off 且码零 → 待机" },
+            { 1, 7000, 0, "S", "Stby → 待机" },
+            { 2, 7000, 0, "N", "Test → 发射" },
+            { 3, 7000, 0, "N", "On → 发射" },
+            { 4, 7000, 0, "N", "Alt → 发射" },
+            { 5, 7000, 0, "N", "Ground → 发射" },
+            { 3, 7000, 1, "Y", "On + IDENT → Y" },
+            { 4, 7000, 1, "Y", "Alt + IDENT → Y" },
+            { 1, 7000, 1, "S", "Stby + IDENT → 不发射，仍是 S" },
+            { 0,    0, 1, "S", "Off 且码零 + IDENT → 仍是 S" },
         };
         size_t k;
         for (k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
@@ -236,6 +241,7 @@ int main(void) {
             g_flight.num_engines = 2;
             g_flight.xpdr_state = c[k].state;
             g_flight.transponder = c[k].code;
+            g_flight.xpdr_ident = c[k].ident;
             datadefs_build_flight_json(js, sizeof(js));
             snprintf(want, sizeof(want), "\"squark\":\"%s\"", c[k].want);
             check(strstr(js, want) != NULL, c[k].why, want);

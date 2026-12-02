@@ -179,6 +179,12 @@ constexpr int PROTOCOL_REVISION_VATSIM_VELOCITY = 101; // VATSIM 视觉位置
 > 对端与管制员看到的应答机状态永远是反的。已在 XConnect v24 修正，
 > `selftest.py` 加断言锁住方向。
 >
+> **IDENT → Y 已实现**（2026-12-02）：两个桥都会读 ident 状态——
+> XConnect 读 `sim/cockpit2/radios/actuators/transponder_ident`（XP11.41+
+> 标准只读 dataref，瞬时脉冲）；MConnect 读 SimVar `TRANSPONDER IDENT:1`
+> （Bool，模拟器约 18s 自动回落）。在发射（XP mode≥2 / MSFS state≥2）
+> 且 ident 有效时报 `Y`；待机时保持 `S`（不发射就没有脉冲）。
+>
 > 另注意别拿错函数：`CTransponder::modeAsShortString()` 返回 `S`/`C`/`I`，
 > 那是 **GUI 显示**用的，**不是 FSD 报文**。
 

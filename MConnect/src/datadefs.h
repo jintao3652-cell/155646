@@ -185,6 +185,7 @@ typedef struct {
                                   * 深度机模只维护这个总线，逐灯 Bool 恒 false。 */
     int    transponder;           /* 4 位八进制码（如 1234） */
     int    xpdr_state;            /* 0=Off 1=Stby 2=Test 3=On 4=Alt 5=Ground */
+    int    xpdr_ident;            /* IDENT 脉冲进行中（TRANSPONDER IDENT:1） */
     int    on_ground;
     /* 起落架 0=收起 1=放下，四个来源取最大值：
      *   GEAR TOTAL PCT EXTENDED（系统状态，默认机维护）

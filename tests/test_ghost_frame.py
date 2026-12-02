@@ -124,5 +124,38 @@ class TestPiIntegrity(unittest.TestCase):
         self.assertEqual(line, "")
 
 
+class TestIdentYPassthrough(unittest.TestCase):
+    """桥报 IDENT（squark="Y"）时 @ 包模式字母必须是 Y。
+
+    白名单必须放行 Y：IDENT 期间按下应答机识别键，管制端要看到
+    模式字母短暂变成 Y。任何把 Y 吞掉改判成 S/N 的行为都是回归。"""
+
+    def _fd(self, squark: str) -> FlightData:
+        return FlightData(
+            aircraft_icao="A320", aircraft_name="", engine_count=2,
+            latitude=40.85, longitude=111.81, altitude_msl=3500.0,
+            squark=squark, transponder=2000,
+            parts={"on_ground": False, "engines": {"1": {"on": True},
+                                                   "2": {"on": True}}})
+
+    def test_ident_y_reaches_fsd(self):
+        m = _bare_model()
+        m._on_xconnect_flight_data(self._fd("Y"))
+        args, _ = m.fsd.update_flight_state.call_args
+        self.assertEqual(args[8], "Y")   # 第 9 个位置参数 = xpdr_mode
+
+    def test_sn_unchanged(self):
+        m = _bare_model()
+        m._on_xconnect_flight_data(self._fd("N"))
+        args, _ = m.fsd.update_flight_state.call_args
+        self.assertEqual(args[8], "N")
+
+    def test_invalid_falls_back_to_s(self):
+        m = _bare_model()
+        m._on_xconnect_flight_data(self._fd("X"))
+        args, _ = m.fsd.update_flight_state.call_args
+        self.assertEqual(args[8], "S")
+
+
 if __name__ == "__main__":
     unittest.main()
