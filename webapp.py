@@ -168,7 +168,9 @@ class Api:
             app_base_dir(),
             on_log=lambda m: self._push("log", self._tr(m)),
             toggle_labels=getattr(self._cfg, "msfs_toggle_labels", False),
-            traffic_lib=getattr(self._cfg, "msfs_traffic_lib", "auto"))
+            traffic_lib=getattr(self._cfg, "msfs_traffic_lib", "auto"),
+            msfs2020_community=getattr(self._cfg, "msfs2020_community", ""),
+            msfs2024_community=getattr(self._cfg, "msfs2024_community", ""))
         if self._cfg.auto_start_mconnect:
             self._bridge.start()
 
@@ -180,7 +182,7 @@ class Api:
         self._xconnect.on_log = lambda m: self._push("log", self._tr(m))
         # XC 与 MC 是两个同级独立分类：按当前连的桥分别推 "xconnect" /
         # "mconnect" 事件，前端据此分栏展示，MC 不再挂在 XC 名下
-        self._xconnect.on_connected = lambda: self._push_bridge_state("connected")
+        self._xconnect.on_connected = self._on_bridge_connected
         self._xconnect.on_disconnected = \
             lambda: self._push_bridge_state("disconnected")
         # 桥报告用户退出飞行（回主菜单）→ 自动断开 FSD
@@ -280,6 +282,25 @@ class Api:
             # on_connected 在握手解析（sim/bridge_kind 已就位）之后触发，
             # 此时按桥身份刷新 FSD 登录 simtype（MSFS→10/11）。
             self._refresh_sim_type()
+            # XP 桥：把用户设置的 CSL 目录下发（XConnect 每次连线都会收，
+            # 无需持久化；留空时也发空串让插件回退默认目录）。
+            if kind == getattr(pk, "KIND_XCONNECT", "xconnect"):
+                self._push_csl_root()
+
+    def _push_csl_root(self) -> None:
+        """把 xp_csl_dir 下发给 XConnect（模型匹配规则文件设置）。
+
+        发送失败只记日志：目录无效时插件会拒绝并回退默认，不影响遥测。
+        """
+        path = (getattr(self._cfg, "xp_csl_dir", "") or "").strip()
+        try:
+            self._xconnect.send_csl_root(path)
+        except Exception as exc:
+            self._push("log", f"[xconnect] CSL 目录下发失败: {exc}")
+            return
+        if path:
+            self._push("log", self._tr(
+                f"[xconnect] CSL 目录已下发: {path}（插件校验后生效）"))
 
     # ---------- 诊断 ----------
 
@@ -398,6 +419,9 @@ class Api:
             cfg = self._cfg
             old_update_src = (getattr(cfg, "software_api", ""),
                               getattr(cfg, "software_uuid", ""))
+            old_csl_dir = (getattr(cfg, "xp_csl_dir", "") or "").strip()
+            old_scan_dirs = ((getattr(cfg, "msfs2020_community", "") or "").strip(),
+                             (getattr(cfg, "msfs2024_community", "") or "").strip())
             for k, v in d.items():
                 if not hasattr(cfg, k):
                     continue
@@ -417,6 +441,17 @@ class Api:
             # 更新源改了要立即生效：重建 UpdateManager 并重新检查一次
             # （否则用户填完 software_api/uuid 得重启客户端才会有反应）。
             self._reload_updater_if_needed(old_update_src)
+            # 模型匹配目录：CSL 目录变了立即重发 XP 桥；Community 目录
+            # 变了提示重启 MConnect（--scan 是启动参数，运行中无法重扫根）。
+            new_csl_dir = (getattr(self._cfg, "xp_csl_dir", "") or "").strip()
+            if new_csl_dir != old_csl_dir:
+                self._push_csl_root()
+            new_scan = ((getattr(self._cfg, "msfs2020_community", "") or "").strip(),
+                        (getattr(self._cfg, "msfs2024_community", "") or "").strip())
+            if new_scan != old_scan_dirs:
+                self._push("log", self._tr(
+                    "[i] MSFS Community 目录已保存，重启客户端（或重启 MConnect）"
+                    "后按新目录扫描机型"))
             return {"ok": True}
         except ValueError:
             return {"ok": False, "code": "port_number"}

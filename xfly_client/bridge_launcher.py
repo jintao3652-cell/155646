@@ -40,13 +40,19 @@ class BridgeLauncher:
     def __init__(self, app_dir: str, *,
                  on_log: Optional[Callable[[str], None]] = None,
                  toggle_labels: bool = False,
-                 traffic_lib: str = "auto"):
+                 traffic_lib: str = "auto",
+                 msfs2020_community: str = "",
+                 msfs2024_community: str = ""):
         self._app_dir = app_dir
         self._on_log = on_log
         self._toggle_labels = bool(toggle_labels)
         # MSFS AI 模型库（FSLTL / AIG / auto）——作为 --traffic-lib 透传，
         # 保证 MConnect 首次扫描/匹配就用用户选的库，无需等设置下发。
         self._traffic_lib = traffic_lib if traffic_lib in ("auto", "fsltl", "aig") else "auto"
+        # 用户在设置里显式选择的 Community 目录（2020/2024 分开）：
+        # 以 --scan 透传，MConnect 不再自动探测 UserCfg.opt。
+        self._scan_dirs = [d for d in (msfs2020_community, msfs2024_community)
+                           if d and d.strip()]
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
         # 候选路径：兼容源码根目录、打包后 exe 目录，以及误把上一级传进来的
@@ -96,6 +102,8 @@ class BridgeLauncher:
                 if self._toggle_labels:
                     argv.append("--labels")
                 argv.extend(["--traffic-lib", self._traffic_lib])
+                for d in self._scan_dirs:
+                    argv.extend(["--scan", d])
                 self._proc = subprocess.Popen(
                     argv,
                     cwd=os.path.dirname(self._exe),

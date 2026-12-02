@@ -23,6 +23,17 @@ FSLTL = "fsltl"
 AIG = "aig"
 KINDS = (CSL, FSLTL, AIG)
 
+# Community 目录下按关键词定位机型库子文件夹（模型匹配规则文件设置的
+# 关键词规则）。每个 kind 按序取首个命中；AIG 的新包命名是 AIGTech-*
+# （2026 改版，用户实际安装包名 "AIGTech-*"），旧包 aig-aitraffic-oci
+# / aigaim 仍识别。FSLTL 恒以 "FSLTL" 为关键词。
+KIND_KEYWORDS: dict[str, tuple[str, ...]] = {
+    FSLTL: ("fsltl",),
+    # "aig-airtraffic"（用户实际安装包名 aig-airtraffic-oci.7z）与
+    # "aig-aitraffic"（历史代码里的拼写）都收，防旧数据匹配不上。
+    AIG: ("aigtech", "aig-airtraffic", "aig-aitraffic", "aigaim", "aig_"),
+}
+
 MANIFEST_NAME = "xflysim-resource-manifest.json"
 VERIFY_NAME = "xflysim-resource-verify-index.json"
 SCHEMA_MANIFEST = "xflysim-resource-manifest"
@@ -144,12 +155,33 @@ def _valid_index(data: Optional[dict]) -> bool:
     return isinstance(data.get("files"), dict)
 
 
+def find_keyword_dir(community: str, keywords: tuple[str, ...]) -> str:
+    """在 community 目录下找名称含任一关键词的子文件夹（大小写无关）。
+
+    返回首个命中的完整路径；无命中或 community 无效返回空串。
+    """
+    if not community or not os.path.isdir(community):
+        return ""
+    try:
+        names = sorted(os.listdir(community))
+    except OSError:
+        return ""
+    for kw in keywords:
+        for name in names:
+            if kw in name.lower() and \
+                    os.path.isdir(os.path.join(community, name)):
+                return os.path.join(community, name)
+    return ""
+
+
 def discover_root(kind: str, *,
                   root: str | None = None,
                   msfs_community: str | None = None,
                   xp_root: str | None = None) -> str:
     """定位资源根目录；不硬编码盘符，优先用显式参数 / 环境变量。
 
+    MSFS 机型库（FSLTL/AIG）在社区目录下按关键词找子文件夹
+    （AIG → "AIGTech"，FSLTL → "FSLTL"），找不到回退旧固定包名。
     找不到时返回首个预期路径（供 UI 显示与用户配置），由调用方判断存在性。
     """
     if kind not in KINDS:
@@ -174,8 +206,12 @@ def discover_root(kind: str, *,
                 base, "Resources", "plugins", "XConnect", "CSL"))
     else:
         community = msfs_community or os.environ.get("MSFS_COMMUNITY") or ""
-        pkg = "fsltl-traffic-base" if kind == FSLTL else "aig-aitraffic-oci"
         if community:
+            hit = find_keyword_dir(community, KIND_KEYWORDS[kind])
+            if hit:
+                return hit
+            pkg = "fsltl-traffic-base" if kind == FSLTL else \
+                "aig-airtraffic-oci"
             candidates.append(os.path.join(community, pkg))
 
     for c in candidates:

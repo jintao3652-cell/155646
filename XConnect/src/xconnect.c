@@ -44,6 +44,12 @@ static double g_last_send = -1.0;   /* xc_now_sec 绝对时间 */
 static int g_atc_count = 0;
 /* 手动重扫 dataref 的请求标志：网络线程置位，主线程消费（XPLM 非线程安全） */
 static volatile int g_scan_request = 0;
+/* 客户端下发的 CSL 根目录（Send:CSLROOT，模型匹配规则文件设置）：
+ * 网络线程先写缓冲再置标志，主线程取走后应用（与 g_scan_request 同款
+ * 单生产者/单消费者握手，双发重叠时后写者胜，下次连线会重发，无害）。
+ * XConnect 不持久化——客户端每次连线都会重发，设置改动即时生效。 */
+static char g_cslroot_pending[1300] = "";
+static volatile int g_cslroot_flag = 0;
 
 void* g_players_lock = NULL;   /* pthread_mutex_t / CRITICAL_SECTION */
 void* g_sock_lock = NULL;
@@ -487,6 +493,15 @@ static void handle_client_line(const char* line) {
                  * 不必重启 X-Plane。结果写进 xconnect.log 的 dref: 行。
                  * 注意必须在主线程执行（XPLM 非线程安全），这里只置标志。 */
                 g_scan_request = 1;
+            } else if (strcmp(jt->sval, "Send:CSLROOT") == 0) {
+                /* 自定义 CSL 根目录（模型匹配规则文件设置）。path 为空 =
+                 * 回退默认目录。只写缓冲 + 置标志，主线程应用（XPLM 调用）。 */
+                const Json* p = json_get(root, "path");
+                if (p && p->type == JSON_STR && p->sval) {
+                    snprintf(g_cslroot_pending, sizeof(g_cslroot_pending),
+                             "%s", p->sval);
+                    g_cslroot_flag = 1;
+                }
             } else if (strcmp(jt->sval, "hello") == 0 ||
                        strcmp(jt->sval, "Hello") == 0) {
                 /* 桥协议 v1 握手：客户端主动询问；同时 connected 已带同样信息 */
@@ -867,6 +882,25 @@ static float xconnect_flight_loop(float elapsedMe, float elapsedSim,
             g_scan_request = 0;
             xconnect_logf("dref: rescan requested by client");
             discover_matching_datarefs();
+        }
+
+        /* 客户端下发 CSL 根目录（Send:CSLROOT）：主线程应用 */
+        if (g_cslroot_flag) {
+            char cslpath[1300];
+            g_cslroot_flag = 0;
+            memcpy(cslpath, g_cslroot_pending, sizeof(cslpath));
+            cslpath[sizeof(cslpath) - 1] = '\0';
+            if (csl_set_root(cslpath)) {
+                if (cslpath[0])
+                    xconnect_logf("csl: root -> %s（客户端下发，之后的模型加载用新目录）",
+                                  cslpath);
+                else
+                    xconnect_logf("csl: root -> 默认 Resources/plugins/XConnect/CSL"
+                                  "（客户端下发空目录）");
+            } else {
+                xconnect_logf("csl: root 拒绝 %s（目录不存在或与 X-Plane 跨盘符），"
+                              "保持当前目录", cslpath[0] ? cslpath : "(空)");
+            }
         }
 
         /* 应答机自定义旋钮值周期转储（每秒一次，校准用） */

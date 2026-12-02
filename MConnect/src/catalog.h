@@ -64,6 +64,11 @@ typedef struct {
 /* 启动目录扫描（后台线程；非阻塞返回）。dir_override 为空则自动探测。 */
 void catalog_start_scan(const char* dir_override);
 
+/* 同上，但显式指定多个机型目录（客户端设置里 2020/2024 Community
+ * 分开选择，经 --scan 透传）。dirs 为 NULL 或 n=0 时自动探测。
+ * 目录列表会拷贝到静态缓冲，调用后即可释放。 */
+void catalog_start_scan_dirs(const char* const* dirs, int n);
+
 /* 运行时设置 AI 模型库偏好：CAT_LIB_AUTO / FSLTL / AIG。
  * 只影响"优先使用哪套库"，不会丢弃另一套的条目；偏好库无匹配时自动回退。
  * 网络线程可调用（内部原子变量 + 目录锁）。 */

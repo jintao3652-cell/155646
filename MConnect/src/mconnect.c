@@ -1234,9 +1234,21 @@ static int bind_listen(void) {
     return 0;
 }
 
+/* --scan 显式机型目录（可重复：2020/2024 Community 分开传）。
+ * 静态存储：catalog 扫描线程异步读取。 */
+#define SCAN_DIRS_MAX 4
+static char g_scan_dirs[SCAN_DIRS_MAX][MAX_PATH];
+static int  g_n_scan_dirs = 0;
+
+static void catalog_start_from_args(void) {
+    const char* dirs[SCAN_DIRS_MAX];
+    int i;
+    for (i = 0; i < g_n_scan_dirs; i++) dirs[i] = g_scan_dirs[i];
+    catalog_start_scan_dirs(g_n_scan_dirs ? dirs : NULL, g_n_scan_dirs);
+}
+
 int main(int argc, char** argv) {
     char err[512];
-    char scan_dir[MAX_PATH] = "";
     const char* arg;
     int i;
     int port_arg = 0;
@@ -1282,7 +1294,14 @@ int main(int argc, char** argv) {
         if (_stricmp(arg, "--port") == 0 && i + 1 < argc) {
             port_arg = atoi(argv[++i]);
         } else if (_stricmp(arg, "--scan") == 0 && i + 1 < argc) {
-            snprintf(scan_dir, sizeof(scan_dir), "%s", argv[++i]);
+            /* 可重复：客户端设置里 2020/2024 Community 分开选择，逐个透传 */
+            if (g_n_scan_dirs < SCAN_DIRS_MAX) {
+                snprintf(g_scan_dirs[g_n_scan_dirs], MAX_PATH, "%s", argv[++i]);
+                g_n_scan_dirs++;
+            } else {
+                xc_logf("mconnect: --scan 超过 %d 个，忽略 %s",
+                        SCAN_DIRS_MAX, argv[++i]);
+            }
         } else if (_stricmp(arg, "--simconnect") == 0 && i + 1 < argc) {
             SetEnvironmentVariableA("MCONNECT_SIMCONNECT", argv[++i]);
         } else if (_stricmp(arg, "--verbose") == 0 || _stricmp(arg, "-v") == 0) {
@@ -1327,7 +1346,7 @@ int main(int argc, char** argv) {
             printf("MConnect %s — XFlySim MSFS 数据桥接 + AI 交通渲染\n\n"
                    "  MConnect.exe [选项]\n\n"
                    "  --port <n>         TCP 监听端口（默认 51002，占用时自动换 51003/51004）\n"
-                   "  --scan <dir>       只用指定目录作为机型目录（默认自动探测 Community/Official）\n"
+                   "  --scan <dir>       只用指定目录作为机型目录，可重复（默认自动探测 Community/Official）\n"
                    "  --scan-only        只扫描机型目录并打印统计，不连模拟器（排查机型匹配用）\n"
                    "  --dump-input       把当前机模的 Input Events 表写入日志（调试深度机模用）\n"
                    "  --dump-wasm        检查 WASM 桥（xflysim-bridge / MobiFlight）是否可用\n"
@@ -1377,7 +1396,7 @@ int main(int argc, char** argv) {
         CatalogMatch sample;
         int waited = 0;
 
-        catalog_start_scan(scan_dir[0] ? scan_dir : NULL);
+        catalog_start_from_args();
         while (!catalog_ready() && waited < 60000) {
             Sleep(100);
             waited += 100;
@@ -1488,7 +1507,7 @@ int main(int argc, char** argv) {
 
         xc_infof("  parts 探针：注入临时 AI 飞机 XPROBE1，约 12 秒后输出结论");
         /* 探针提前返回，不会走到下面正常的后台扫描；这里先启动以便匹配 C172 容器标题 */
-        catalog_start_scan(scan_dir[0] ? scan_dir : NULL);
+        catalog_start_from_args();
         players_set_probe_mode(1);   /* 探针不等扫描：12s 窗口，用内置 C172 */
         snprintf(probe_json, sizeof(probe_json),
                  "{\"data\":[{\"callsign\":\"XPROBE1\",\"aircraft\":\"C172\","
@@ -1530,7 +1549,7 @@ int main(int argc, char** argv) {
     }
 
     /* 5. 机型目录（后台扫描，不阻塞） */
-    catalog_start_scan(scan_dir[0] ? scan_dir : NULL);
+    catalog_start_from_args();
 
     /* 6. 2024：请求机型+涂装枚举（能力探测到的才发） */
     if (g_sc.EnumerateSimObjectsAndLiveries && g_sc.supports_modular) {

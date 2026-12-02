@@ -45,6 +45,10 @@ typedef struct {
 /* 初始化：解析 CSL 相对/绝对根路径（基于 XPLMGetSystemPath）。 */
 void csl_init(void);
 
+/* 重设 CSL 根目录（客户端 Send:CSLROOT 下发）。
+ * 返回 1 = 已应用；0 = 拒绝（目录不存在或跨盘符）。空串 = 回退默认。 */
+int csl_set_root(const char* abs);
+
 /* 释放地形探针等资源（插件退出时）。 */
 void csl_shutdown(void);
 

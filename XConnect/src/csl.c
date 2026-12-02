@@ -196,6 +196,87 @@ void csl_init(void) {
     snprintf(g_csl_abs, sizeof(g_csl_abs), "%s%s", sys, g_csl_rel);
 }
 
+/* 目录存在性检查（csl_set_root 校验用；平台分支与包枚举同款） */
+static int csl_dir_exists(const char* path) {
+#ifdef _WIN32
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    DIR* d = opendir(path);
+    if (d) { closedir(d); return 1; }
+    return 0;
+#endif
+}
+
+/* 重设 CSL 根目录（客户端 Send:CSLROOT 下发，模型匹配规则文件设置）。
+ *
+ * 返回 1 = 已应用；0 = 拒绝（目录不存在或跨盘符）。
+ * abs 为空串 = 回退默认目录。
+ *
+ * XPLMLoadObject 只认相对 X-System 根的路径：
+ *   - 目标在 X-System 内 → 截前缀；
+ *   - X-System 外（同盘符）→ 用 ".." 回溯到公共目录再接目标
+ *     （文件系统按相对路径解析，跨出根目录的 .. 有效）；
+ *   - Windows 跨盘符 → 无法换算，拒绝并让调用方回退。 */
+int csl_set_root(const char* abs) {
+    char sys[1024], sysU[1024], absU[1300];
+    const char* sep = XPLMGetDirectorySeparator();
+    size_t i, n, common = 0;
+    int ups = 0;
+    char rel[1024];
+    size_t rl = 0;
+
+    if (!abs || !abs[0]) {
+        XPLMGetSystemPath(sys);
+        snprintf(g_csl_rel, sizeof(g_csl_rel),
+                 "Resources%splugins%sXConnect%sCSL", sep, sep, sep);
+        snprintf(g_csl_abs, sizeof(g_csl_abs), "%s%s", sys, g_csl_rel);
+        return 1;
+    }
+    if (!csl_dir_exists(abs)) return 0;
+
+    XPLMGetSystemPath(sys);
+    for (i = 0; i + 1 < sizeof(sysU) && sys[i]; i++)
+        sysU[i] = (char)toupper((unsigned char)sys[i]);
+    sysU[i] = '\0';
+    for (i = 0; i + 1 < sizeof(absU) && abs[i]; i++)
+        absU[i] = (char)toupper((unsigned char)abs[i]);
+    absU[i] = '\0';
+
+    /* Windows 盘符不同（C:\ vs D:\）无法用相对路径表达 */
+    if (sysU[1] == ':' && absU[1] == ':' && sysU[0] != absU[0]) return 0;
+
+    /* 公共目录前缀（按分隔符边界截断） */
+    n = strlen(sysU);
+    if (strlen(absU) < n) n = strlen(absU);
+    for (i = 0; i < n; i++) {
+        if (sysU[i] != absU[i]) break;
+        if (sys[i] == '/' || sys[i] == '\\') common = i + 1;
+    }
+    /* sys 从 common 到根尾还有几层 → 需要几个 ".." */
+    for (i = common; sys[i]; i++)
+        if (sys[i] == '/' || sys[i] == '\\') ups++;
+
+    rel[0] = '\0';
+    for (i = 0; i < (size_t)ups && rl + 3 < sizeof(rel); i++) {
+        rel[rl++] = '.'; rel[rl++] = '.';
+        rel[rl++] = sep[0];
+    }
+    for (i = common; abs[i] && rl + 1 < sizeof(rel); i++) {
+        char c = (abs[i] == '/' || abs[i] == '\\') ? sep[0] : abs[i];
+        rel[rl++] = c;
+    }
+    /* 去掉尾部分隔符，保持与默认 rel 一致的形态 */
+    while (rl > 0 && rel[rl - 1] == sep[0]) rl--;
+    rel[rl] = '\0';
+
+    if (!rel[0]) return 0;   /* 极端：与根完全相同且无法构造 */
+
+    snprintf(g_csl_rel, sizeof(g_csl_rel), "%s", rel);
+    snprintf(g_csl_abs, sizeof(g_csl_abs), "%s", abs);
+    return 1;
+}
+
 static void obj_cache_clear(void);   /* 前置声明（定义在下方缓存实现处） */
 
 void csl_shutdown(void) {

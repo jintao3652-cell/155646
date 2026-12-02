@@ -87,6 +87,22 @@ async function queryAircraft(q, cb) {
         <p class="tip">{{ t('settings.updateSourceTip') }}</p>
       </fieldset>
       <fieldset>
+        <legend>{{ t('settings.modelMatch') }}</legend>
+        <label>{{ t('settings.xpCslDir') }}
+          <el-input v-model="store.set.xp_csl_dir" size="small" clearable
+                    :placeholder="t('settings.pathAuto')" />
+        </label>
+        <label>{{ t('settings.msfs2020Community') }}
+          <el-input v-model="store.set.msfs2020_community" size="small" clearable
+                    :placeholder="t('settings.pathAuto')" />
+        </label>
+        <label>{{ t('settings.msfs2024Community') }}
+          <el-input v-model="store.set.msfs2024_community" size="small" clearable
+                    :placeholder="t('settings.pathAuto')" />
+        </label>
+        <p class="tip">{{ t('settings.modelMatchTip') }}</p>
+      </fieldset>
+      <fieldset>
         <legend>{{ t('settings.language') }}</legend>
         <div class="set-row">
           <span class="set-label">{{ t('settings.language') }}</span>

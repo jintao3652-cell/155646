@@ -710,6 +710,9 @@ export async function openSettings() {
     traffic_lib: s.msfs_traffic_lib || 'auto',
     software_api: s.software_api || '',
     software_uuid: s.software_uuid || '',
+    xp_csl_dir: s.xp_csl_dir || '',
+    msfs2020_community: s.msfs2020_community || '',
+    msfs2024_community: s.msfs2024_community || '',
     language: normalizeLocale(s.language),
   }
   // 记住打开时的开关状态：保存时对比变化，变化才下发 toggle
@@ -750,6 +753,9 @@ export async function saveSettings() {
     msfs_traffic_lib: store.set.traffic_lib || 'auto',
     software_api: (s.software_api || '').trim(),
     software_uuid: (s.software_uuid || '').trim(),
+    xp_csl_dir: (s.xp_csl_dir || '').trim(),
+    msfs2020_community: (s.msfs2020_community || '').trim(),
+    msfs2024_community: (s.msfs2024_community || '').trim(),
     language: normalizeLocale(store.set.language),
   }
   store.api.set_debug(d.debug_mode)

@@ -98,6 +98,48 @@ class TestQuickCheck(unittest.TestCase):
             self.assertEqual(st.state, "unmanaged")
             self.assertEqual(st.root, d)
 
+    def test_keyword_dir_match(self):
+        """关键词规则：AIG→AIGTech 子文件夹，FSLTL→FSLTL 子文件夹。"""
+        with tempfile.TemporaryDirectory() as d:
+            aig = os.path.join(d, "AIGTech-ai-traffic-MultiPack")
+            fsl = os.path.join(d, "FSLTL_Traffic_Base")
+            os.makedirs(aig)
+            os.makedirs(fsl)
+            self.assertEqual(R.find_keyword_dir(d, R.KIND_KEYWORDS[R.AIG]),
+                             aig)
+            self.assertEqual(R.find_keyword_dir(d, R.KIND_KEYWORDS[R.FSLTL]),
+                             fsl)
+
+    def test_keyword_dir_fallback_legacy(self):
+        """无 AIGTech 命中时回退旧包名 aig-aitraffic-oci。"""
+        with tempfile.TemporaryDirectory() as d:
+            legacy = os.path.join(d, "aig-airtraffic-oci")
+            os.makedirs(legacy)
+            self.assertEqual(R.find_keyword_dir(d, R.KIND_KEYWORDS[R.AIG]),
+                             legacy)
+            self.assertEqual(
+                R.discover_root(R.AIG, msfs_community=d), legacy)
+
+    def test_keyword_dir_discover(self):
+        """discover_root 走关键词命中；大小写无关。"""
+        with tempfile.TemporaryDirectory() as d:
+            fsl = os.path.join(d, "fsltl-traffic-base")
+            os.makedirs(fsl)
+            self.assertEqual(
+                R.discover_root(R.FSLTL, msfs_community=d), fsl)
+
+    def test_keyword_dir_no_match(self):
+        """无任何关键词命中 → 回退固定包名路径（供 UI 显示）。"""
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                R.discover_root(R.FSLTL, msfs_community=d),
+                os.path.join(d, "fsltl-traffic-base"))
+
+    def test_keyword_dir_bad_input(self):
+        self.assertEqual(R.find_keyword_dir("", ("fsltl",)), "")
+        self.assertEqual(R.find_keyword_dir("/nonexistent-nope", ("fsltl",)),
+                         "")
+
 
 class TestVerify(unittest.TestCase):
     def _resource_with_files(self, root):

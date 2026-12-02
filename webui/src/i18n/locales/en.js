@@ -158,6 +158,12 @@ export default {
     softwareUuid: 'Client software UUID',
     softwareUuidPlaceholder: 'Software ID from the admin panel (Version management)',
     updateSourceTip: 'With both fields set, updates use the software center endpoint ({api}/softwareVersion/latest/{uuid}) so the update screen can show the latest version and release notes. Leave empty to disable the update check',
+    modelMatch: 'Model Matching Rule File',
+    xpCslDir: 'X-Plane CSL folder',
+    msfs2020Community: 'MSFS 2020 Community folder',
+    msfs2024Community: 'MSFS 2024 Community folder',
+    pathAuto: 'Leave empty = auto-detect',
+    modelMatchTip: 'AIG models are taken from the subfolder whose name contains "AIGTech" (legacy aig-airtraffic-* also recognized); FSLTL from the subfolder containing "FSLTL". Paths must be on the same drive as X-Plane (CSL) / MSFS.',
     cancel: 'Cancel',
     save: 'Save',
     // LCD-style sub-screen labels

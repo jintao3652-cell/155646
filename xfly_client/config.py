@@ -81,6 +81,19 @@ class AppConfig:
     software_api: str = ""
     software_uuid: str = ""
 
+    # ---- 模型匹配（Model Matching Rule File）----
+    # 用户自选的模型库目录；留空 = 各桥默认自动探测。
+    # X-Plane CSL 根目录（含 {ICAO}/xsb_aircraft.txt 的那一层）。
+    # X-Plane 的 OBJ 加载 API 只认相对路径，目录必须在 X-System 同盘符下
+    # （XConnect 会换算成带 .. 的相对路径；跨盘符无法生效，见 csl.c）。
+    xp_csl_dir: str = ""
+    # MSFS 2020 / 2024 Community 目录，分开选择。MConnect 以 --scan 透传，
+    # 显式指定时不再自动探测 UserCfg.opt（两版本可指向不同盘）。
+    # AIG 机型库取目录名含 "AIGTech" 的子文件夹（新包命名；旧包
+    # aig-aitraffic-oci 仍识别）；FSLTL 取含 "FSLTL" 的子文件夹。
+    msfs2020_community: str = ""
+    msfs2024_community: str = ""
+
     @classmethod
     def from_dict(cls, d: dict) -> "AppConfig":
         known = {f.name for f in fields(cls)}

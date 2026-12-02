@@ -667,6 +667,14 @@ class XConnectClient:
             lib = "auto"
         self._send(json.dumps({"type": "Send:TRAFFICLIB", "lib": lib}))
 
+    def send_csl_root(self, path: str) -> None:
+        """下发 X-Plane CSL 根目录（模型匹配规则文件设置）。
+
+        path 为空串 = 回退默认目录（Resources/plugins/XConnect/CSL）。
+        XConnect 校验目录存在后重设匹配根；只影响之后的模型加载。
+        """
+        self._send(json.dumps({"type": "Send:CSLROOT", "path": path or ""}))
+
     # ---------- 内部 ----------
 
     def _close(self) -> None:

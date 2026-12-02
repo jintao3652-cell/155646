@@ -18,6 +18,11 @@ static volatile LONG g_cat_stop = 0;
 static HANDLE g_cat_thread = NULL;
 static CRITICAL_SECTION g_cat_lock;
 static int g_cat_lock_init = 0;
+/* 客户端显式指定的机型目录（--scan 可重复；2020/2024 Community 分开传）。
+ * 静态缓冲：catalog_start_scan_dirs 返回后线程仍在读。 */
+#define CATALOG_SCAN_MAX 4
+static char g_scan_dirs[CATALOG_SCAN_MAX][MAX_PATH];
+static int  g_scan_dirs_n = 0;
 /* 用户选择的 AI 模型库偏好（CAT_LIB_*）。原子读写，网络线程可随时切换。 */
 static volatile LONG g_cat_lib = CAT_LIB_AUTO;
 
@@ -106,7 +111,9 @@ void catalog_set_lib(int lib) {
 }
 
 /* 从 Community 包名判断来源。FSLTL 基础包是 fsltl-traffic-base，
- * AIG 是 aig-aitraffic-* / AIG_AIManager / aigaim-*，与大小写无关。
+ * AIG 是 aig-airtraffic-*（用户实际包名 aig-airtraffic-oci）/ 历史拼写
+ * aig-aitraffic-* / AIG_AIManager / aigaim-* / AIGTech-*（2026 改版后的
+ * 新包命名），与大小写无关。
  * 两种库的 title 前缀也分别有 FSLTL_ / AIGAIM_，但包名更稳：涂装包
  * 里的 title 可能继承机模名，不一定带库前缀。 */
 static int source_from_package(const char* pkg) {
@@ -117,7 +124,8 @@ static int source_from_package(const char* pkg) {
         low[n++] = (char)tolower((unsigned char)pkg[i]);
     low[n] = '\0';
     if (strstr(low, "fsltl")) return CAT_SRC_FSLTL;
-    if (strstr(low, "aigaim") || strstr(low, "aig-aitraffic") ||
+    if (strstr(low, "aigtech") || strstr(low, "aigaim") ||
+        strstr(low, "aig-airtraffic") || strstr(low, "aig-aitraffic") ||
         strncmp(low, "aig_", 4) == 0) return CAT_SRC_AIG;
     return CAT_SRC_OTHER;
 }
@@ -1044,12 +1052,18 @@ static void scan_all_packages(void) {
 }
 
 static THREAD_RET catalog_thread(THREAD_ARG arg) {
-    const char* override_dir = (const char*)arg;
+    int i;
     DWORD t0 = GetTickCount();
+    (void)arg;
 
     xc_logf("catalog: scan start");
-    if (override_dir && override_dir[0]) {
-        scan_dir(override_dir, 0, CAT_SRC_OTHER);
+    if (g_scan_dirs_n > 0) {
+        /* 客户端显式指定的机型目录（--scan 可重复，2020/2024 Community
+         * 分开传）：只扫这些目录，不再自动探测 UserCfg.opt。 */
+        for (i = 0; i < g_scan_dirs_n; i++) {
+            scan_dir(g_scan_dirs[i], 0, CAT_SRC_OTHER);
+        }
+        xc_logf("catalog: 扫描了 %d 个指定目录", g_scan_dirs_n);
     } else {
         scan_all_packages();
     }
@@ -1066,8 +1080,8 @@ static THREAD_RET catalog_thread(THREAD_ARG arg) {
     return 0;
 }
 
-void catalog_start_scan(const char* dir_override) {
-    static char dir_buf[MAX_PATH];
+void catalog_start_scan_dirs(const char* const* dirs, int n) {
+    int i;
 
     if (!g_cat_lock_init) {
         InitializeCriticalSection(&g_cat_lock);
@@ -1089,14 +1103,20 @@ void catalog_start_scan(const char* dir_override) {
     if (g_cat_thread) return;
 
     /* 参数必须在本函数返回后仍然有效（线程异步读取），拷到静态缓冲 */
-    if (dir_override && dir_override[0]) {
-        snprintf(dir_buf, sizeof(dir_buf), "%s", dir_override);
-    } else {
-        dir_buf[0] = '\0';
+    g_scan_dirs_n = 0;
+    for (i = 0; dirs && i < n && i < CATALOG_SCAN_MAX; i++) {
+        if (!dirs[i] || !dirs[i][0]) continue;
+        snprintf(g_scan_dirs[g_scan_dirs_n], MAX_PATH, "%s", dirs[i]);
+        g_scan_dirs_n++;
     }
     InterlockedExchange(&g_cat_stop, 0);
-    g_cat_thread = CreateThread(NULL, 0, catalog_thread,
-                                dir_buf[0] ? dir_buf : NULL, 0, NULL);
+    g_cat_thread = CreateThread(NULL, 0, catalog_thread, NULL, 0, NULL);
+}
+
+void catalog_start_scan(const char* dir_override) {
+    const char* one[1];
+    one[0] = dir_override;
+    catalog_start_scan_dirs(one, (dir_override && dir_override[0]) ? 1 : 0);
 }
 
 void catalog_stop(int timeout_ms) {
