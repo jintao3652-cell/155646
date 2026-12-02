@@ -182,7 +182,7 @@ class Api:
         self._xconnect.on_log = lambda m: self._push("log", self._tr(m))
         # XC 与 MC 是两个同级独立分类：按当前连的桥分别推 "xconnect" /
         # "mconnect" 事件，前端据此分栏展示，MC 不再挂在 XC 名下
-        self._xconnect.on_connected = self._on_bridge_connected
+        self._xconnect.on_connected = lambda: self._push_bridge_state("connected")
         self._xconnect.on_disconnected = \
             lambda: self._push_bridge_state("disconnected")
         # 桥报告用户退出飞行（回主菜单）→ 自动断开 FSD
