@@ -136,7 +136,7 @@ def _visual_velocity(f: list[str]) -> dict:
 
 _NO_TO = {"@", "^", "#ST", "#SL", "#DP", "#DA", "%", "SIMDATA"}
 _WITH_TO = {"#AP", "#AA", "#TM", "#SB", "$DI", "$ID", "$ER",
-            "$AX", "$AR", "$CQ", "$CR", "$PI", "$PO", "$ZC",
+            "$AX", "$AR", "$CQ", "$CR", "$XX", "$PI", "$PO", "$ZC",
             "$ZR", "$FP", "$!!"}
 
 
@@ -146,7 +146,7 @@ def get_kind(line: str) -> str:
     if line[0] in "@^%":
         return line[0]
     for prefix in ("#SB", "#ST", "#SL", "#DP", "#DA", "#AP", "#AA", "#TM",
-                   "$DI", "$ID", "$ER", "$AX", "$AR", "$CQ", "$CR",
+                   "$DI", "$ID", "$ER", "$AX", "$AR", "$CQ", "$CR", "$XX",
                    "$PI", "$PO", "$ZC", "$ZR", "$!!", "SIMDATA"):
         if line.startswith(prefix):
             return prefix

@@ -384,6 +384,7 @@ class FsdSession:
         self._send_gen = 0            # 会话代数：防旧发送线程摸到新连接
         self._sender_thread: Optional[threading.Thread] = None
         self._login_since = 0.0
+        self._rehosting = False   # $XX Rehost 进行中（swift m_rehosting）
         # Ref T297 位置时间偏移：每呼号最近 6 次位置包到达间隔（@6000/高频1500）
         self._offset_times: dict = {}
         self._last_position_fix: dict = {}
@@ -1297,6 +1298,11 @@ class FsdSession:
                 if self.on_no_flight_plan:
                     self.on_no_flight_plan()
 
+        elif p.kind == "$XX":
+            # 服务器迁移（swift handleRehost）：$XX<server>:<newhost>。
+            # 端口沿用当前连接（swift initiateConnection 用 m_socket->peerPort()）。
+            self._rehost_to(p.to)
+
         elif p.kind == "$PI":
             ts = p.flds[0] if p.flds else "0"
             if p.from_:
@@ -1472,6 +1478,48 @@ class FsdSession:
             self._log("[fsd] disconnected")
             if self.on_socket_down_event:
                 self.on_socket_down_event()
+
+    # ---------- $XX Rehost（swift handleRehost） ----------
+
+    def _rehost_to(self, host: str) -> None:
+        """服务器要求迁移到新主机。swift 语义：
+        - 立即开新 TCP 连接（端口沿用当前连接），成功后无缝换 socket，
+          会话状态/呼号/登录态全部保持，**不重发登录**；
+        - 新连接失败则留在旧连接上，直到它自己断开；
+        - 迁移期间再次收到 $XX 忽略（swift 的 rehosting 审计）。
+        连接可能阻塞 5s，放 worker 线程，避免卡死旧链路的接收循环。"""
+        if not host or self._rehosting:
+            return
+        self._rehosting = True
+        port = self._link.port
+        self._log(f"[fsd] 服务器要求迁移（$XX）→ {host}:{port}")
+        threading.Thread(target=self._rehost_worker, args=(host, port),
+                         name="fsd-rehost", daemon=True).start()
+
+    def _rehost_worker(self, host: str, port: int) -> None:
+        try:
+            new_link = FsdLink(host, port)
+            new_link.on_line = self._on_line
+            new_link.on_disconnected = self._on_socket_down
+            new_link.on_error = lambda exc: self._log(f"[fsd] {exc}")
+            new_link.connect(timeout=5.0)
+        except Exception as exc:
+            self._log(f"[fsd] 迁移到 {host}:{port} 失败，保留当前连接：{exc}")
+            self._rehosting = False
+            return
+        # 成功：旧链路先摘掉 on_disconnected 再关，否则旧接收线程退出时
+        # 会触发 _on_socket_down，把整个会话判成掉线（真机踩过的坑）。
+        old = self._link
+        old.on_disconnected = None
+        old.close()
+        self._link = new_link
+        self._rehosting = False
+        self._log(f"[fsd] 已迁移到 {host}:{port}（会话状态保持）")
+        # swift 靠服务器间会话同步，不重发任何东西；但私有网络未必同步，
+        # 复位 PI 应答标志，让主循环在收到新服务器首条消息后补发 PI + 全量 ACC
+        #（幂等：内容与已上报的一致）。
+        self._info_acked = False
+        self._info_next_at = 0.0
 
     # ---------- 内部 ----------
 

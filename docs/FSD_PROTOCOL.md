@@ -131,7 +131,7 @@ constexpr int PROTOCOL_REVISION_VATSIM_VELOCITY = 101; // VATSIM 视觉位置
 | 飞行员正常断开 | `#DP<呼号>:<CID>`（发送后等 200ms 再关 socket） |
 | ATC/OBS 断开 | `#DA<呼号>:<CID>` |
 | 服务器踢人 | `$!!<sender>:<receiver>:<reason>` → 客户端断开 |
-| 服务器迁移 | `$XX<sender>:<hostname>` → 客户端新建连接到新主机（同端口），成功后切换 socket |
+| 服务器迁移 | `$XX<sender>:<hostname>` → 客户端新建连接到新主机（同端口），成功后切换 socket。**已实现**（2026-12-02，swift `handleRehost` 语义）：worker 线程连接新主机，成功后无缝换链路（旧链路先摘 `on_disconnected` 再关，防误触发掉线），会话状态/呼号保持、不重发登录；失败留在旧连接；迁移中再次收到 `$XX` 忽略；换链后复位 PI 应答标志，收到新服务器首条消息后补发 PI + 全量 ACC（幂等，兼容无会话同步的私有网络） |
 | 静音 | `#MU<sender>:<receiver>:1|0` |
 
 ## 5. 位置上报
