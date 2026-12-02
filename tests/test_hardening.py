@@ -155,7 +155,13 @@ class TestPeerInputSanitising(unittest.TestCase):
         self.assertFalse(_valid_callsign("A" * 40))
         self.assertFalse(_valid_callsign("SJX 110"))
         self.assertFalse(_valid_callsign("SJX:110"))
-        self.assertFalse(_valid_callsign("呼号"))
+        # 中文呼号合法（本服务器允许）：2026-12-02 真机 MSFS 侧整名玩家
+        # 被旧 ASCII 白名单挡在 roster 外
+        self.assertTrue(_valid_callsign("CSN康神开播"))
+        self.assertTrue(_valid_callsign("呼号"))
+        # 但 UTF-8 字节数超过 C 侧 callsign[24] 的 23 字节要拒绝
+        self.assertFalse(_valid_callsign("康神开播了呀哈哈"))   # 8 汉字=24B
+        self.assertTrue(_valid_callsign("康神开播了呀哈"))      # 7 汉字=21B
 
     def test_family_is_bounded(self):
         self.assertEqual(_clean_family("A320"), "A320")

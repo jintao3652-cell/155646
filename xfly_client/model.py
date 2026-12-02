@@ -143,11 +143,18 @@ def facility_name(facility: int) -> str:
 # 呼号白名单：FSD 呼号是字母数字 + 下划线（管制席位如 ZGGG_TWR），真实最长 12。
 # 超过 16 或含其它字符的一律视为伪造/污染 —— 这类字符串会进 roster JSON，
 # 插件按定长缓冲解析，超长值会把整份 roster 撑到 64 KB 行上限之外。
-_CALLSIGN_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+_CALLSIGN_RE = re.compile(r"^[^\s\x00-\x1f\x7f:]{1,16}$")
 
 
 def _valid_callsign(callsign: str) -> bool:
-    return bool(_CALLSIGN_RE.match(callsign or ""))
+    # 白名单本意是对端可控字符串进 roster JSON 的护栏。2026-12-02 真机发现
+    # 本服务器允许中文呼号（"CSN康神开播"），旧版 ^[A-Za-z0-9_-]{1,16}$ 把
+    # 整名玩家挡在 roster 外——对端在两个方向都看不到他。JSON 转义本身无
+    # 注入风险，真正的硬限制是两端 C 侧 Player.callsign[24]（snprintf 23
+    # 字节截断）：超限呼号在插件端会截成乱码，故按 UTF-8 字节数卡 23。
+    # 冒号仍拒绝（FSD 行协议分隔符），空白与控制字符拒绝（日志/行安全）。
+    return (bool(_CALLSIGN_RE.match(callsign or ""))
+            and len((callsign or "").encode("utf-8")) <= 23)
 
 
 def _near_null_coords(lat: float, lon: float) -> bool:

@@ -443,13 +443,16 @@ class AiObjectLifecycleTest(unittest.TestCase):
 
         旧实现把 20s 断线喂进 avg_interval → player_delay 冲到 8s，
         converge_to(oldest) 又把 AI 拉回断线前的旧机场，之后一直追旧帧。
+
+        2026-12-02：阈值随 avg_interval 自适应（去重后真实 @ 间隔实测 5s，
+        固定 2s 会把每个新帧误判成断流复位并清 avg_interval，永远弹跳），
+        并设 10s 下限兜底。
         """
         self.assertIn("POS_GAP_RESET_SEC", self.header)
         body = self.players[self.players.index("void push_fix"):
                             self.players.index("static double lerp_lon",
                                                self.players.index("void push_fix"))]
-        self.assertIn("now - newest->ts > POS_GAP_RESET_SEC", body,
-                      "重连首帧必须识别为断流恢复")
+        self.assertIn("gap_lim", body, "断流复位阈值必须自适应")
         self.assertIn("players_reset_position(p, 0)", body)
         self.assertIn("newest = NULL", body)
         reset = self.players[self.players.index("void players_reset_position"):
@@ -457,6 +460,23 @@ class AiObjectLifecycleTest(unittest.TestCase):
         self.assertIn("p->avg_interval = 0.0", reset)
         self.assertIn("p->have_first_fix = 0", reset)
         self.assertIn("p->last_conv_ts = 0.0", reset)
+
+    def test_push_fix_dedups_repeated_roster_frames(self):
+        """1Hz roster 重推同一位置不能当成新帧。
+
+        MConnect 2026-12-02 真机 MSFS20：重复帧把 avg_interval 污染成 ≈1s，
+        插值退化成"零速 4s → 1s 滑动"，模型每 5s 跳一次。XConnect 66bc880
+        已同款修复，MConnect 必须保持同构。
+        """
+        body = self.players[self.players.index("void push_fix"):
+                            self.players.index("static double lerp_lon",
+                                               self.players.index("void push_fix"))]
+        self.assertIn("same_pos", body, "必须识别位置重复帧")
+        self.assertIn("same_att", body, "必须识别姿态重复帧")
+        self.assertIn("与 XConnect", body, "与 XConnect 保持同构注释")
+        # 去重命中必须提前返回，且就地刷新速度字段
+        self.assertIn("return;", body)
+        self.assertIn("n->vx = vx", body)
 
     def test_large_jump_snaps_from_render_point(self):
         """整条 ring 都停在旧位置时也要按大跳吸附（不能只比 older↔newest）。"""

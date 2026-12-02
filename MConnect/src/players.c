@@ -157,18 +157,67 @@ void push_fix(Player* p, double lat, double lon, double alt_m,
     PositionFix* slot;
     int restart = 0;
 
-    /* FSD 断线 1~30s：roster 保持不变（见 model.py::_on_fsd_socket_down），
-     * 但位置流中断。重连后的第一包与断线前的旧帧同处一个 ring：
-     *   - 插值会跨断线段取旧帧；
-     *   - 长间隙被 EWMA 吃进去 → player_delay 冲到 8s → 渲染点一直追旧帧；
-     *   - converge_to(oldest) 目标就是断线前的机场。
-     * 因此这里按"新会话首帧"处理：清 ring、清收敛计时、下一帧直接吸附。 */
-    if (newest && now - newest->ts > POS_GAP_RESET_SEC) {
-        xc_logf("ai: %s 位置流中断 %.1fs，复位插值缓冲并吸附到新位置"
-                "（%.4f/%.4f）", p->callsign, now - newest->ts, lat, lon);
-        players_reset_position(p, 0);
-        newest = NULL;
-        restart = 1;
+    /* 重复帧去重（与 XConnect 66bc880 同构）：roster 1s 一推，而对端的
+     * 位置可能 5s 才有一个 @（服务器转发节流）。把重复值当新帧会污染
+     * avg_interval（≈1s → 渲染延迟缩到 1.5s），插值退化成
+     * "零速保持 4s → 1s 滑到新点"，滑行中的模型表现成每 5s 跳一次
+     * （2026-12-02 真机 MSFS20 复现；XP 侧 2026-11-25 已同款修复）。 */
+    if (newest) {
+        const double m_per_deg = 111320.0;
+        const double d2r = 3.14159265358979323846 / 180.0;
+        const double dlat_m = fabs(lat - newest->lat) * m_per_deg;
+        const double dlon_m = fabs(lon - newest->lon) * m_per_deg *
+                              fabs(cos(lat * d2r));
+        const int same_pos = dlat_m < 0.5 && dlon_m < 0.5 &&
+                             fabs(alt_m - newest->alt) < 0.5;
+        const int same_att =
+            fabs(angle_delta(newest->heading, heading)) < 0.2 &&
+            fabs(pitch - newest->pitch) < 0.2 &&
+            fabs(roll - newest->roll) < 0.2;
+        if (same_pos && same_att) {
+            PositionFix* n = &p->fixes[p->fix_head];
+            n->gs = gs;
+            n->agl = agl_m;
+            n->on_ground = on_ground;
+            /* 位置没变也要刷新速度：悬停/停机时速度从非零落到 0 正是一次
+             * "位置不变但状态变了"的更新，丢掉它就等于让对端一直按旧速度
+             * 外推。 */
+            if (has_vel) {
+                n->vx = vx; n->vy = vy; n->vz = vz;
+                n->p_rate = p_rate; n->q_rate = q_rate; n->r_rate = r_rate;
+                n->has_vel = 1;
+            }
+            return;
+        }
+    }
+
+    if (newest) {
+        const double dt = now - newest->ts;
+        if (dt > 1e-3) {
+            if (p->avg_interval <= 0.0) p->avg_interval = dt;
+            else p->avg_interval = 0.9 * p->avg_interval + 0.1 * dt;
+        }
+        /* FSD 断线 1~30s：roster 保持不变（见 model.py::_on_fsd_socket_down），
+         * 但位置流中断。重连后的第一包与断线前的旧帧同处一个 ring：
+         *   - 插值会跨断线段取旧帧；
+         *   - 长间隙被 EWMA 吃进去 → player_delay 冲到 8s → 渲染点一直追旧帧；
+         *   - converge_to(oldest) 目标就是断线前的机场。
+         * 因此按"新会话首帧"处理：清 ring、清收敛计时、下一帧直接吸附。
+         * 阈值必须随真实帧距自适应并设 10s 下限：去重后真实 @ 间隔在本
+         * 服务器实测 5s，旧固定 2s 会把每个新帧都误判成断流复位，且复位
+         * 清 avg_interval 后下一帧再复位——永远弹跳。EWMA 提前到复位判定
+         * 之前更新，保证复位后首个新帧就能重新播种 avg_interval。 */
+        {
+            double gap_lim = p->avg_interval * 3.0;
+            if (gap_lim < 10.0) gap_lim = 10.0;
+            if (dt > gap_lim) {
+                xc_logf("ai: %s 位置流中断 %.1fs，复位插值缓冲并吸附到新位置"
+                        "（%.4f/%.4f）", p->callsign, dt, lat, lon);
+                players_reset_position(p, 0);
+                newest = NULL;
+                restart = 1;
+            }
+        }
     }
 
     if (restart) {
@@ -181,13 +230,6 @@ void push_fix(Player* p, double lat, double lon, double alt_m,
         p->fix_head = (p->fix_head + 1) % FIX_MAX;
         if (p->fix_count < FIX_MAX) p->fix_count++;
         slot = &p->fixes[p->fix_head];
-        if (newest) {
-            const double dt = now - newest->ts;
-            if (dt > 1e-3) {
-                if (p->avg_interval <= 0.0) p->avg_interval = dt;
-                else p->avg_interval = 0.9 * p->avg_interval + 0.1 * dt;
-            }
-        }
     }
     slot->lat = lat;
     slot->lon = lon;
