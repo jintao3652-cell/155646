@@ -17,7 +17,7 @@ from ..aircraft_profile import AircraftParts, SERVER_LIGHT_KEYS, SOURCE_FSD
 from ..logutil import redact
 from .auth import FsdAuthState
 from .link import FsdLink, SERVER_CALLSIGN
-from .parser import ParsedPacket, parse
+from .parser import ParsedPacket, parse, try_get_simdata
 
 STATE_DISCONNECTED = "Disconnected"
 STATE_CONNECTING = "Connecting"
@@ -28,6 +28,9 @@ POSITION_INTERVAL = 5.0
 INTERIM_POSITION_INTERVAL = 1.0   # #SB VI 中间位置（swift 1s）
 VISUAL_POSITION_INTERVAL = 0.2    # ^ 视觉位置（swift 200ms）
 KEEPALIVE_INTERVAL = 60.0
+# Euroscope SIMDATA 订阅（§12.2）：登录完成后向伪呼号 @94835 发一次请求，
+# 服务器随后推送 SIMDATA 数据行。XFLYSIM_NO_SIMDATA=1 可关闭。
+SIMDATA_ENABLED = os.environ.get("XFLYSIM_NO_SIMDATA", "0") != "1"
 
 # —— swift fsdclient.h 定时器/速率参数（docs/FSD_PROTOCOL.md §13）——
 SEND_QUEUE_INTERVAL = 0.010             # c_sendFsdMsgIntervalMsec：发送队列处理周期
@@ -411,6 +414,8 @@ class FsdSession:
         # 断线重连后只有 1~5s 窗口，不能等 1Hz 推送 tick。
         self.on_online: Optional[Callable[[], None]] = None
         self.on_aircraft_config_received: Optional[Callable[[str, dict], None]] = None
+        # Euroscope SIMDATA 数据行（§12.2；SimData，位置+部件+机型涂装）
+        self.on_simdata_received: Optional[Callable[[object], None]] = None
 
         # 机模配置 ACC：上次发送（全量基准）、令牌桶、全量快照
         self._acfg_last_sent: Optional[dict] = None
@@ -507,6 +512,11 @@ class FsdSession:
         # 与 PI/ACC 的首包调度相互独立；重连路径必须走这里。
         if self.on_online:
             self.on_online()
+        # 订阅 Euroscope SIMDATA 流（swift 在登录流程里发一次同样的请求）。
+        # 只依赖已建立的连接，与 PI/ACC 的退避调度互不影响。
+        if SIMDATA_ENABLED:
+            self._send(pk.simdata_request(self.callsign))
+            self._log("[fsd] SIMDATA subscribe -> @94835")
         # 2 秒后再发首轮 PI/ACC（此时服务器多半已完成登录），随后按退避重发。
         # SWIFT_EXACT：swift 不主动推 PI/ACC，设为极大值让循环不再触发，
         # 只保留对 PIR / {"request":"full"} 的应答。
@@ -1346,9 +1356,15 @@ class FsdSession:
             if p.from_:
                 self.send_capabilities(p.from_)
 
+        elif p.kind == "SIMDATA":
+            # Euroscope SIMDATA（§12.2）：位置/姿态/部件 + 机型涂装。
+            sd = try_get_simdata(p)
+            if sd is not None and self.on_simdata_received:
+                self.on_simdata_received(sd)
+
         # swift Ref T297：远端位置 fix 到达时更新动态时间偏移（@6000/高频1500）
         if (p.from_ and p.from_ != self.callsign
-                and (p.kind in ("@", "^", "#SL", "#ST")
+                and (p.kind in ("@", "^", "#SL", "#ST", "SIMDATA")
                      or (p.kind == "#SB" and p.type == "VI"))):
             self._received_position_fix(p.from_)
 

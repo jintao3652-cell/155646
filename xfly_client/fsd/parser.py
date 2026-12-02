@@ -60,6 +60,48 @@ class AtcPositionData:
     lon: float = 0.0
 
 
+@dataclass
+class SimData:
+    """Euroscope SIMDATA（docs/FSD_PROTOCOL.md §12.2，swift EuroscopeSimData）。
+
+    ``bank``/``pitch`` 存**真实姿态**：线上值按 FSD 约定与实际姿态反号
+    （同 PBH），swift 在 handleEuroscopeSimData 里同样取负还原。
+    """
+    callsign: str = ""
+    model: str = ""          # 对端机型串（Euroscope 报文原样）
+    livery: str = ""
+    timestamp_ms: int = 0    # 对端发送时刻（本端不消费，偏移按到达间隔估算）
+    lat: float = 0.0
+    lon: float = 0.0
+    alt_ft: int = 0
+    heading: float = 0.0
+    bank: float = 0.0        # 已还原符号
+    pitch: float = 0.0       # 已还原符号
+    gs_kt: int = 0
+    on_ground: bool = False
+    gear_pct: float = 0.0
+    thrust_pct: float = 0.0
+    lights_flags: int = 0
+
+
+# 灯光位标志（§12.2；与 swift CAircraftLights 语义对齐，键名用 canonical
+# snake_case，可直接并入 AircraftParts 的 lights 字典）。wing 无对应位。
+SIMDATA_LIGHT_BITS: dict[str, int] = {
+    "nav_on": 0x008,
+    "beacon_on": 0x002,
+    "landing_on": 0x020,
+    "taxi_on": 0x040,
+    "strobe_on": 0x004,
+    "logo_on": 0x200,
+    "recognition_on": 0x080,
+    "cabin_on": 0x400,
+}
+
+
+def simdata_lights(flags: int) -> dict[str, bool]:
+    return {k: bool(flags & bit) for k, bit in SIMDATA_LIGHT_BITS.items()}
+
+
 def _visual_velocity(f: list[str]) -> dict:
     """解析 `^` 尾部的速度向量与角速度。
 
@@ -92,7 +134,7 @@ def _visual_velocity(f: list[str]) -> dict:
     return out
 
 
-_NO_TO = {"@", "^", "#ST", "#SL", "#DP", "#DA", "%"}
+_NO_TO = {"@", "^", "#ST", "#SL", "#DP", "#DA", "%", "SIMDATA"}
 _WITH_TO = {"#AP", "#AA", "#TM", "#SB", "$DI", "$ID", "$ER",
             "$AX", "$AR", "$CQ", "$CR", "$PI", "$PO", "$ZC",
             "$ZR", "$FP", "$!!"}
@@ -105,7 +147,7 @@ def get_kind(line: str) -> str:
         return line[0]
     for prefix in ("#SB", "#ST", "#SL", "#DP", "#DA", "#AP", "#AA", "#TM",
                    "$DI", "$ID", "$ER", "$AX", "$AR", "$CQ", "$CR",
-                   "$PI", "$PO", "$ZC", "$ZR", "$!!"):
+                   "$PI", "$PO", "$ZC", "$ZR", "$!!", "SIMDATA"):
         if line.startswith(prefix):
             return prefix
     return line[:2]
@@ -118,6 +160,10 @@ def parse(line: str) -> ParsedPacket:
 
     kind = get_kind(line)
     rest = line[len(kind):]
+    if kind == "SIMDATA" and rest.startswith(":"):
+        # SIMDATA 与首字段间有冒号（$CQ<from> 等前缀则紧贴首字段），
+        # 剥掉后 f 恰为规格 18 字段：f[0]=空、f[1]=呼号、…、f[17]=灯光标志
+        rest = rest[1:]
     f = rest.split(":")
 
     if kind in _NO_TO:
@@ -129,7 +175,10 @@ def parse(line: str) -> ParsedPacket:
         else:
             # %from:freq:facility:vis:rating:lat:lon:0
             # #DPfrom:cid  / 快位置 from:lat:lon:...
+            # SIMDATA::<sender>:<model>:… （f[0] 是线上的空字段）
             p.from_ = f[0] if f else ""
+            if kind == "SIMDATA":
+                p.from_ = f[1] if len(f) > 1 else ""
             p.flds = f
     elif kind in _WITH_TO:
         p.kind = kind
@@ -246,6 +295,40 @@ def try_get_pilot_position(p: ParsedPacket) -> PilotPositionData | None:
             return None
 
     return None
+
+
+def try_get_simdata(p: ParsedPacket) -> SimData | None:
+    """解析 Euroscope SIMDATA 数据行（§12.2，18 字段）。
+
+    线序：SIMDATA:<空>:<呼号>:<model>:<livery>:<时间戳>:<lat>:<lon>:<alt>:
+          <heading>:<bank>:<pitch>:<gs>:<onGround>:<gear%>:<thrust%>:0:0.0:<灯光标志>
+    缺字段/非数字 → None（与其他解析器一致的严格策略）。
+    thrust%/中间两个固定字段线上有值但 swift 不消费，这里只保留原值。
+    """
+    if p.kind != "SIMDATA" or len(p.flds) < 18:
+        return None
+    f = p.flds
+    try:
+        return SimData(
+            callsign=f[1],
+            model=f[2],
+            livery=f[3],
+            timestamp_ms=int(float(f[4])) if f[4] else 0,
+            lat=float(f[5]),
+            lon=float(f[6]),
+            alt_ft=int(float(f[7])),
+            heading=float(f[8]),
+            # FSD 约定 pitch/bank 与真实姿态反号（swift 取负还原，同 PBH）
+            bank=-float(f[9]),
+            pitch=-float(f[10]),
+            gs_kt=int(float(f[11])),
+            on_ground=bool(int(float(f[12]))),
+            gear_pct=float(f[13]),
+            thrust_pct=float(f[14]),
+            lights_flags=int(float(f[17])),
+        )
+    except (ValueError, IndexError):
+        return None
 
 
 def extract_fields(data) -> dict:

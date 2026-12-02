@@ -21,8 +21,8 @@ from . import aircraft_db
 from .aircraft_profile import AircraftParts, AircraftProfile, SOURCE_FSD, SOURCE_GUESS
 from .fsd import packet as pk
 from .fsd.parser import (
-    AtcPositionData, PilotPositionData, ParsedPacket,
-    try_get_atc_position, try_get_pilot_position,
+    AtcPositionData, PilotPositionData, ParsedPacket, SimData,
+    simdata_lights, try_get_atc_position, try_get_pilot_position,
 )
 from .fsd.session import FsdSession, STATE_DISCONNECTED, STATE_ONLINE
 from .registration import (
@@ -372,6 +372,7 @@ class NetworkModel:
         session.on_plane_info_received = self._on_plane_info_received
         session.on_flight_plan_received = self._on_flight_plan_received
         session.on_aircraft_config_received = self._on_aircraft_config_received
+        session.on_simdata_received = self._on_simdata_received
         session.on_text_received = lambda f, m: self.on_text_received and \
             self.on_text_received(f, m)
         session.on_metar_received = lambda m: self.on_metar_received and \
@@ -394,6 +395,7 @@ class NetworkModel:
             session.on_position_packet = None
             session.on_plane_info_requested = None
             session.on_plane_info_received = None
+            session.on_simdata_received = None
             session.on_socket_down_event = None
             session.on_online = None
             session.disconnect()
@@ -808,6 +810,65 @@ class NetworkModel:
             except Exception:
                 tr.parts = {}
             self._pl_last_seen[sender] = time.monotonic()
+
+    def _on_simdata_received(self, sd: SimData) -> None:
+        """Euroscope SIMDATA 流（§12.2）：远端位置/姿态/灯光/起落架 + 机型涂装。
+
+        与 PI 的分工：PI 是机型识别主链路，且本客户端把注册号放在 PI LIVERY
+        里 —— SIMDATA 的 model/livery 只在对应字段为空时**补位**，不覆盖已有
+        识别结果（否则会把 PI 推导出的注册号冲掉）。
+        灯光/起落架是真实遥测，经 AircraftParts 归一化后**增量合并**进 parts
+        （保留此前 ACC 可能已给出的襟翼/扰流板/引擎），并标 parts_source=fsd。
+        """
+        if sd is None or not _valid_callsign(sd.callsign) \
+                or sd.callsign == self.my_callsign:
+            return
+        changed = False
+        roster_structure_changed = False
+        with self._gate:
+            # 幽灵帧门：坐标≈0 的默认帧只保活，不建新玩家（与位置包同策略）
+            if _near_null_coords(sd.lat, sd.lon):
+                if sd.callsign in self._players:
+                    self._pl_last_seen[sd.callsign] = time.monotonic()
+                return
+            tr = self._players.get(sd.callsign)
+            had_pos = tr.has_pos if tr is not None else False
+            if tr is None:
+                tr = PlayerTrack(callsign=sd.callsign)
+            tr.lat = sd.lat
+            tr.lon = sd.lon
+            tr.has_pos = True
+            tr.alt_ft = sd.alt_ft
+            tr.gs_kt = sd.gs_kt
+            tr.heading = sd.heading
+            tr.bank = sd.bank
+            tr.pitch = sd.pitch
+            tr.on_ground = sd.on_ground
+            self._players[sd.callsign] = tr
+            self._pl_last_seen[sd.callsign] = time.monotonic()
+            # 部件：灯光位标志 → canonical 灯键；gear% 非零即放下（swift
+            # setGearDown(m_gearPercent) 同语义），经归一化再合并。
+            try:
+                inc = AircraftParts.from_raw(
+                    {"lights": simdata_lights(sd.lights_flags),
+                     "gear_down": sd.gear_pct > 0.0,
+                     "on_ground": sd.on_ground},
+                    source=SOURCE_FSD).to_incremental_json()
+                inc.pop("is_full_data", None)
+                _merge_parts(tr.parts, inc)
+                tr.parts["parts_source"] = SOURCE_FSD
+            except Exception:
+                pass
+            # 身份补位：只填空字段，PI（含注册号）优先
+            if not tr.aircraft and sd.model:
+                tr.aircraft = _clean_text(sd.model, 16)
+            if not tr.livery and sd.livery:
+                tr.livery = _clean_text(sd.livery, 32)
+            if not had_pos:
+                roster_structure_changed = True
+            changed = True
+        if changed:
+            self._notify_roster_changed(immediate=roster_structure_changed)
 
     def _on_flight_plan_received(self, from_callsign: str, fp_type: str,
                                  flds: list[str], raw: str) -> None:

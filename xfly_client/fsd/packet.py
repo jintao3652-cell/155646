@@ -396,6 +396,16 @@ def client_query_fp(callsign: str, target: str) -> str:
     return f"$CQ{callsign}:SERVER:FP:{target}"
 
 
+SIMDATA_SERVICE = "@94835"
+
+
+def simdata_request(callsign: str) -> str:
+    """订阅 Euroscope SIMDATA 流（§12.2；swift ClientQueryType::EuroscopeSimData）。
+
+    登录完成后发一次，伪呼号 @94835 的服务端随后推 SIMDATA 数据行。"""
+    return f"$CQ{callsign}:{SIMDATA_SERVICE}:SIMDATA:1"
+
+
 def caps_response(callsign: str, to: str,
                   capabilities: "tuple[str, ...] | list[str]" = ()) -> str:
     """CAPS 应答：`$CR<呼号>:<目标>:CAPS:<cap>=1:...`。

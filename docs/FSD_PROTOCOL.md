@@ -501,6 +501,20 @@ RatingTooLow、InvalidClient、AuthTimeout。
 - 共 18 字段；灯光标志为位标志（nav=0x008、beacon=0x002、landing=0x020、
   taxi=0x040、strobe=0x004、logo=0x200、recognition=0x080、cabin=0x400）
 
+**本地实现（2026-12-02）**：已实现。
+- 订阅：登录完成（STATE_ONLINE）即发一次 `$CQ<呼号>:@94835:SIMDATA:1`
+  （`packet.simdata_request()`，与 swift 登录流程同语义）；`XFLYSIM_NO_SIMDATA=1` 关闭。
+- 解析：`parser.try_get_simdata()` 严格 18 字段；`SIMDATA` 前缀与首字段间有冒号
+  （区别于 `$CQ<from>` 紧贴首字段），剥离后 f[1]=呼号…f[17]=灯光标志；
+  pitch/bank 按 FSD 约定取负还原为真实姿态（swift 同）。灯光标志解析为
+  canonical 灯键（`parser.SIMDATA_LIGHT_BITS`）。
+- 消费：`session` 分发至 `on_simdata_received`，且计入 Ref T297 位置偏移样本；
+  `model._on_simdata_received()` 更新 PlayerTrack 位置/姿态/地速/地面位，
+  灯光+起落架（gear%>0 视为放下，同 swift `setGearDown(m_gearPercent)`）经
+  `AircraftParts` 归一化**增量合并**进 parts（保留已有 ACC 襟翼/扰流板/引擎）；
+  model/livery **只在字段为空时补位**——PI 是机型主链路且本客户端把注册号
+  放在 PI LIVERY，不得被 SIMDATA 覆盖。
+
 ### 12.3 ATIS（Legacy 服务器）
 
 - 客户端发 `$CQ<呼号>:<管制>:ATIS`
