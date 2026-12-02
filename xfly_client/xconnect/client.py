@@ -560,10 +560,22 @@ class XConnectClient:
             except OSError:
                 pass
 
-    def send_players(self, my_cid: str, players: list[PlayerEntry]) -> None:
-        payload = json.dumps({
+    def send_players(self, my_cid: str, players: list[PlayerEntry],
+                     session: str = "") -> None:
+        """推一帧完整 roster。
+
+        `session` = 生产这帧的 NetworkModel 实例标识（每次 __init__ 生成）。
+        桥客户端是应用级共享的，一旦某个模型退休时漏停推送线程，插件会
+        收到两个生产者交替推来的名单（一份空、一份真），表现为
+        `players updated (n=N)` 与 `(n=0)` 每秒震荡。带上 session 后插件
+        能按来源认主，丢弃非主来源的帧。旧插件忽略未知键，向前兼容。
+        """
+        doc = {
             "type": "Send:OPD:FSD9", "mycid": my_cid,
-            "data": [p.__dict__ for p in players]}, ensure_ascii=False)
+            "data": [p.__dict__ for p in players]}
+        if session:
+            doc["session"] = session
+        payload = json.dumps(doc, ensure_ascii=False)
         self._last_players_payload = payload
         self._send(payload)
 

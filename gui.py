@@ -240,9 +240,16 @@ class XflyGui:
     def _disconnect(self) -> None:
         if self.model is None:
             return
+        model = self.model
+        dropped = getattr(self, "_dropped_model", None)
 
         def worker() -> None:
-            self.model.stop_fsd()      # 用户主动断开：清 roster
+            model.stop_fsd()      # 用户主动断开：清 roster
+            # 模型必须退休：否则 netmodel-push 线程仍每秒往共享桥客户端
+            # 推一帧空名单，插件侧表现为 n=N / n=0 每秒交替震荡。
+            model.close()
+            if dropped is not None and dropped is not model:
+                dropped.close()
             self.model = None
             self._dropped_model = None
             self._post("disconnected")

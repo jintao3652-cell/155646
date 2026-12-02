@@ -427,7 +427,11 @@ void update_players(double now) {
     for (i = 0; i < PLAYER_MAX; i++) {
         Player* p = &g_players[i];
         const PositionFix* f;
-        int range_ok = 1;   /* 本机位置不可用时不设门 */
+        /* 默认**不**允许建实例：连一帧位置都没有的玩家（刚 memset 出来的
+         * 空槽、孤立的幽灵条目）建了也摆不出去。旧实现默认 1，于是
+         * "本帧无 fix → 放行加载 → 下一帧按范围释放"每帧来回一次，
+         * 现场日志里就是 12140km 外那架每秒几十次 load/释放的抖动。 */
+        int range_ok = 0;
         if (!p->active) continue;
 
         /* 超时清理：无活跃玩家时循环体为空，遍历开销可忽略 */
@@ -442,6 +446,7 @@ void update_players(double now) {
          * 重载）；未加载的在创建门外不加载。玩家表项保留，机型/涂装
          * 缓存不动。 */
         f = fix_at(p, 0);
+        range_ok = (f != NULL);   /* 有位置帧才有资格建实例 */
         if (s_own_lat_ref && s_own_lon_ref && f) {
             PositionFix own;
             double dist;

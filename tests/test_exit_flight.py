@@ -53,6 +53,10 @@ class _FakeModel:
     def stop_fsd(self, clear_roster=True):
         self.stop_args = clear_roster
 
+    def close(self):
+        """webapp/gui 的退场路径现在要求模型退休（停推送线程）。"""
+        self.closed = True
+
 
 class TestApiAutoDisconnect(unittest.TestCase):
     def setUp(self):

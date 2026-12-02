@@ -29,6 +29,32 @@
 
 ### Fixed
 
+- **roster 推送「n=0 / n=N 每秒交替」震荡（2026-12-02，根治）**。
+  现场 `xconnect.log`：1950 秒里 1869 秒是 **2 帧/秒**，`players updated (n=1)`
+  与 `(n=0)` 严格交替；同场还伴随 `parts:` 在 `fsd_parts` / `not_set` 间跳、
+  12140km 外的幽灵玩家每帧 load→free 反复。根因在客户端：`NetworkModel.__init__`
+  起 `netmodel-push`（1Hz）与 `netmodel-gc`（5s）两个线程，只有 `shutdown()`
+  会停它们；而 webapp/gui 的退场路径（用户断开、退出飞行自动断开）只调
+  `stop_fsd()` 就把模型引用丢掉 —— 孤儿模型的推送线程继续用**应用级共享的**
+  `XConnectClient` 每秒推一帧空名单，新模型同时推真名单，于是插件侧看到
+  「空/满」交替（多断几次就 3 帧/秒、4 帧/秒，日志里都有）。最小复现
+  `.workbuddy/repro_roster_osc.py` 修复前输出 `[n=0, n=1] × 4`。
+  修法分三层：
+  1. `NetworkModel` 加 `close()`（停线程、卸 FSD、**不**额外推空名单），
+     `_push_loop`/`_gc_loop` 改 `Event.wait` 以便立即退出；
+  2. `_push_loop` 加会话门：`fsd is None` 一帧都不推（断线保留 roster 的
+     窗口期也不再推旧名单，重连由 `_resync_roster_on_online` 补）；
+  3. webapp/gui 的 `disconnect` / `_exit_flight_worker` / `_on_fsd_dropped`
+     复用模型与 `close()` 对齐，`close()` 应用退出时也回收 dropped 模型。
+  插件侧同时加防御纵深（旧版客户端仍会被兜住）：新增 `roster_guard.c`
+  纯状态机 —— 按 `session`（每个模型一个 UUID，新客户端每条 OPD 携带）或
+  旧客户端的 `mycid` 认主，非主来源帧丢弃（旧主静默 >2.5s 或挑战者带人
+  而旧主在推空名单时换主），并对空名单做 2 帧去抖，单帧 `n=0` 不落缺席。
+  另修 `players.c`：没有位置帧的玩家不再建 CSL 实例（`range_ok` 默认 0），
+  消掉"加载→释放"每帧抖动。测试：Python 570 全过（含新增
+  `tests/test_roster_single_producer.py` 11 条）；C 侧 `ctest` 2/2 通过
+  （新增 `roster_guard_test`）。
+
 - **ACC 形状干净了，站点 aircraft 部件区仍全是默认值（2026-11-30，第十七轮）**。
   13:28 真机：`[ACC ] ✓ config 只有白名单七个键`，但站点 `engines=null`、
   `lights` 全 false、`gearDown=false`、`flapsPct=0` —— 整个部件区没被采纳。

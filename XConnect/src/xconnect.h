@@ -96,5 +96,7 @@ static inline double xc_now_sec(void) {
 
 /* 写诊断日志（插件目录 xconnect.log）。路径由 XPluginStart 初始化。 */
 void xconnect_logf(const char* fmt, ...);
+/* 同上的 va_list 形式：供需要自己节流的模块转发（roster_guard.c）。 */
+void xconnect_logf_v(const char* fmt, va_list ap);
 
 #endif /* XCONNECT_H */

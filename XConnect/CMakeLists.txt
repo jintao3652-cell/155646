@@ -35,7 +35,7 @@ endif()
 
 add_library(XConnect MODULE
     src/xconnect.c src/datarefs.c src/players.c src/labels.c src/json.c
-    src/net.c src/csl.c)
+    src/net.c src/csl.c src/roster_guard.c)
 target_include_directories(XConnect PRIVATE "${XPLM_BASE}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 # SDK 430 起不再自动定义 XPLM200 系列版本宏，须由插件显式声明，
@@ -72,6 +72,24 @@ if(XCONNECT_BUILD_TESTS)
     endif()
     add_test(NAME csl_match_test
              COMMAND csl_match_test "${CMAKE_CURRENT_BINARY_DIR}/csltest")
+
+    # roster 名单帧守卫（来源仲裁 + 空帧去抖）：纯状态机，无 XPLM 调用。
+    add_executable(roster_guard_test test/roster_guard_test.c src/roster_guard.c)
+    target_include_directories(roster_guard_test PRIVATE
+        "${XPLM_BASE}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(roster_guard_test PRIVATE
+        XPLM200 XPLM210 XPLM300 XPLM400 XPLM410 XPLM420 XPLM430)
+    if(MSVC)
+        target_compile_options(roster_guard_test PRIVATE /utf-8 /W3)
+    endif()
+    if(WIN32)
+        target_compile_definitions(roster_guard_test PRIVATE IBM _CRT_SECURE_NO_WARNINGS)
+    elseif(APPLE)
+        target_compile_definitions(roster_guard_test PRIVATE APL)
+    else()
+        target_compile_definitions(roster_guard_test PRIVATE LIN)
+    endif()
+    add_test(NAME roster_guard_test COMMAND roster_guard_test)
 endif()
 
 if(WIN32)

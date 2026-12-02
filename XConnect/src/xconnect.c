@@ -13,6 +13,7 @@
 #include "players.h"
 #include "labels.h"
 #include "xstr.h"
+#include "roster_guard.h"
 
 /* 桥协议版本（客户端握手/诊断用） */
 #define XCONNECT_PROTOCOL 1
@@ -109,10 +110,12 @@ static void maybe_rotate_log(void) {
 }
 
 /* 写诊断日志（插件目录 xconnect.log）。飞行的每一步关键入口都记录，
- * 崩溃后可从最后一行定位阶段。 */
-void xconnect_logf(const char* fmt, ...) {
+ * 崩溃后可从最后一行定位阶段。
+ *
+ * 拆出 va_list 版本：roster_guard.c 之类的纯逻辑模块要用自己的节流
+ * 包装转发可变参数，不能二次 va_start。 */
+void xconnect_logf_v(const char* fmt, va_list ap) {
     char ts[32];
-    va_list ap;
     if (!g_log_path[0]) return;
     if (!g_log_lock_init) {
         LOCK_INIT(&g_log_lock);
@@ -126,14 +129,19 @@ void xconnect_logf(const char* fmt, ...) {
             snprintf(ts, sizeof(ts), "%.0f", xc_now_sec());
             fputs(ts, g_log_fp);
             fputs(" ", g_log_fp);
-            va_start(ap, fmt);
             vfprintf(g_log_fp, fmt, ap);
-            va_end(ap);
             fputs("\n", g_log_fp);
             fflush(g_log_fp);
         }
     }
     LOCK_LEAVE(&g_log_lock);
+}
+
+void xconnect_logf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    xconnect_logf_v(fmt, ap);
+    va_end(ap);
 }
 
 /* 插件卸载时落盘并关闭日志句柄（网络线程已退出后调用）。
@@ -162,6 +170,32 @@ static void handle_xpdr_command(const Json* root);
 /* 定义在下方；handle_client_line 解析远端 ACC 部件时先用到 */
 static int jnum_field(const Json* obj, const char* key, double* out);
 
+/* ---------------- roster 名单帧守卫 ----------------
+ *
+ * 规则本体在 roster_guard.c（纯状态机、无 XPLM/网络依赖、带单元测试）。
+ * 这里只负责从报文里取来源标识：session（每个 NetworkModel 一个 UUID）
+ * 优先，旧客户端没有 session 时退回 mycid。
+ * 背景见 roster_guard.h —— 2026-12-02 现场 n=0 与 n=N 每秒交替，根因是
+ * 客户端退出路径漏停推送线程，孤儿模型仍在推空名单。
+ */
+static const char* roster_source_id(const Json* root, char* buf, size_t cap) {
+    const Json* j = json_get(root, "session");
+    if (!j || j->type != JSON_STR || !j->sval || !j->sval[0])
+        j = json_get(root, "mycid");
+    if (!j || j->type != JSON_STR || !j->sval || !j->sval[0]) return NULL;
+    snprintf(buf, cap, "%s", j->sval);
+    return buf;
+}
+
+static RosterGuard g_roster_guard;
+
+/* 返回 1 = 接受本帧；0 = 丢弃（抖动或非主来源）。 */
+static int roster_accept_frame(const Json* root, int n, double now) {
+    char id[40];
+    return roster_guard_accept(&g_roster_guard,
+                               roster_source_id(root, id, sizeof id), n, now);
+}
+
 static void handle_client_line(const char* line) {
 #ifdef _WIN32
     __try {
@@ -174,7 +208,11 @@ static void handle_client_line(const char* line) {
         if (jt && jt->type == JSON_STR) {
             if (strcmp(jt->sval, "Send:OPD:FSD9") == 0) {
                 const Json* data = json_get(root, "data");
-                if (data && data->type == JSON_ARR) {
+                /* roster_accept_frame：来源仲裁 + 空帧去抖（见函数注释）。
+                 * 丢弃的帧不动 g_atc_count / 玩家表，日志里也不会再出现
+                 * n 在 0 与 N 之间反复跳的行。 */
+                if (data && data->type == JSON_ARR &&
+                    roster_accept_frame(root, json_len(data), xc_now_sec())) {
                     int i, n = json_len(data);
                     LOCK_ENTER(g_players_lock);
                     g_atc_count = 0;

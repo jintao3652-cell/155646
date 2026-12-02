@@ -215,7 +215,8 @@ class TestSoftwareCli(unittest.TestCase):
                     [sys.executable, script, "--software-api", api_uri,
                      "--software-uuid", "uuid-1", "--base-dir", base,
                      *args, "--json"],
-                    capture_output=True, text=True, cwd=root_dir)
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", cwd=root_dir)
 
             checked = run("--check")
             self.assertEqual(checked.returncode, 1, checked.stderr)

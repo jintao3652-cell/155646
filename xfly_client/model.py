@@ -14,6 +14,7 @@ import math
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -259,6 +260,9 @@ class NetworkModel:
         self.on_fsd_state_changed: Optional[Callable[[str], None]] = None
 
         self._stop = threading.Event()
+        # 本模型实例的推送来源标识：随每条 OPD 下发，插件据此认主。
+        # 多生产者（孤儿模型、双开客户端）时插件只会采纳其中一个来源。
+        self._session_id = uuid.uuid4().hex[:12]
         self._gc_thread = threading.Thread(
             target=self._gc_loop, name="netmodel-gc", daemon=True)
         self._gc_thread.start()
@@ -415,9 +419,39 @@ class NetworkModel:
         if clear_roster:
             self._clear_roster()
 
+    def close(self) -> None:
+        """让这个模型退休：停后台线程并卸掉 FSD，**不再推 roster**。
+
+        与 shutdown() 的分工：
+          * shutdown() 是"用户主动断开"的完整收尾（清 roster 并推一次空名单，
+            让场景立刻清空）；
+          * close() 是"这个模型对象不再代表当前会话"——线程必须停，否则
+            `netmodel-push` 会永远每秒推一次 roster。历史上 webapp 的
+            disconnect()/退出飞行只调了 stop_fsd() 就丢引用，孤儿模型的
+            推送线程继续用**共享的** XConnectClient 每秒发空名单，
+            插件侧表现就是 `players updated (n=N)` 与 `(n=0)` 每秒交替震荡
+            （2026-12-02 现场日志 + 最小复现均确认）。
+
+        这里**不**清 roster、**不**额外推空名单：退场路径自己决定要不要清
+        （webapp 的断开是 stop_fsd() → 清；意外断线保留 roster 以便重连复用）。
+        """
+        self._stop.set()
+        current = threading.current_thread()
+        for th in (self._push_thread, self._gc_thread):
+            if th.is_alive() and th is not current:
+                th.join(timeout=1.5)
+        if self.fsd is not None:
+            self._detach_fsd()
+
     def shutdown(self) -> None:
+        # 先停推送线程再清 roster：否则 stop_fsd() 推出的那条空名单之后，
+        # 已进入 sleep 的推送线程还会再补一帧。
         self._stop.set()
         self.stop_fsd()
+        current = threading.current_thread()
+        for th in (self._push_thread, self._gc_thread):
+            if th.is_alive() and th is not current:
+                th.join(timeout=1.5)
         if self._owns_xconnect:
             self.xconnect.stop()
 
@@ -907,8 +941,9 @@ class NetworkModel:
     # ---------- 后台循环 ----------
 
     def _gc_loop(self) -> None:
-        while not self._stop.is_set():
-            time.sleep(5.0)
+        # 用 Event.wait 而不是 sleep：close() 置位 _stop 时线程能立刻退出，
+        # 不用等满 5s（否则 close() 的 join 超时，线程残活）。
+        while not self._stop.wait(5.0):
             changed = False
             now = time.monotonic()
             with self._gate:
@@ -930,8 +965,15 @@ class NetworkModel:
     # ---------- roster 推送（→ 插件渲染 CSL） ----------
 
     def _push_loop(self) -> None:
-        while not self._stop.is_set():
-            time.sleep(ROSTER_PUSH_INTERVAL)
+        while not self._stop.wait(ROSTER_PUSH_INTERVAL):
+            # 没有 FSD 会话 = 手里没有权威名单，一律不推。
+            # 这一条是"多生产者"的根闸：桥客户端是应用级共享实例，只要有
+            # 一个模型的线程还活着，它就会每秒往同一个 socket 里塞一帧；
+            # 退场路径一旦漏停线程，插件就会收到"空名单/真名单"交替。
+            # 断线保留 roster 的路径（keep_roster=True）此时 fsd 为 None，
+            # 也不再推旧名单——重连后由 _resync_roster_on_online 立即补一帧。
+            if self.fsd is None:
+                continue
             try:
                 self.push_roster()
             except Exception as exc:
@@ -1035,7 +1077,8 @@ class NetworkModel:
                 ))
 
         self.xconnect.send_atc(atc_list)
-        self.xconnect.send_players(self.my_cid, player_list)
+        self.xconnect.send_players(self.my_cid, player_list,
+                                   session=self._session_id)
         # 机型/涂装未知的玩家：PIR + FSIPIR 双请求（swift / FSInn 两系客户端），
         # 收到 PI/FSIPI 应答后 aircraft/airline 更新，下一轮 roster 携带正确
         # 机型与涂装供插件选 CSL

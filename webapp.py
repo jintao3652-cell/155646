@@ -709,13 +709,21 @@ class Api:
     def disconnect(self) -> dict:
         self._exit_flight_deadline = 0.0
         model, self._model = self._model, None
-        if model is None:
+        dropped, self._dropped_model = self._dropped_model, None
+        if model is None and dropped is None:
             return {"ok": True}
 
         def worker() -> None:
             # 仅断开 FSD；X-Plane 数据源为应用级共享，保持监听
-            model.stop_fsd()      # 用户主动断开：清 roster
-            self._dropped_model = None
+            if model is not None:
+                model.stop_fsd()      # 用户主动断开：清 roster
+                # 必须让模型退休：只 stop_fsd() 而丢掉引用的话，
+                # `netmodel-push` 线程仍活着，会每秒往**共享的**桥客户端
+                # 推一帧空名单 → 插件侧 n=N / n=0 每秒交替震荡。
+                model.close()
+            if dropped is not None and dropped is not model:
+                # 意外断线留下的可复用模型，用户没再连就一起退休。
+                dropped.close()
             self._push("disconnected", None)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -779,6 +787,8 @@ class Api:
         self._model = None
         self._dropped_model = None
         model.stop_fsd()
+        # 这一局已经结束，模型也随之退休（停 netmodel-push/gc 线程）。
+        model.close()
         self._push("log", self._tr("[i] 已退出当前飞行，FSD 连接已自动断开"))
         self._push("disconnected", None)
         self._push("fsdstate", self.status())
@@ -1057,8 +1067,11 @@ class Api:
         except Exception:
             pass
         model, self._model = self._model, None
+        dropped, self._dropped_model = self._dropped_model, None
         if model is not None:
             model.shutdown()
+        if dropped is not None and dropped is not model:
+            dropped.close()   # 意外断线留下的可复用模型也要退休（停线程）
         self._xconnect.stop()
         if self._cfg.mconnect_stop_on_exit:
             self._bridge.stop()
