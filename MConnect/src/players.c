@@ -1218,8 +1218,8 @@ static int ai_write_pose(Player* p, double now) {
         }
     }
 
-    hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
-                                 p->object_id, DEF_AI_POS, 1,
+    hr = g_sc.SetDataOnSimObject(g_sc_handle, DEF_AI_POS,
+                                 p->object_id, SC_DATA_SET_FLAG_DEFAULT, 1,
                                  (DWORD)sizeof(AiPoseRaw), &pose);
     if (FAILED(hr)) {
         /* SIZE_MISMATCH 最常见（定义与结构体不一致），只记一次以免刷日志 */
@@ -1560,8 +1560,8 @@ static void ai_write_parts(Player* p, const PositionFix* f, double now) {
         datadefs_fill_ai_parts(&raw, gear, p->flaps_pct, p->spoilers_out,
                                p->engines_on, p->engine_count, throttle_in,
                                p->rpm_known, p->eng_rpm);
-        hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
-                                     p->object_id, DEF_AI_PARTS, 1,
+        hr = g_sc.SetDataOnSimObject(g_sc_handle, DEF_AI_PARTS,
+                                     p->object_id, SC_DATA_SET_FLAG_DEFAULT, 1,
                                      (DWORD)sizeof(AiPartsRaw), &raw);
         g_ai_parts_write_tried = 1;
         if (SUCCEEDED(hr)) g_ai_parts_write_ok = 1;

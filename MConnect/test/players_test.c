@@ -121,9 +121,9 @@ static HRESULT WINAPI fake_release(HANDLE h, DWORD obj, DWORD req) {
     g_release_calls++;
     return g_release_hr;
 }
-static HRESULT WINAPI fake_setdata(HANDLE h, DWORD flags, DWORD obj,
-                                   DWORD def, DWORD cnt, DWORD cb, void* data) {
-    (void)h; (void)flags; (void)obj; (void)def; (void)cnt; (void)cb; (void)data;
+static HRESULT WINAPI fake_setdata(HANDLE h, DWORD def, DWORD obj,
+                                   DWORD flags, DWORD cnt, DWORD cb, void* data) {
+    (void)h; (void)def; (void)obj; (void)flags; (void)cnt; (void)cb; (void)data;
     g_setdata_calls++;
     return g_setdata_hr;
 }

@@ -339,9 +339,17 @@ typedef HRESULT (WINAPI* PFN_SC_RequestDataOnSimObject)(HANDLE hSimConnect,
                                                         SIMCONNECT_OBJECT_ID ObjectID,
                                                         DWORD Period, DWORD Flags,
                                                         DWORD origin, DWORD interval, DWORD limit);
-typedef HRESULT (WINAPI* PFN_SC_SetDataOnSimObject)(HANDLE hSimConnect, DWORD Flags,
-                                                    SIMCONNECT_OBJECT_ID ObjectID,
+/* ⚠️ 参数顺序必须与 SDK SimConnect.h 逐个对齐：
+ *   SimConnect_SetDataOnSimObject(HANDLE, DefineID, ObjectID, Flags,
+ *                                 ArrayCount, cbUnitSize, pDataSet)
+ * 旧实现写成 (Handle, Flags, ObjectID, DefineID, ...) —— Flags 抢占
+ * DefineID 槽位，实际发出的 DefineID=0（未注册）→ 所有 SetData 异步报
+ * UNRECOGNIZED_ID，而同步 HRESULT 恒 S_OK，能力探测/重建逻辑全部被瞒过。
+ * 表现：AI 模型只生成不移动（位置/部件/灯光/呼号写入全部无效）。 */
+typedef HRESULT (WINAPI* PFN_SC_SetDataOnSimObject)(HANDLE hSimConnect,
                                                     SIMCONNECT_DATA_DEFINITION_ID DefineID,
+                                                    SIMCONNECT_OBJECT_ID ObjectID,
+                                                    DWORD Flags,
                                                     DWORD ArrayCount, DWORD cbUnitSize,
                                                     void* pDataSet);
 typedef HRESULT (WINAPI* PFN_SC_RequestSystemState)(HANDLE hSimConnect,

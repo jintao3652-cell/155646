@@ -690,8 +690,9 @@ static int exec_command(const Command* c) {
         {
             double v = (double)st;
             if (!g_sc.SetDataOnSimObject) return 0;
-            hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
-                                         SC_OBJECT_ID_USER, DEF_XPNDR_STATE, 1,
+            hr = g_sc.SetDataOnSimObject(g_sc_handle, DEF_XPNDR_STATE,
+                                         SC_OBJECT_ID_USER,
+                                         SC_DATA_SET_FLAG_DEFAULT, 1,
                                          (DWORD)sizeof(double), &v);
             xc_logf("control: XPNDR state canonical=%d -> msfs=%d hr=0x%08lx",
                     c->state, st, (unsigned long)hr);

@@ -136,9 +136,9 @@ static HRESULT WINAPI stub_transmit(HANDLE h, SIMCONNECT_OBJECT_ID oid, DWORD ev
     return S_OK;
 }
 
-static HRESULT WINAPI stub_setdata(HANDLE h, DWORD flags, SIMCONNECT_OBJECT_ID oid,
-                                   SIMCONNECT_DATA_DEFINITION_ID def, DWORD count,
-                                   DWORD unit, void* data) {
+static HRESULT WINAPI stub_setdata(HANDLE h, SIMCONNECT_DATA_DEFINITION_ID def,
+                                   SIMCONNECT_OBJECT_ID oid, DWORD flags,
+                                   DWORD count, DWORD unit, void* data) {
     (void)h; (void)flags; (void)oid; (void)count; (void)unit;
     g_cap.setdata_defid = def;
     g_cap.setdata_value = data ? *(double*)data : -1.0;

@@ -674,8 +674,8 @@ int datadefs_write_ai_lights(DWORD object_id, unsigned mask) {
     HRESULT hr;
     if (!g_sc_handle || !g_sc.SetDataOnSimObject || !object_id) return -1;
     raw.light_mask = lights_to_mask(mask);
-    hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
-                                 object_id, DEF_AI_LIGHTS, 1,
+    hr = g_sc.SetDataOnSimObject(g_sc_handle, DEF_AI_LIGHTS,
+                                 object_id, SC_DATA_SET_FLAG_DEFAULT, 1,
                                  (DWORD)sizeof(AiLightsRaw), &raw);
     return SUCCEEDED(hr) ? 0 : 1;
 }
@@ -719,8 +719,8 @@ int datadefs_write_ai_engines(DWORD object_id, unsigned engines_on,
     memset(&raw, 0, sizeof(raw));
     for (i = 0; i < engine_count; ++i)
         raw.combustion[i] = (engines_on & (1u << i)) ? 1 : 0;
-    hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
-                                 object_id, DEF_AI_ENGINE, 1,
+    hr = g_sc.SetDataOnSimObject(g_sc_handle, DEF_AI_ENGINE,
+                                 object_id, SC_DATA_SET_FLAG_DEFAULT, 1,
                                  (DWORD)sizeof(AiEngineRaw), &raw);
     return SUCCEEDED(hr) ? 0 : 1;
 }
@@ -933,8 +933,8 @@ int datadefs_write_ai_atcid(DWORD object_id, const char* callsign) {
     if (!g_sc_handle || !g_sc.SetDataOnSimObject || !object_id) return -1;
     memset(buf, 0, sizeof(buf));
     snprintf(buf, sizeof(buf), "%s", callsign ? callsign : "");
-    hr = g_sc.SetDataOnSimObject(g_sc_handle, SC_DATA_SET_FLAG_DEFAULT,
-                                 object_id, DEF_AI_ATCID, 1,
+    hr = g_sc.SetDataOnSimObject(g_sc_handle, DEF_AI_ATCID,
+                                 object_id, SC_DATA_SET_FLAG_DEFAULT, 1,
                                  (DWORD)sizeof(buf), buf);
     if (FAILED(hr)) {
         xc_logf("datadefs: AI ATC ID write failed hr=0x%08lx",
