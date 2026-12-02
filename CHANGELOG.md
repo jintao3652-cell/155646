@@ -6,6 +6,12 @@
 
 ### Added
 
+- **设置页新增 Model Matching Rule File（模型匹配目录自选，2026-12-02）**。
+  用户可自行设置 X-Plane CSL 文件夹、MSFS 2020/2024 Community 路径（分开填）；
+  MSFS 侧按关键词自动定位 AIG（aigtech / aig-airtraffic）与 FSLTL 包目录。
+  MConnect `--scan` 支持最多 4 个目录；X-Plane 桥支持运行中经 `CSLROOT` 热切换。
+- **第三方声明文件 THIRD-PARTY-NOTICES.txt**：Font Awesome Free 6.7.2
+  （字体 SIL OFL 1.1 / CSS-JS MIT / 图标 CC BY 4.0）的署名声明，随客户端包分发。
 - **`MConnectConsole.exe --wasm-selftest`：WASM 桥端到端自检**。
   `ready` 只证明 `MF.Clients.Add` 的 `Finished` 回包到了（注册握手成功），
   并不证明命令区可写、RPN 会被执行、LVars 数组能读回。自检用自造 LVar

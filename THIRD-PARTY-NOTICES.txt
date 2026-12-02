@@ -1,0 +1,23 @@
+# Third-Party Notices / 第三方组件声明
+
+本软件使用了以下第三方开源组件，特此声明。
+
+## Font Awesome Free 6.7.2
+
+- 来源：https://fontawesome.com
+- 仓库：https://github.com/FortAwesome/Font-Awesome
+
+### 许可证构成
+
+| 内容 | 许可证 |
+|---|---|
+| 字体文件（*.ttf / *.woff2） | SIL Open Font License 1.1 |
+| CSS / 全部 JS 文件 | MIT License |
+| 图标（SVG / CSS 引用的图形） | Creative Commons Attribution 4.0 (CC BY 4.0) |
+
+- SIL OFL 1.1 全文：https://openfontlicense.org
+- MIT License 全文：https://opensource.org/licenses/MIT
+- CC BY 4.0 全文：https://creativecommons.org/licenses/by/4.0/
+
+Font Awesome Free 允许免费商用、修改与再分发。依据 CC BY 4.0 的署名要求，
+分发包含 Font Awesome 的作品时须保留本声明文件。

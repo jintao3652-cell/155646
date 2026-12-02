@@ -76,6 +76,11 @@ def client_readme(v: str) -> str:
   配置与日志写在 exe 同目录（config/、logs/）。
   XUpdate.exe 是自更新器，可单独运行：XUpdate.exe --check
 
+第三方声明
+----------
+  THIRD-PARTY-NOTICES.txt —— 界面图标字体（Font Awesome Free）的开源许可证
+  与署名声明，请随软件一同保留分发。
+
 版本
 ----
   VERSION            {v}
@@ -195,6 +200,8 @@ def main() -> int:
         d.mkdir(parents=True, exist_ok=True)
         _copy(ROOT / "dist/XFlySimClient.exe", d / "XFlySimClient.exe")
         _copy(ROOT / "dist/XUpdate.exe", d / "XUpdate.exe")
+        # Font Awesome（webui 内嵌）为 CC BY 4.0 / OFL，署名声明必须随包分发。
+        _copy(ROOT / "THIRD-PARTY-NOTICES.txt", d / "THIRD-PARTY-NOTICES.txt")
         _finish(d, v, client_readme(v))
         built.append(f"client-{v}")
 
