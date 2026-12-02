@@ -42,11 +42,12 @@ from xfly_client.simbrief import import_plan as simbrief_import_plan
 from xfly_client.version import CLIENT_NAME, CLIENT_VERSION
 from xfly_client.xconnect.client import XConnectClient
 
-# 退出飞行后的确认窗口：换机时 X-Plane 会先 unload 再 load 用户飞机，
-# 若收到 in_flight=0 立刻断开，会把正常换机误判成退出飞行。等待这段时间，
-# 期间收到 in_flight=1 就取消。可用环境变量在测试中缩短。
+# 退出飞行 / 更换飞机：桥报告 in_flight=0 时**立即**断开 FSD，不设确认窗口。
+# 早期版本曾等 2s 防 X-Plane 换机（unload→load）误断，但需求是"只要退出
+# 当前飞行（含换机）就断开"，故取消延时。保留环境变量仅供极端场景把断开
+# 推迟若干秒，默认 0=立即；设为负会被钳到 0。
 EXIT_FLIGHT_GRACE = max(
-    0.0, float(os.environ.get("XFLYSIM_EXIT_FLIGHT_GRACE", "2") or 0))
+    0.0, float(os.environ.get("XFLYSIM_EXIT_FLIGHT_GRACE", "0") or 0))
 
 # 资源根：PyInstaller 打包后在 sys._MEIPASS 临时解包目录（webui/dist 经
 # --add-data 随包附带）；源码运行时为 webapp.py 所在目录。
@@ -660,11 +661,12 @@ class Api:
     # ---------- 退出飞行自动断开 ----------
 
     def _on_flight_status(self, doc: dict) -> None:
-        """桥报告 in_flight 变化。
+        """桥报告 in_flight 变化：0 = 用户退出当前飞行或更换飞机 → 立即断开 FSD。
 
-        X-Plane 换机时会先 PLANE_UNLOADED 再 PLANE_LOADED，所以不立刻断开，
-        而是等 EXIT_FLIGHT_GRACE 秒；期间回到在飞就取消。MSFS 退出飞行时
-        SimStop 后不会再有 SimStart，窗口结束后断开。
+        MSFS 的 SimStop、X-Plane 的 PLANE_UNLOADED 都是明确信号；换机同样按
+        "离开当前飞行"处理，收到 0 就断，不再等待 unload→load 回稳。
+        _exit_flight_deadline 仅作幂等锁：同一轮退出只启动一次断开线程；
+        收到 in_flight=1（重新连线/进入新飞行）时清零，允许下一轮再触发。
         """
         try:
             active = int(doc.get("in_flight", 1)) != 0
@@ -675,33 +677,32 @@ class Api:
             return
         if self._exit_flight_deadline > 0 or self._model is None:
             return
-        self._exit_flight_deadline = time.monotonic() + EXIT_FLIGHT_GRACE
+        self._exit_flight_deadline = time.monotonic() + max(EXIT_FLIGHT_GRACE, 1e-6)
         reason = str(doc.get("reason") or "unknown")
         self._push("log", self._tr(
-            f"[i] 检测到已退出飞行（{reason}），"
-            f"{EXIT_FLIGHT_GRACE:g}s 后自动断开 FSD"))
+            f"[i] 检测到退出当前飞行（{reason}），自动断开 FSD"))
         threading.Thread(target=self._exit_flight_worker, daemon=True).start()
 
     def _exit_flight_worker(self) -> None:
         deadline = self._exit_flight_deadline
+        # EXIT_FLIGHT_GRACE 默认 0；仅当显式配置延时才在这里等待。
         while deadline > 0.0 and time.monotonic() < deadline:
-            time.sleep(0.1)
-            # 被新 flight_status(1) 或新一轮计时取消
+            time.sleep(0.05)
             if self._exit_flight_deadline != deadline:
                 return
         if self._exit_flight_deadline != deadline:
             return
         self._exit_flight_deadline = 0.0
-        if self._xconnect.in_flight:
-            return
         model = self._model
         if model is None:
             return
         # 与用户主动断开一致：清 roster（这一局已经结束，不再保留他机模型）。
+        # 不做 _xconnect.in_flight 复查：换机时 unload→load 可能已回到 1，
+        # 但需求是离开当前飞行即断，复查会把该断开取消掉。
         self._model = None
         self._dropped_model = None
         model.stop_fsd()
-        self._push("log", self._tr("[i] 已退出飞行，FSD 连接已自动断开"))
+        self._push("log", self._tr("[i] 已退出当前飞行，FSD 连接已自动断开"))
         self._push("disconnected", None)
         self._push("fsdstate", self.status())
 

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import time
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -81,17 +80,39 @@ class TestApiAutoDisconnect(unittest.TestCase):
         self.assertEqual(model.stop_args, True)
         self.assertIn(("disconnected", None), list(self.api._events))
 
-    def test_reenter_cancels_pending_disconnect(self):
+    def test_plane_swap_unload_disconnects_immediately(self):
+        """换机（plane_unloaded）与退出飞行一样立即断开，不因随后 load 取消。
+
+        需求：只要离开当前飞行（含换机）就断，不再留 2s 防误断窗口。
+        """
         model = self.api._model
-        webapp.EXIT_FLIGHT_GRACE = 1.0   # 留出可观察的待确认窗口
+        webapp.EXIT_FLIGHT_GRACE = 0.0
         self.api._on_flight_status({"in_flight": 0, "reason": "plane_unloaded"})
-        self.assertGreater(self.api._exit_flight_deadline, 0.0)
+        self.api._exit_flight_worker()
+        self.assertIsNone(self.api._model)
+        self.assertEqual(model.stop_args, True)
+
+        # 随后的 plane_loaded 只清零幂等锁，不会把已断开的连接恢复
         self.api._on_flight_status({"in_flight": 1, "reason": "plane_loaded"})
-        self.assertEqual(self.api._exit_flight_deadline, 0.0)
-        # 后台确认线程应在下一个 0.1s 轮询里发现取消并退出
-        time.sleep(0.15)
-        self.assertIs(self.api._model, model)
-        self.assertIsNone(model.stop_args)
+        self.assertIsNone(self.api._model)
+
+    def test_inflight_recheck_no_longer_cancels_disconnect(self):
+        """worker 不再因桥已回到 in_flight=1 而跳过断开（换机场景）。"""
+        model = self.api._model
+        webapp.EXIT_FLIGHT_GRACE = 0.0
+        self.api._on_flight_status({"in_flight": 0, "reason": "plane_unloaded"})
+        # 模拟换机瞬间桥状态已翻回在飞
+        self.api._xconnect.in_flight = 1
+        self.api._exit_flight_worker()
+        self.assertIsNone(self.api._model)
+        self.assertEqual(model.stop_args, True)
+
+    def test_idempotent_lock_prevents_double_worker(self):
+        """同一轮退出只启动一次断开；已在处理时重复 in_flight=0 直接返回。"""
+        self.api._exit_flight_deadline = 1.0
+        self.api._on_flight_status({"in_flight": 0, "reason": "sim_stop"})
+        # 贯穿测试用伪时钟，deadline 不应刷新成新值
+        self.assertEqual(self.api._exit_flight_deadline, 1.0)
 
 
 if __name__ == "__main__":
