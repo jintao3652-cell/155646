@@ -237,21 +237,19 @@ class AiObjectLifecycleTest(unittest.TestCase):
                       "零轮询（页面未加载）必须有明确告警日志")
 
     def test_lights_event_fallback_when_mask_ignored(self):
-        """掩码写入被机模无视（回读持续漂移）时，事件通道必须全量重申。
+        """事件通道必须**无条件**全量重申，不能依赖"漂移检测"这个间接证据。
 
-        实测 FSLTL A333（CHH7956）对 LIGHT ON STATES 写入完全无效：
-        探针回读累计 1000+ 次漂移、回读恒为模拟器默认灯态 0xF。老逻辑
-        事件"只在变化时发"，首轮发完 lights_sent==lights 就再也不会发
-        —— 掩码失效的机模从此保持错误灯态。回读漂移 ≥ 阈值后事件必须
-        每次重申全量发 6 盏 ON/OFF。"""
+        实测：FSLTL A333（CHH7956）对 LIGHT ON STATES 写入完全无效（探针
+        回读累计 1000+ 次漂移）；而对象刚建、机模不吃掩码、回读定义没注册
+        成功时，探针根本抓不到漂移 —— 旧逻辑"掩码不可用 或 漂移≥阈值才全量
+        发"就会漏，MSFS 按昼夜自己点灯，用户看到"灯光还是不对"。
+        现在 6 个事件 / 2s 无条件全量发；掩码通道只作为加速手段保留。"""
         self.assertIn("AI_LIGHT_EVT_DRIFT", self.header)
         start = self.players.index("static void ai_write_lights")
         end = self.players.index("/* 引擎燃烧位通道能力 */", start)
         body = self.players[start:end]
-        self.assertIn("evt_all = (!g_ai_light_mask_ok ||\n"
-                      "                   p->light_rb_drift >= "
-                      "AI_LIGHT_EVT_DRIFT);", body,
-                      "掩码不可用或回读证明被无视时必须启用事件全量兜底")
+        self.assertIn("evt_all = 1;", body,
+                      "事件通道必须无条件全量重申")
         self.assertIn("if (!evt_all && (p->lights & bit) == (sent & bit)) "
                       "continue;", body,
                       "只有 evt_all 关闭时才允许按'变化'过滤事件")

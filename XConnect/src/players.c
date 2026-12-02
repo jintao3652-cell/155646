@@ -222,6 +222,20 @@ static int velocity_plausible(const PositionFix* f) {
  * 系统性偏向内侧，速度向量才是真实切线。角速度同理，姿态也能推进。
  *
  * X-Plane 轴系：x=+东, y=+上, z=+南 → dlat = -vz·dt，dlon = +vx·dt。 */
+/* 角速度外推钳位（度）：
+ * 对端若仍跑旧版客户端，p/q 两个角速度是**反的**（历史 bug：`^` 的
+ * pitchRate 被填了滚转率、bankRate 填了俯仰率）。滚转率 0.3 rad/s 外推
+ * 1s 就是 17° 假俯仰 —— 机头一秒钟上下点几次，正是"整机一抖一抖"。
+ * 客户端修好后这里是兜底：坏数据顶多让姿态变钝，不会抽。 */
+#define RATE_EXTRAP_PITCH_MAX_DEG 6.0
+#define RATE_EXTRAP_ROLL_MAX_DEG  10.0
+
+static double clamp_deg(double v, double lim) {
+    if (v > lim) return lim;
+    if (v < -lim) return -lim;
+    return v;
+}
+
 static void extrapolate_by_velocity(const PositionFix* f, double ahead, Player* p) {
     const double d2r = 3.14159265358979323846 / 180.0;
     const double coslat = cos(f->lat * d2r);
@@ -235,8 +249,10 @@ static void extrapolate_by_velocity(const PositionFix* f, double ahead, Player* 
     /* 在地面时不按垂直速度推算高度：轮挡/滑行时 vy 是噪声，推出去就是"陷地/悬空" */
     p->cur_alt = f->on_ground ? f->alt : f->alt + f->vy * ahead;
     p->cur_heading = f->heading + f->r_rate * ahead / d2r;
-    p->cur_pitch = f->pitch + f->q_rate * ahead / d2r;
-    p->cur_roll = f->roll + f->p_rate * ahead / d2r;
+    p->cur_pitch = f->pitch +
+                   clamp_deg(f->q_rate * ahead / d2r, RATE_EXTRAP_PITCH_MAX_DEG);
+    p->cur_roll = f->roll +
+                  clamp_deg(f->p_rate * ahead / d2r, RATE_EXTRAP_ROLL_MAX_DEG);
 
     while (p->cur_lon > 180.0) p->cur_lon -= 360.0;
     while (p->cur_lon < -180.0) p->cur_lon += 360.0;

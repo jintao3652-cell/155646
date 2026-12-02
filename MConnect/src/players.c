@@ -267,6 +267,17 @@ static int velocity_plausible(const PositionFix* f) {
     return v <= 1200.0 && r <= 9.0;
 }
 
+/* 角速度外推钳位（度）：与 XConnect 同阈值，理由见那边的注释 ——
+ * 对端跑旧客户端时 p/q 是反的，一个真滚转率就能把俯仰推出去十几度。 */
+#define RATE_EXTRAP_PITCH_MAX_DEG 6.0
+#define RATE_EXTRAP_ROLL_MAX_DEG  10.0
+
+static double clamp_deg(double v, double lim) {
+    if (v > lim) return lim;
+    if (v < -lim) return -lim;
+    return v;
+}
+
 /* 用遥测速度向量外推：转弯中两帧连线是弦，速度向量才是切线。 */
 static void extrapolate_by_velocity(const PositionFix* f, double ahead, Player* p) {
     const double d2r = 3.14159265358979323846 / 180.0;
@@ -280,8 +291,10 @@ static void extrapolate_by_velocity(const PositionFix* f, double ahead, Player* 
     p->cur_lon = lerp_lon(f->lon, f->lon + dlon, 1.0);
     p->cur_alt = f->on_ground ? f->alt : f->alt + f->vy * ahead;
     p->cur_heading = f->heading + f->r_rate * ahead / d2r;
-    p->cur_pitch = f->pitch + f->q_rate * ahead / d2r;
-    p->cur_roll = f->roll + f->p_rate * ahead / d2r;
+    p->cur_pitch = f->pitch +
+                   clamp_deg(f->q_rate * ahead / d2r, RATE_EXTRAP_PITCH_MAX_DEG);
+    p->cur_roll = f->roll +
+                  clamp_deg(f->p_rate * ahead / d2r, RATE_EXTRAP_ROLL_MAX_DEG);
 
     while (p->cur_lon > 180.0) p->cur_lon -= 360.0;
     while (p->cur_lon < -180.0) p->cur_lon += 360.0;
@@ -1239,8 +1252,12 @@ static int ai_write_pose(Player* p, double now) {
         double alt_m = p->cur_alt;
         int ground = f ? f->on_ground : 0;
 
-        if (ground && f && f->agl >= 0.0 && p->cur_alt > -1000.0) {
-            double terrain = p->cur_alt - f->agl;
+        if (ground && f && f->agl >= 0.0 && f->alt > -1000.0) {
+            /* 地形用**同一帧**的 alt/agl 相减：cur_alt 是渲染延迟后的插值高度，
+             * f->agl 是最新帧的离地高，两者跨帧相减时地形估计每帧都在变
+             * （AGL 本身带 ±1~3ft 量化噪声），写下去的高度跟着抖、模拟器再把
+             * AI 拉回去 —— 落地/滑行时"一上一下"的主因之一。 */
+            double terrain = f->alt - f->agl;
             if (fabs(f->agl) < 400.0 / 3.280839895) {
                 /* AGL 在 ±400ft 内才 trusting：超出说明遥测基准不对 */
                 alt_m = terrain;
@@ -1278,6 +1295,30 @@ static int ai_write_pose(Player* p, double now) {
                                   gs_write, ground,
                                   use_real_vel, vel_east, vel_up, vel_south);
         }
+    }
+
+    /* 位姿抖动诊断：MSFS 侧"一抖一抖"只能靠现场日志定位。把两类信号打出来：
+     *   - 姿态外推跑飞（cur_* 与最新帧差很大，通常是对端角速度异常或轴接错）；
+     *   - 高度逐帧跳变（>8ft/帧，地面吸附与模拟器回拉在互相顶）。
+     * 每玩家 5s 最多一条，不影响正常日志。 */
+    {
+        double d_pitch = f ? fabs(p->cur_pitch - f->pitch) : 0.0;
+        double d_roll = f ? fabs(p->cur_roll - f->roll) : 0.0;
+        double d_alt = (p->last_alt_written > -1.0e8)
+                           ? (pose.altitude - p->last_alt_written) : 0.0;
+        if ((d_pitch > 15.0 || d_roll > 30.0 || fabs(d_alt) > 8.0) &&
+            now - p->last_pose_log > 5.0) {
+            p->last_pose_log = now;
+            xc_logf("pose: %s d_pitch=%.1fdeg d_roll=%.1fdeg d_alt=%.1fft "
+                    "cur=(%.1f,%.1f,%.1f) fix=(%.1f,%.1f,%.1f) "
+                    "vel=(%.0f,%.0f,%.0f)fps ground=%d has_vel=%d",
+                    p->callsign, d_pitch, d_roll, d_alt,
+                    p->cur_pitch, p->cur_roll, p->cur_alt,
+                    f ? f->pitch : 0.0, f ? f->roll : 0.0, f ? f->alt : 0.0,
+                    pose.velocity_x, pose.velocity_y, pose.velocity_z,
+                    f ? f->on_ground : 0, f ? f->has_vel : 0);
+        }
+        p->last_alt_written = pose.altitude;
     }
 
     hr = g_sc.SetDataOnSimObject(g_sc_handle, DEF_AI_POS,
@@ -1431,12 +1472,13 @@ static void ai_write_lights(Player* p, double now) {
             if (now - p->last_light_write < 0.2) return;   /* 同帧内不重复刷 */
         }
         sent = need_all ? 0u : p->lights_sent;
-        /* 掩码通道 HRESULT 永远 S_OK，不代表生效 —— 探针回读是唯一裁判。
-         * 累计漂移 ≥ AI_LIGHT_EVT_DRIFT（实测 FSLTL A333 对 LIGHT ON
-         * STATES 写入完全无视）或掩码通道不可用时，事件通道每次重申
-         * 全量发（老逻辑"只在变化时发"，首轮之后一次都不发）。 */
-        evt_all = (!g_ai_light_mask_ok ||
-                   p->light_rb_drift >= AI_LIGHT_EVT_DRIFT);
+        /* 事件通道每次都全量重申（6 个事件 / 2s，成本可忽略）。
+         * 原逻辑只在"掩码通道不可用 / 探针抓到漂移"时才全量发 —— 而探针
+         * 在对象刚建、机模不吃 LIGHT ON STATES、或回读定义没注册成功时
+         * 根本抓不到漂移，于是 MSFS 自己按昼夜点灯、我们以为已经在管，
+         * 用户看到的就是"灯光还是不对"。事件是唯一确定能落到 AI 对象上的
+         * 通道，不该让它依赖漂移检测这个间接证据。 */
+        evt_all = 1;
     }
 
     /* 通道 A：总线掩码（最可靠，一次调用搞定全部灯） */

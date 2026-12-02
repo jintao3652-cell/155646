@@ -29,6 +29,30 @@
 
 ### Fixed
 
+- **MSFS 侧 AI 机「上下抖 / 鼻轮左右抖 / 灯光不对」（2026-12-02，第二轮）**。
+  - **角速度轴位错位（确证，客户端）**：`^` 视觉位置包的线序是
+    `pitchRate:headingRate:bankRate`（swift VISUPDATE），但发送端把
+    `(p_rate, r_rate, q_rate)` 原样塞进去 —— 对端拿到的 pitchRate 其实是
+    滚转率、bankRate 其实是俯仰率。外推时"滚转率驱动俯仰、俯仰率驱动
+    滚转"：转弯/颠簸里机头一秒钟上下点几次、机翼反向摆，正是 MSFS 侧看到
+    的"整机一抖一抖"。改成 `(q, r, p)`，并补 `tests/test_position_packets.py`
+    的往返 + 传参顺序用例。**两端都要升级**：只升一侧时旧端仍按反的收。
+  - **姿态外推钳位（两端）**：`RATE_EXTRAP_PITCH_MAX_DEG=6` /
+    `ROLL=10`。给还没升级的对端兜底 —— 坏速率顶多让姿态变钝，不会把机头
+    掀飞。XConnect / MConnect 的 `extrapolate_by_velocity` 同阈值。
+  - **接地高度改用同一帧数据（MConnect）**：旧代码用渲染延迟后的
+    `cur_alt` 减最新帧的 `agl` 求地形，跨帧相减 + AGL 量化噪声 → 写下去的
+    高度每帧都在变、模拟器再拉回去，落地/滑行时"一上一下"。改为
+    `f->alt - f->agl`（同一帧）。
+  - **灯光事件无条件全量重申（MConnect）**：旧逻辑只在"掩码通道不可用或
+    探针抓到漂移"时才全量发事件；而对象刚建、机模不吃 LIGHT ON STATES、
+    回读定义没注册成功时探针根本抓不到漂移 → MSFS 自己按昼夜点灯，用户看到
+    "灯光还是不对"。现在每 2s 无条件发 6 盏 ON/OFF（成本可忽略），掩码只作
+    加速通道。
+  - **新增位姿抖动诊断**：`pose: <呼号> d_pitch=… d_roll=… d_alt=…ft
+    cur=(…) fix=(…) vel=(…) ground=… has_vel=…`，每玩家 5s 最多一条，
+    专门抓"姿态外推跑飞 / 高度逐帧跳变"，下次现场直接可判。
+
 - **roster 推送「n=0 / n=N 每秒交替」震荡（2026-12-02，根治）**。
   现场 `xconnect.log`：1950 秒里 1869 秒是 **2 帧/秒**，`players updated (n=1)`
   与 `(n=0)` 严格交替；同场还伴随 `parts:` 在 `fsd_parts` / `not_set` 间跳、

@@ -1291,9 +1291,15 @@ class NetworkModel:
                 vel_ms=(float(getattr(fd, "vx", 0.0) or 0.0),
                         float(getattr(fd, "vy", 0.0) or 0.0),
                         float(getattr(fd, "vz", 0.0) or 0.0)),
-                rates_rad=(float(getattr(fd, "p_rate", 0.0) or 0.0),
+                # 线序是 pitch→heading→bank（swift VISUPDATE / packet.visual_position）：
+                #   pitchRate = q（俯仰率）、headingRate = r（偏航率）、bankRate = p（滚转率）
+                # 旧实现给成 (p, r, q)：俯仰率位置填滚转率、滚转率位置填俯仰率。
+                # 对端做姿态外推时就成了"滚转率驱动俯仰、俯仰率驱动滚转" ——
+                # 转弯/颠簸里机头一秒钟上下点几次、机翼反向摆，正是 MSFS 侧
+                # 看到的"整机一抖一抖 + 姿态发飘"（2026-12-02 定位）。
+                rates_rad=(float(getattr(fd, "q_rate", 0.0) or 0.0),
                            float(getattr(fd, "r_rate", 0.0) or 0.0),
-                           float(getattr(fd, "q_rate", 0.0) or 0.0)),
+                           float(getattr(fd, "p_rate", 0.0) or 0.0)),
                 # has_vel=0（桥没采到）时由 session 退回"地速×航向"合成
                 vel_valid=bool(getattr(fd, "has_vel", 0)),
                 nose_gear_deg=float(getattr(fd, "nose_gear_deg", 0.0) or 0.0),

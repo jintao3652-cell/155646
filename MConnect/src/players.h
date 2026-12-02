@@ -329,6 +329,11 @@ typedef struct {
     int     atcid_written;    /* 已写过 ATC ID（呼号标签，只写一次） */
 
     int active;
+    /* 位姿抖动诊断（节流日志用）：
+     *   last_pose_log   上次打 pose: 行的时间
+     *   last_alt_written 上次写进 SimConnect 的高度（ft），用于抓"逐帧跳变" */
+    double  last_pose_log;
+    double  last_alt_written;
 } Player;
 
 extern Player g_players[PLAYER_MAX];

@@ -38,5 +38,37 @@ class TestPositionPackets(unittest.TestCase):
         self.assertTrue(pp.on_ground)
 
 
+class TestVisualRateAxes(unittest.TestCase):
+    """`^` 的角速度三元组必须按 pitch→heading→bank 的线序落位。
+
+    2026-12-02：发送端把 (p, r, q) 原样塞进这个三元组，对端拿到的
+    pitchRate 其实是滚转率、bankRate 其实是俯仰率 —— 外推时"滚转率驱动
+    俯仰、俯仰率驱动滚转"，转弯/颠簸里机头一秒钟上下点几次，MSFS 侧看
+    AI 机就是"整机一抖一抖 + 姿态发飘"。
+    """
+
+    def test_rate_axes_roundtrip(self):
+        q, r, p = 0.031, 0.117, -0.052     # 俯仰 / 偏航 / 滚转（rad/s）
+        line = pk.visual_position(
+            "SJX110", 31.2, 121.34, 3000.0, 0.0, 0,
+            10.0, 0.0, -5.0,
+            pitch_rate=q, heading_rate=r, bank_rate=p)
+        pp = try_get_pilot_position(parse(line))
+        self.assertAlmostEqual(pp.q_rate, q, 4)   # 第 9 字段 = 俯仰率
+        self.assertAlmostEqual(pp.r_rate, r, 4)   # 第 10 字段 = 偏航率
+        self.assertAlmostEqual(pp.p_rate, p, 4)   # 第 11 字段 = 滚转率
+
+    def test_session_packs_qrp_order(self):
+        """model.py 组 rates_rad 时必须按 (q, r, p) —— 与线序同源。"""
+        import pathlib
+        src = (pathlib.Path(__file__).resolve().parent.parent
+               / "xfly_client" / "model.py").read_text(encoding="utf-8")
+        head = src.split("rates_rad=(", 1)[1].split("vel_valid=", 1)[0]
+        order = sorted(['"p_rate"', '"q_rate"', '"r_rate"'],
+                       key=head.index)
+        self.assertEqual(order, ['"q_rate"', '"r_rate"', '"p_rate"'],
+                         "rates_rad 必须按 (q, r, p) 传参，否则对端轴系错位")
+
+
 if __name__ == "__main__":
     unittest.main()
