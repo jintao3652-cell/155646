@@ -478,6 +478,30 @@ class AiObjectLifecycleTest(unittest.TestCase):
         self.assertIn("return;", body)
         self.assertIn("n->vx = vx", body)
 
+    def test_ai_pose_uses_real_velocity_not_pitch_synth(self):
+        """AI 位姿的垂直速度必须优先用 `^` 真实向量，禁止只靠 pitch 合成。
+
+        2026-12-02 真机 MSFS20：MSFS 在两次 SetDataOnSimObject 之间按
+        VELOCITY WORLD 积分位置，旧实现用 地速×sin(pitch) 合成爬升率，
+        平飞（pitch≈2.5°、真实爬升率≈0）与下降（机头抬起、垂直速度为负）
+        时是假速度 → 写入间爬升、写回时拉下，50Hz 锯齿 = 整机上下抽搐。
+        """
+        fill = self.datadefs[self.datadefs.index("void datadefs_fill_ai_pose"):
+                             self.datadefs.index("/* ---------------- 系统状态")]
+        self.assertIn("has_vel", fill, "fill_ai_pose 必须接受真实速度开关")
+        self.assertIn("vel_east_ms", fill)
+        self.assertIn("vel_up_ms", fill)
+        self.assertIn("vel_south_ms", fill)
+        self.assertIn("north_fps = -vel_south_ms", fill,
+                      "协议轴系 +南 → MSFS X 北必须取负")
+        # 调用侧：真实速度必须带水平模长 vs 地速一致性判据（防 `^` 过期残留）
+        caller = self.players[self.players.index("static int ai_write_pose"):
+                              self.players.index("/* ---------------- AI 部件驱动")]
+        self.assertIn("use_real_vel", caller)
+        self.assertIn("fabs(v_horiz - gs_ms)", caller,
+                      "旧向量与地速不符时必须退回合成，不能直接沿用")
+        self.assertIn("velocity_plausible(f)", caller)
+
     def test_large_jump_snaps_from_render_point(self):
         """整条 ring 都停在旧位置时也要按大跳吸附（不能只比 older↔newest）。"""
         start = self.players.index("void interpolate_player")

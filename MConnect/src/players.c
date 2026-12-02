@@ -1252,11 +1252,31 @@ static int ai_write_pose(Player* p, double now) {
          * 机位；只写位置不写（正确的）速度又会被当成瞬移而回弹。 */
         {
             double gs_write = f ? f->gs : 0.0;
+            double vel_east = 0.0, vel_up = 0.0, vel_south = 0.0;
+            int use_real_vel = 0;
             if (ground && gs_write < GROUND_EXTRAP_HOLD_KT) gs_write = 0.0;
+            /* 真实速度（`^` 携带）优先：MSFS 在两次写入之间按 VELOCITY WORLD
+             * 积分位置，合成爬升率（地速×sin(pitch)）在平飞/下降时是假速度，
+             * 锯齿抽搐的根源。可用性判据：水平模长须与地速一致 —— 客户端的
+             * 速度只在 `^` 后 2s 内标记有效，服务器 5s 节流下常是旧值；对端
+             * 停住后 gs 掉到 0 而旧向量还在，直接沿用会让模拟器两次写入
+             * 之间按旧速度漂移再被拉回，照样抽搐。 */
+            if (f && f->has_vel && velocity_plausible(f) &&
+                !(ground && gs_write < GROUND_EXTRAP_HOLD_KT)) {
+                const double v_horiz = sqrt(f->vx * f->vx + f->vz * f->vz);
+                const double gs_ms = gs_write * 0.514444;
+                if (fabs(v_horiz - gs_ms) <= gs_ms * 0.5 + 5.0) {
+                    vel_east = f->vx;
+                    vel_up = f->vy;
+                    vel_south = f->vz;
+                    use_real_vel = 1;
+                }
+            }
             datadefs_fill_ai_pose(&pose, p->cur_lat, p->cur_lon,
                                   alt_m * 3.280839895,
                                   p->cur_heading, p->cur_pitch, p->cur_roll,
-                                  gs_write, ground);
+                                  gs_write, ground,
+                                  use_real_vel, vel_east, vel_up, vel_south);
         }
     }
 

@@ -302,10 +302,14 @@ void datadefs_build_flight_json(char* out, int size);
 void datadefs_remember_engines(const char* icao, int n);
 void datadefs_clear_engine_memo(void);
 
-/* 供 players.c 使用：把 AiPoseRaw 填成当前要写入的值（角度/速度换算集中在此）。 */
+/* 供 players.c 使用：把 AiPoseRaw 填成当前要写入的值（角度/速度换算集中在此）。
+ * has_vel=1 时 vel_*_ms 为协议轴系真实速度（m/s，+东/+上/+南，roster `^` 携带）；
+ * has_vel=0 时退回"地速×航向/俯仰"合成（平飞/下降时会失真，见实现注释）。 */
 void datadefs_fill_ai_pose(AiPoseRaw* pose, double lat, double lon, double alt_ft,
                            double heading_deg, double pitch_deg, double bank_deg,
-                           double gs_kt, int on_ground);
+                           double gs_kt, int on_ground,
+                           int has_vel, double vel_east_ms, double vel_up_ms,
+                           double vel_south_ms);
 
 /* 当前模拟是否已进入飞行（RequestSystemState "Sim" / SimStart/SimStop）。 */
 int  datadefs_sim_running(void);

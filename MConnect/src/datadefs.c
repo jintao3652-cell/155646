@@ -2123,14 +2123,26 @@ void datadefs_build_flight_json(char* out, int size) {
  * 真实位移由我们每帧写的 PLANE LATITUDE/LONGITUDE/ALTITUDE 决定，速度分量
  * 只是给 AI 系统一个"我在动"的提示，避免它把每帧瞬移当异常并回弹。
  *
+ * ⚠️ 垂直分量绝不能用 pitch 合成：MSFS 会在两次写入之间按 VELOCITY WORLD
+ * 积分位置，下个写入再把我们插值出的高度盖回去。合成爬升率 = 地速×sin(pitch)
+ * 与真实垂直速度在平飞（pitch≈2.5°、爬升率≈0）和下降（机头抬起、垂直速度为负）
+ * 时差出每秒几十英尺 —— 模拟器两次写入之间按假速度爬、写回时又拉下来，
+ * 50Hz 锯齿就成了肉眼可见的"整机上下抽搐"（2026-12-02 真机复现）。所以
+ * 对端 `^` 携带的真实速度向量（m/s，+东/+上/+南）可用时必须原样使用，
+ * 只有 has_vel=0（对端桥没采到）才退回合成。
+ *
  * on_ground 时把垂直速度清零，否则地面滑行会因微小爬升率而"跳动"。 */
 void datadefs_fill_ai_pose(AiPoseRaw* pose, double lat, double lon, double alt_ft,
                            double heading_deg, double pitch_deg, double bank_deg,
-                           double gs_kt, int on_ground) {
+                           double gs_kt, int on_ground,
+                           int has_vel, double vel_east_ms, double vel_up_ms,
+                           double vel_south_ms) {
     const double d2r = 3.14159265358979323846 / 180.0;
+    const double ms_to_fps = 1.0 / 0.3048;
     double gs_fps = gs_kt * 1.6878099;      /* kt → ft/s */
     double hdg = heading_deg * d2r;
     double vz_body = gs_fps * cos(pitch_deg * d2r);
+    double north_fps, east_fps, up_fps;
 
     if (!pose) return;
     memset(pose, 0, sizeof(*pose));
@@ -2142,14 +2154,27 @@ void datadefs_fill_ai_pose(AiPoseRaw* pose, double lat, double lon, double alt_f
     pose->heading = heading_deg;
     pose->on_ground = on_ground ? 1.0 : 0.0;
 
-    /* WORLD：北向 = cos(hdg)，东向 = sin(hdg) */
-    pose->velocity_x = vz_body * cos(hdg);
-    pose->velocity_y = on_ground ? 0.0 : vz_body * sin(pitch_deg * d2r);
-    pose->velocity_z = vz_body * sin(hdg);
+    if (has_vel) {
+        /* 真实速度：协议轴系（+东/+上/+南 m/s）→ MSFS WORLD（X 北/Y 上/Z 东 ft/s） */
+        north_fps = -vel_south_ms * ms_to_fps;
+        east_fps  =  vel_east_ms  * ms_to_fps;
+        up_fps    =  vel_up_ms    * ms_to_fps;
+        vz_body   = sqrt(north_fps * north_fps + east_fps * east_fps);
+    } else {
+        /* 合成：北向 = cos(hdg)，东向 = sin(hdg)，垂直 = 地速×sin(pitch) */
+        north_fps = vz_body * cos(hdg);
+        east_fps  = vz_body * sin(hdg);
+        up_fps    = vz_body * sin(pitch_deg * d2r);
+    }
+
+    /* WORLD：X 北 / Y 上 / Z 东 */
+    pose->velocity_x = north_fps;
+    pose->velocity_y = on_ground ? 0.0 : up_fps;
+    pose->velocity_z = east_fps;
 
     /* BODY：前向 Z，右向 X */
     pose->vel_body_x = 0.0;
-    pose->vel_body_y = on_ground ? 0.0 : vz_body * sin(pitch_deg * d2r);
+    pose->vel_body_y = on_ground ? 0.0 : up_fps;
     pose->vel_body_z = vz_body;
 }
 
