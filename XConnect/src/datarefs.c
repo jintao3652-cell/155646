@@ -1237,11 +1237,18 @@ void build_flight_data(char* out, int size) {
          * 737-800 从泛化数组读真实开关；其余机模报 0（宁可保守不误报）。
          * 737 的 runway turnoff 归并进 taxi 位（swift 惯例，
          * 对端 CSL 的机鼻灯组由 taxi_lites_on 驱动）。
+         * 鼻灯（NOSE 选择器 OFF/TAXI/T.O.）同归 taxi 位：B738.lighting.lua
+         * 实证选择器写 generic_lights_switch[4]（TAXI=0.5 / T.O.=1），
+         * 灯体绑 generic_lights_brightness_ratio[4]。**绝不并入 landing**
+         * ——旧版"TO 位并 landing"的规则会让对端把鼻灯 T.O. 误画成
+         * LANDING 灯（用户报告"仅开 NOSE TO LIGHT 映射上 LANDING 也亮"，
+         * 即 dataref 槽位语义混并所致）。landing 槽 0..3 只归机翼/机腹灯。
          * wheel well 无协议槽位，不上报。 */
         if (light_profile_737(icao)) {
             g_parts_logo = gen_slot_on(1);
             g_parts_wing = gen_slot_on(0);
             if (gen_slot_on(2) || gen_slot_on(3)) g_parts_taxi = 1;
+            if (gen_slot_on(4)) g_parts_taxi = 1;   /* NOSE TAXI / T.O. */
         } else {
             g_parts_logo = 0;
             g_parts_wing = 0;

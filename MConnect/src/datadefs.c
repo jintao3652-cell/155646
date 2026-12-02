@@ -985,7 +985,10 @@ static int g_ini_lt_valid = 0;
  *   LOGO:   0=OFF 1=AUTO 2=ON
  *   NAV:    0=OFF 1=NAV2 2=NAV1（1/2 两档导航灯都亮）
  *   STROBE: 0=OFF 1=AUTO 2=ON（AUTO 空中闪、地面灭）
- *   NOSE:   0=OFF 1=TAXI 2=T.O.（TO 位起落架灯亮，并入 landing）
+ *   NOSE:   0=OFF 1=TAXI 2=T.O.（TAXI/T.O. 都归 taxi 位；**不并入
+ *           landing**——旧版"TO 位起落架灯亮"的并灯规则会让对端把
+ *           鼻灯 T.O. 误画成 LANDING，用户报告"仅开 NOSE TO LIGHT
+ *           映射上 LANDING 也亮"，即此规则所致，已撤销）
  *
  * **为什么独立定义**：MSFS 2020 的 SimConnect 对 `(L:..., number)` 返回
  * NAME_UNRECOGNIZED，并从 SIMOBJECT_DATA 里剔除这些字段（7×8=56 字节）。
@@ -1100,9 +1103,8 @@ static void apply_ini_lights(void) {
     if (!g_ini_lt_valid) return;
 
     g_flight.light_beacon  = g_ini_lt[0] > 0.5;
-    g_flight.light_landing = g_ini_lt[1] > 0.5 ||
-                             g_ini_lt[6] > 1.5;   /* NOSE T.O. 位并灯 */
-    g_flight.light_taxi    = g_ini_lt[6] > 0.5;   /* TAXI 与 T.O. 都亮 */
+    g_flight.light_landing = g_ini_lt[1] > 0.5;
+    g_flight.light_taxi    = g_ini_lt[6] > 0.5;   /* TAXI 与 T.O. 都亮，不并 landing */
     g_flight.light_nav     = g_ini_lt[3] > 0.5;
     g_flight.light_logo    = g_ini_lt[2] > 0.5;
     g_flight.light_wing    = g_ini_lt[5] > 0.5;
