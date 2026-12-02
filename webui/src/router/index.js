@@ -59,6 +59,14 @@ const router = createRouter({
       },
     },
     {
+      // 文字消息屏：与机组/管制员互发 FSD 文字消息（由 CNS 面板 ATC 灯切入）
+      path: "/messages",
+      name: "messages",
+      components: {
+        screen: () => import("../components/Screen/Messages.vue"),
+      },
+    },
+    {
       // 客户端整包在线更新（检查/下载/校验/拉起助手重启）
       path: "/update",
       name: "update",

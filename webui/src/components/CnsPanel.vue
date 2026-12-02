@@ -25,7 +25,8 @@
     }
     router.push(path)
   }
-  const openOnlineAtc = () => openOnline('/atc')
+  /* ATC 灯：切入文字消息屏（与机组/管制员互发消息）；仍需先连 FSD */
+  const openMessages = () => openOnline('/messages')
   const openOnlinePilots = () => openOnline('/pilots')
 
   /* 下方功能键指示灯 */
@@ -55,7 +56,7 @@
           <ScreenStatusLight :text="t('cns.vhf')" :status="vhfTag"></ScreenStatusLight>
           <ScreenStatusLight :text="t('cns.hf')" status="success"></ScreenStatusLight>
           <ScreenStatusLight :text="t('cns.tel')" :status="onlineStatus" :onClick="openOnlinePilots"></ScreenStatusLight>
-          <ScreenStatusLight :text="t('cns.atc')" :status="onlineStatus" :onClick="openOnlineAtc"></ScreenStatusLight>
+          <ScreenStatusLight :text="t('cns.atc')" :status="onlineStatus" :onClick="openMessages"></ScreenStatusLight>
           <ScreenStatusLight text="" status="info"></ScreenStatusLight>
           <ScreenStatusLight :text="t('cns.min')" status="info" :onClick="winMin"></ScreenStatusLight>
           <ScreenStatusLight :text="t('cns.exit')" status="danger" :onClick="winClose"></ScreenStatusLight>
