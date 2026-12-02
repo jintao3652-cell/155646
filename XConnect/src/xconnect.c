@@ -449,13 +449,19 @@ static void handle_client_line(const char* line) {
                                 }
                             }
                             p->last_seen = xc_now_sec();   /* 非主线程：不使用 XPLM API */
+                            p->roster_mark = 1;   /* 本帧名单里出现过 */
+                            p->roster_miss = 0;
                             push_fix(p, lat, lon, alt_m, heading, pitch,
                                      bank, gs, agl_m, on_ground,
                                      vx, vy, vz, p_rate, q_rate, r_rate,
                                      has_vel, p->last_seen);
                         }
                     }
-                    /* 不在列表中的玩家由超时机制（PLAYER_TIMEOUT）清理 */
+                    /* 名单是权威的：缺席计数在帧尾落账，连续 3 帧（≈3s）
+                     * 不在名单里的玩家按断线删除。旧实现只靠 30s 墙钟，
+                     * 对端断线后模型残留半分钟才消失。PLAYER_TIMEOUT 保留
+                     * 为兜底（客户端停止推名单时缺席计数无从更新）。 */
+                    players_roster_frame_end();
                     LOCK_LEAVE(g_players_lock);
                     {
                         static int last_n = -1;

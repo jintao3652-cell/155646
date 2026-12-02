@@ -349,6 +349,40 @@ void interpolate_player(Player* p, double now) {
     converge_to(p, newest, now);
 }
 
+/* ---------------- roster 名单帧缺席清理 ---------------- */
+
+/* 客户端每秒推一帧**完整** OPD 名单（名单是权威的），本函数在每帧处理完
+ * 后调用：本帧出现过的玩家缺席计数清零，没出现的累计，连续
+ * ROSTER_MISS_REMOVE 帧（≈3s）即按断线删除。
+ *
+ * 旧实现只靠 30s 墙钟（PLAYER_TIMEOUT），对端断线/退出后映射残留半分钟
+ * ——玩家看不到对端消失，30 秒后模型才凭空蒸发（用户报告的 bug 1）。
+ * 30s 墙钟保留为兜底：客户端停止推名单（FSD 掉线等）时名单帧不再到达，
+ * 缺席计数无从更新，靠 update_players 的墙钟清理。
+ *
+ * 网络线程调用，调用方持有 g_players_lock。 */
+void players_roster_frame_end(void) {
+    int i;
+    for (i = 0; i < PLAYER_MAX; i++) {
+        Player* p = &g_players[i];
+        if (!p->active) continue;
+        if (p->roster_mark) {
+            p->roster_mark = 0;
+            p->roster_miss = 0;
+            continue;
+        }
+        p->roster_miss++;
+        if (p->roster_miss >= ROSTER_MISS_REMOVE) {
+            xconnect_logf("csl: %s 连续 %d 帧不在 roster 名单，删除映射"
+                          "（last_seen %.1fs 前）",
+                          p->callsign, p->roster_miss,
+                          xc_now_sec() - p->last_seen);
+            csl_release_node(&p->model);
+            p->active = 0;
+        }
+    }
+}
+
 /* ---------------- CSL 渲染驱动 ---------------- */
 
 void update_players(double now) {

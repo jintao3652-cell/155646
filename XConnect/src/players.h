@@ -59,6 +59,10 @@
 #define AI_DRAW_DIST_M       74080.0   /* 40 nm：绘制距离（加载门） */
 #define AI_DRAW_REMOVE_M     77784.0   /* 42 nm：释放阈值（创建门 + 滞回） */
 
+/* roster 名单帧缺席删除阈值：客户端 1Hz 推一帧完整名单，连续 3 帧
+ * （≈3s）不出现即按断线清理。与 MConnect 插件侧同名机制对齐。 */
+#define ROSTER_MISS_REMOVE   3
+
 /* 位置历史环形缓冲：fixes[fix_head] 为最新帧 */
 #define FIX_MAX 6
 
@@ -97,6 +101,12 @@ typedef struct {
     double cur_heading, cur_pitch, cur_roll;
     int have_first_fix;
     double last_seen;    /* xc_now_sec */
+    /* roster 缺席计数：客户端 OPD 名单是权威的（1Hz 一帧），某呼号连续
+     * ROSTER_MISS_REMOVE 帧不出现即判定断线删除 —— 旧实现只靠 30s 墙钟，
+     * 对端断线后映射残留半分钟（用户报告的"30 秒才删"）。30s 墙钟降级
+     * 为兜底（客户端不再推名单时仍能清理）。 */
+    int roster_mark;     /* 本帧名单里出现过（players_roster_frame_end 消费） */
+    int roster_miss;     /* 连续缺席帧数 */
     double last_snap_log; /* 上次落地吸附诊断日志时间（节流） */
     double last_range_log; /* 上次"绘制距离外"节流日志时间 */
     double last_conv_ts;   /* 上次误差收敛步的时刻（帧率无关指数收敛） */
@@ -175,5 +185,9 @@ const PositionFix* fix_at(const Player* p, int i);
 /* 每帧：超时清理 → CSL 加载（每 tick 限 1 个新模型）→ 插值 → 写入 CSL 实例。
  * 持有玩家表锁。 */
 void update_players(double now);
+
+/* 一帧 roster 名单结束：把缺席计数落账，连续 ROSTER_MISS_REMOVE 帧
+ * 缺席的玩家按断线清理（网络线程调用，持 g_players_lock）。 */
+void players_roster_frame_end(void);
 
 #endif /* XCONNECT_PLAYERS_H */
